@@ -1,2 +1,6 @@
 streamlit
 requests
+pandas
+python-docx
+pypdf
+duckduckgo-search
