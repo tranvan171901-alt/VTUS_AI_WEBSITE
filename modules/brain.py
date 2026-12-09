@@ -91,7 +91,6 @@ def _get_gemini_keys() -> List[str]:
     candidate_names = [
         "GEMINI_API_KEY",
         "GEMINI_API_KEY_2",
-        "GEMINI_API_KEY_3",
         "GEMINI_API_KEYS",
     ]
     for name in candidate_names:
