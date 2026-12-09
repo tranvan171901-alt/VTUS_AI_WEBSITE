@@ -3,18 +3,17 @@ from __future__ import annotations
 # modules/brain.py
 # ------------------------------------------------------------
 # Gọi các mô hình AI đám mây (Groq, Gemini, OpenRouter) để trả lời câu hỏi
-# - Hỗ trợ văn bản + hình ảnh (bytes, PIL.Image, đường dẫn file, dict, file upload)
+# - CHỈ xử lý văn bản (đã BỎ phần đọc hình ảnh); đọc Word/PDF/CSV/XLSX/TXT vẫn giữ
 # - Hỗ trợ streaming (Iterator[str]) và trả về chuỗi đầy đủ (str)
 # - Ghép system prompt, lịch sử hội thoại, ngữ cảnh tìm kiếm web
-# - Tự động chuyển model dự phòng; retry lỗi tạm thời; tạm "nghỉ" model hay lỗi
+# - Tự động xoay vòng nhiều API key Gemini trước khi chuyển model dự phòng
+# - Tăng tốc: Groq GPT-OSS chạy reasoning mức "low", web search timeout ngắn,
+#   không tìm web lặp hai lần
 # - API key: CHỈ đọc từ env / .env / st.secrets (không còn key mặc định trong code)
 # ------------------------------------------------------------
 
-import base64
-import io
 import json
 import logging
-import mimetypes
 import os
 import re
 import time
@@ -23,7 +22,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Tuple
 
 try:
     import httpx
@@ -39,6 +38,9 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("brain")
+
+if not HAS_HTTPX:
+    log.warning("Chưa cài httpx -> chữ sẽ hiện một lần thay vì chạy dần. Chạy: pip install httpx")
 
 try:  # nạp file .env ở thư mục gốc dự án (ngang hàng app.py)
     from dotenv import load_dotenv
@@ -76,22 +78,44 @@ def _num(key: str, default, cast=int):
         return default
 
 
+def _split_keys(raw: str) -> List[str]:
+    if not raw:
+        return []
+    parts = re.split(r"[\s,;]+", raw.strip())
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def _get_gemini_keys() -> List[str]:
+    """Lấy danh sách API key Gemini theo đúng thứ tự ưu tiên."""
+    keys: List[str] = []
+    candidate_names = [
+        "GEMINI_API_KEY",
+        "GEMINI_API_KEY_2",
+        "GEMINI_API_KEY_3",
+        "GEMINI_API_KEYS",
+    ]
+    for name in candidate_names:
+        for k in _split_keys(_get_secret(name)):
+            if k not in keys:
+                keys.append(k)
+    return keys
+
+
 # ----------------------------------------------------------------------
 # Cấu hình khóa API & tham số (env / .env / st.secrets)
 # ----------------------------------------------------------------------
 GROQ_API_KEY = _get_secret("GROQ_API_KEY")
-GEMINI_API_KEY = _get_secret("GEMINI_API_KEY")
+GEMINI_API_KEYS: List[str] = _get_gemini_keys()
+GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
 OPENROUTER_API_KEY = _get_secret("OPENROUTER_API_KEY")
 SEARCH_API_KEY = _get_secret("SERPAPI_KEY")
 
 GEMINI_MODEL_1 = _get_secret("GEMINI_MODEL_1", "gemini-3.8-flash")
 GROQ_MODEL_1 = _get_secret("GROQ_MODEL_1", "openai/gpt-oss-120b")
 GROQ_MODEL_2 = _get_secret("GROQ_MODEL_2", "openai/gpt-oss-20b")
-GROQ_VISION_MODEL = _get_secret(
-    "GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"
-)
 OPENROUTER_FREE_AUTO = _get_secret("OPENROUTER_FREE_AUTO", "openrouter/free")
-OPENROUTER_VISION_FREE = _get_secret(
+# Tên biến cũ OPENROUTER_VISION_FREE vẫn được đọc để .env cũ không bị lỗi
+OPENROUTER_GEMMA_FREE = _get_secret("OPENROUTER_GEMMA_FREE") or _get_secret(
     "OPENROUTER_VISION_FREE", "google/gemma-4-26b-a4b-it:free"
 )
 OPENROUTER_REASONING_FREE = _get_secret(
@@ -102,11 +126,14 @@ MAX_HISTORY_TURNS = _num("MAX_HISTORY_TURNS", 8)
 MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 3500)
 MAX_OUTPUT_TOKENS = _num("MAX_OUTPUT_TOKENS", 4096)
 REQUEST_TIMEOUT = _num("LLM_TIMEOUT_SECONDS", 45.0, float)
+SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 6.0, float)
 MAX_DOC_CHARS = _num("MAX_DOC_CHARS", 20000)
-MAX_IMAGE_BYTES = _num("MAX_IMAGE_BYTES", 3_500_000)
 WEB_SEARCH_MODE = _get_secret("WEB_SEARCH_MODE", "auto").lower()
+# Mức suy luận của Groq GPT-OSS: low = nhanh nhất | medium | high | (để trống = tắt tùy chọn này)
+GROQ_REASONING_EFFORT = _get_secret("GROQ_REASONING_EFFORT", "low").lower()
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+# Chỉ dùng để nhận ra tệp ảnh lỡ bị đính kèm (ảnh không còn được đọc)
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 
 # ----------------------------------------------------------------------
 # Danh sách model (Gemini mặc định ở đầu)
@@ -116,7 +143,7 @@ MODEL_OPTIONS: Dict[str, str] = {
     "Groq (GPT-OSS 120B)": f"groq:{GROQ_MODEL_1}",
     "Groq (GPT-OSS 20B)": f"groq:{GROQ_MODEL_2}",
     "OpenRouter (Auto Free)": f"openrouter:{OPENROUTER_FREE_AUTO}",
-    "OpenRouter (Gemma 4 26B Free)": f"openrouter:{OPENROUTER_VISION_FREE}",
+    "OpenRouter (Gemma 4 26B Free)": f"openrouter:{OPENROUTER_GEMMA_FREE}",
     "OpenRouter (Nemotron Ultra Free)": f"openrouter:{OPENROUTER_REASONING_FREE}",
 }
 
@@ -124,7 +151,6 @@ DEFAULT_MODEL = next(iter(MODEL_OPTIONS.values()))
 
 FALLBACK_ORDER: Dict[str, tuple[str, ...]] = {
     f"gemini:{GEMINI_MODEL_1}": (
-        f"groq:{GROQ_VISION_MODEL}",
         f"groq:{GROQ_MODEL_1}",
         f"openrouter:{OPENROUTER_FREE_AUTO}",
         f"groq:{GROQ_MODEL_2}",
@@ -142,12 +168,12 @@ FALLBACK_ORDER: Dict[str, tuple[str, ...]] = {
     f"openrouter:{OPENROUTER_FREE_AUTO}": (
         f"gemini:{GEMINI_MODEL_1}",
         f"groq:{GROQ_MODEL_1}",
-        f"openrouter:{OPENROUTER_VISION_FREE}",
+        f"openrouter:{OPENROUTER_GEMMA_FREE}",
     ),
-    f"openrouter:{OPENROUTER_VISION_FREE}": (
+    f"openrouter:{OPENROUTER_GEMMA_FREE}": (
         f"gemini:{GEMINI_MODEL_1}",
         f"openrouter:{OPENROUTER_FREE_AUTO}",
-        f"groq:{GROQ_VISION_MODEL}",
+        f"groq:{GROQ_MODEL_1}",
     ),
     f"openrouter:{OPENROUTER_REASONING_FREE}": (
         f"gemini:{GEMINI_MODEL_1}",
@@ -155,17 +181,6 @@ FALLBACK_ORDER: Dict[str, tuple[str, ...]] = {
         f"groq:{GROQ_MODEL_1}",
     ),
 }
-
-VISION_MODELS = [
-    f"gemini:{GEMINI_MODEL_1}",
-    f"openrouter:{OPENROUTER_VISION_FREE}",
-    f"groq:{GROQ_VISION_MODEL}",
-]
-_VISION_RE = re.compile(r"gemini|gemma|vision|llama-4|(?<![a-z0-9])vl(?![a-z])", re.IGNORECASE)
-
-
-def _is_vision_model(name: str) -> bool:
-    return bool(_VISION_RE.search(name or ""))
 
 
 # ----------------------------------------------------------------------
@@ -311,114 +326,6 @@ def _sse_json(resp: Any) -> Iterator[Dict[str, Any]]:
 
 
 # ----------------------------------------------------------------------
-# Helper – Chuẩn hóa ảnh đầu vào -> (mime_type, base64_str)
-# ----------------------------------------------------------------------
-def _detect_image_mime(raw_bytes: bytes) -> str:
-    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if raw_bytes.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
-        return "image/webp"
-    return "image/jpeg"
-
-
-def _shrink(raw: bytes, mime: str) -> Tuple[bytes, str]:
-    """Thu nhỏ ảnh quá lớn (cần Pillow; không có thì giữ nguyên)."""
-    try:
-        from PIL import Image  # type: ignore
-
-        img = Image.open(io.BytesIO(raw))
-        img.thumbnail((1600, 1600))
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=85)
-        return buf.getvalue(), "image/jpeg"
-    except Exception as exc:
-        log.warning("Không thu nhỏ được ảnh: %s", type(exc).__name__)
-        return raw, mime
-
-
-def _pack(raw: bytes, mime: str = "") -> Tuple[str, str] | None:
-    if not raw:
-        return None
-    mime = (mime or "").strip() or _detect_image_mime(raw)
-    if len(raw) > MAX_IMAGE_BYTES:
-        raw, mime = _shrink(raw, mime)
-    return mime, base64.b64encode(raw).decode("ascii")
-
-
-def _from_data_url(url: str) -> Tuple[str, str] | None:
-    header, b64_str = url.split(",", 1)
-    mime = header.split(";")[0].removeprefix("data:").strip()
-    return _pack(base64.b64decode(b64_str.strip()), mime)
-
-
-def _normalize_image(image: Any) -> Tuple[str, str] | None:
-    if image is None:
-        return None
-
-    if isinstance(image, tuple) and len(image) == 2 and all(isinstance(x, str) for x in image):
-        return image
-
-    if isinstance(image, dict):
-        mime = str(image.get("mime_type") or image.get("mime") or "").strip()
-        data = image.get("data")
-        if isinstance(data, str):
-            return _pack(base64.b64decode(data.split(",", 1)[-1].strip()), mime)
-        if isinstance(data, (bytes, bytearray)):
-            return _pack(bytes(data), mime)
-        url = image.get("url")
-        if isinstance(url, str) and url.startswith("data:"):
-            return _from_data_url(url)
-        return None
-
-    if isinstance(image, (bytes, bytearray)):
-        return _pack(bytes(image))
-
-    if hasattr(image, "save") and callable(image.save):
-        fmt = (getattr(image, "format", None) or "PNG").upper()
-        fmt = "JPEG" if fmt == "JPG" else fmt
-        if fmt not in ("PNG", "JPEG", "WEBP", "GIF"):
-            fmt = "PNG"
-        buf = io.BytesIO()
-        image.save(buf, format=fmt)
-        return _pack(buf.getvalue(), f"image/{fmt.lower()}")
-
-    if isinstance(image, str) and image.startswith("data:"):
-        return _from_data_url(image)
-
-    if isinstance(image, (str, Path)):
-        p = Path(image)
-        if p.is_file():
-            return _pack(p.read_bytes(), mimetypes.guess_type(str(p))[0] or "")
-        return None
-
-    for attr in ("getvalue", "read"):
-        fn = getattr(image, attr, None)
-        if callable(fn):
-            return _pack(bytes(fn()), getattr(image, "type", None) or "")
-
-    log.warning("Không nhận diện được định dạng ảnh đầu vào: %s", type(image))
-    return None
-
-
-def normalize_image(image: Any) -> Tuple[str, str] | None:
-    try:
-        return _normalize_image(image)
-    except Exception as exc:
-        log.warning("Ảnh đầu vào không hợp lệ: %s", type(exc).__name__)
-        return None
-
-
-def prepare_images(images: Sequence[Any] | None) -> List[Tuple[str, str]]:
-    return [n for n in (normalize_image(i) for i in (images or [])) if n]
-
-
-# ----------------------------------------------------------------------
 # Helper – Ghép system instruction
 # ----------------------------------------------------------------------
 _STYLE_MARK = "Phong cách phản hồi:"
@@ -491,7 +398,7 @@ def web_search(query: str, max_results: int = 3) -> str:
 
     params = {"engine": "google", "q": q, "num": max_results, "api_key": SEARCH_API_KEY}
     try:
-        data = _get_json("https://serpapi.com/search", params=params, timeout=10.0)
+        data = _get_json("https://serpapi.com/search", params=params, timeout=SEARCH_TIMEOUT)
         items = (data or {}).get("organic_results") or []
     except Exception as exc:
         log.warning("Web-search thất bại: %s", type(exc).__name__)
@@ -528,14 +435,13 @@ def _is_error_text(text: str) -> bool:
 
 
 # ----------------------------------------------------------------------
-# Helper – Ghép prompt (hỗ trợ images ở lượt user hiện tại)
+# Helper – Ghép prompt (chỉ văn bản)
 # ----------------------------------------------------------------------
 def build_prompt(
     user_prompt: str,
     history: List[Dict[str, Any]] | None,
     system_instruction: str = "",
     web_context: str = "",
-    images: Sequence[Any] | None = None,
 ) -> List[Dict[str, Any]]:
     messages: List[Dict[str, Any]] = []
 
@@ -564,20 +470,7 @@ def build_prompt(
     if web_context and web_context.strip():
         messages.append({"role": "system", "content": f"Web search context:\n{web_context.strip()}"})
 
-    encoded_images = prepare_images(images)
-    text = (user_prompt or "").strip() or (
-        "Hãy phân tích và mô tả chi tiết hình ảnh này." if encoded_images else ""
-    )
-
-    if encoded_images:
-        blocks: List[Dict[str, Any]] = [{"type": "text", "text": text}] if text else []
-        blocks += [
-            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
-            for mime, b64 in encoded_images
-        ]
-        messages.append({"role": "user", "content": blocks})
-    else:
-        messages.append({"role": "user", "content": text})
+    messages.append({"role": "user", "content": (user_prompt or "").strip()})
     return messages
 
 
@@ -639,6 +532,9 @@ class _OpenAICompatClient(BaseModelClient):
     def _headers(self) -> Dict[str, str]:
         return {"Authorization": f"Bearer {self._require_key()}", "Content-Type": "application/json"}
 
+    def _extra_payload(self) -> Dict[str, Any]:
+        return {}
+
     def _build_payload(self, messages: List[Dict[str, Any]], stream: bool) -> Dict[str, Any]:
         system_texts: List[str] = []
         rest: List[Dict[str, Any]] = []
@@ -652,13 +548,15 @@ class _OpenAICompatClient(BaseModelClient):
         final_messages = (
             [{"role": "system", "content": "\n\n".join(system_texts)}] if system_texts else []
         ) + rest
-        return {
+        payload: Dict[str, Any] = {
             "model": self.model,
             "messages": final_messages,
             "temperature": self.temperature,
             "max_tokens": MAX_OUTPUT_TOKENS,
             "stream": stream,
         }
+        payload.update(self._extra_payload())
+        return payload
 
     def _stream_text(self, payload: Dict[str, Any]) -> Iterator[str]:
         headers = self._headers()
@@ -687,6 +585,12 @@ class GroqClient(_OpenAICompatClient):
     def _api_key(self) -> str:
         return GROQ_API_KEY
 
+    def _extra_payload(self) -> Dict[str, Any]:
+        # Chỉ GPT-OSS hỗ trợ reasoning_effort; "low" giúp chữ đầu tiên hiện ra sớm hơn rõ rệt
+        if GROQ_REASONING_EFFORT in ("low", "medium", "high") and "gpt-oss" in self.model.lower():
+            return {"reasoning_effort": GROQ_REASONING_EFFORT}
+        return {}
+
 
 class OpenRouterClient(_OpenAICompatClient):
     provider, LABEL, DEFAULT_MODEL = "openrouter", "OpenRouter", OPENROUTER_FREE_AUTO
@@ -704,22 +608,8 @@ class OpenRouterClient(_OpenAICompatClient):
 
 
 def _gemini_parts(content: Any) -> List[Dict[str, Any]]:
-    if not isinstance(content, list):
-        text = str(content or "")
-        return [{"text": text}] if text else []
-    parts: List[Dict[str, Any]] = []
-    for block in content:
-        if not isinstance(block, dict):
-            continue
-        if block.get("type") == "text" and block.get("text"):
-            parts.append({"text": str(block["text"])})
-        elif block.get("type") == "image_url":
-            url = str((block.get("image_url") or {}).get("url") or "")
-            if url.startswith("data:") and ";base64," in url:
-                header, b64 = url.split(";base64,", 1)
-                mime = header.removeprefix("data:").strip() or "image/jpeg"
-                parts.append({"inlineData": {"mimeType": mime, "data": b64.strip()}})
-    return parts
+    text = _extract_text_from_content(content).strip()
+    return [{"text": text}] if text else []
 
 
 class GeminiClient(BaseModelClient):
@@ -729,10 +619,11 @@ class GeminiClient(BaseModelClient):
     GENERATE_ENDPOINT = BASE + "generateContent"
 
     def _api_key(self) -> str:
-        return GEMINI_API_KEY
+        keys = _get_gemini_keys()
+        return keys[0] if keys else ""
 
-    def _headers(self) -> Dict[str, str]:
-        return {"x-goog-api-key": self._require_key(), "Content-Type": "application/json"}
+    def _headers_with_key(self, api_key: str) -> Dict[str, str]:
+        return {"x-goog-api-key": api_key, "Content-Type": "application/json"}
 
     def _build_payload(self, messages: List[Dict[str, Any]], stream: bool) -> Dict[str, Any]:
         system_parts: List[Dict[str, str]] = []
@@ -774,9 +665,17 @@ class GeminiClient(BaseModelClient):
             p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")
         )
 
-    def _stream_text(self, payload: Dict[str, Any]) -> Iterator[str]:
+    def _ordered_gemini_keys(self) -> List[str]:
+        all_keys = _get_gemini_keys()
+        if not all_keys:
+            return []
+        active = [k for k in all_keys if not _is_key_cooling("gemini", k)]
+        cooling = [k for k in all_keys if _is_key_cooling("gemini", k)]
+        return active + cooling
+
+    def _stream_with_key(self, payload: Dict[str, Any], api_key: str) -> Iterator[str]:
         url = self.STREAM_ENDPOINT.format(model=self.model)
-        headers = self._headers()
+        headers = self._headers_with_key(api_key)
         with _post_json(url, headers=headers, payload=payload, params={"alt": "sse"}, stream=True) as resp:
             _check(resp, self.LABEL)
             for chunk in _sse_json(resp):
@@ -784,11 +683,63 @@ class GeminiClient(BaseModelClient):
                 if text:
                     yield text
 
-    def _generate_text(self, payload: Dict[str, Any]) -> str:
+    def _generate_with_key(self, payload: Dict[str, Any], api_key: str) -> str:
         url = self.GENERATE_ENDPOINT.format(model=self.model)
-        resp = _post_json(url, headers=self._headers(), payload=payload, stream=False)
+        resp = _post_json(url, headers=self._headers_with_key(api_key), payload=payload, stream=False)
         _check(resp, self.LABEL)
         return self._parts_text(resp.json() or {})
+
+    def _run_across_keys(
+        self,
+        payload: Dict[str, Any],
+        runner: Callable[[Dict[str, Any], str], Iterator[str]],
+    ) -> Iterator[str]:
+        keys = self._ordered_gemini_keys()
+        if not keys:
+            raise LLMError("GEMINI_API_KEY chưa được thiết lập.")
+
+        last_exc: Exception | None = None
+        for idx, api_key in enumerate(keys, start=1):
+            for attempt in (1, 2):
+                emitted = False
+                try:
+                    for chunk in runner(payload, api_key):
+                        if chunk:
+                            emitted = True
+                            yield chunk
+                    if emitted:
+                        return
+                    raise LLMError("Mô hình Gemini không trả về nội dung văn bản.")
+                except Exception as exc:
+                    if emitted:
+                        raise
+                    last_exc = exc
+                    retry, cooldown = _failure_policy(exc)
+                    log.warning(
+                        "Gemini key #%d lỗi (lần %d): %s",
+                        idx,
+                        attempt,
+                        _describe(exc),
+                    )
+                    if retry and attempt == 1:
+                        time.sleep(0.5)
+                        continue
+                    if cooldown:
+                        _cool_key("gemini", api_key, cooldown)
+                    break
+
+        raise last_exc or LLMError("Tất cả API key Gemini đều lỗi.")
+
+    def _stream_text(self, payload: Dict[str, Any]) -> Iterator[str]:
+        return self._run_across_keys(payload, self._stream_with_key)
+
+    def _generate_text(self, payload: Dict[str, Any]) -> str:
+        def _single_iter(p: Dict[str, Any], k: str) -> Iterator[str]:
+            txt = (self._generate_with_key(p, k) or "").strip()
+            if txt:
+                yield txt
+
+        return "".join(self._run_across_keys(payload, _single_iter)).strip()
 
 
 _PROVIDERS: Dict[str, Tuple[type, str]] = {
@@ -797,9 +748,9 @@ _PROVIDERS: Dict[str, Tuple[type, str]] = {
     "openrouter": (OpenRouterClient, OPENROUTER_FREE_AUTO),
 }
 _KEYS = {
-    "gemini": lambda: GEMINI_API_KEY,
-    "groq": lambda: GROQ_API_KEY,
-    "openrouter": lambda: OPENROUTER_API_KEY,
+    "gemini": lambda: bool(_get_gemini_keys()),
+    "groq": lambda: bool(GROQ_API_KEY),
+    "openrouter": lambda: bool(OPENROUTER_API_KEY),
 }
 
 
@@ -842,6 +793,7 @@ def model_has_key(model_name: str | None) -> bool:
 
 
 _COOLDOWN: Dict[str, float] = {}
+_KEY_COOLDOWN: Dict[str, float] = {}
 
 
 def _cool(target: str, seconds: float) -> None:
@@ -852,24 +804,27 @@ def _is_cooling(target: str) -> bool:
     return _COOLDOWN.get(target, 0.0) > time.monotonic()
 
 
-def _get_candidate_targets(model_name: str | None, has_images: bool = False) -> List[str]:
+def _key_slot(provider: str, api_key: str) -> str:
+    return f"{provider}:{api_key[-6:]}"
+
+
+def _cool_key(provider: str, api_key: str, seconds: float) -> None:
+    _KEY_COOLDOWN[_key_slot(provider, api_key)] = time.monotonic() + seconds
+
+
+def _is_key_cooling(provider: str, api_key: str) -> bool:
+    return _KEY_COOLDOWN.get(_key_slot(provider, api_key), 0.0) > time.monotonic()
+
+
+def _get_candidate_targets(model_name: str | None) -> List[str]:
     primary = _normalize_model_target(model_name)
-    pool = [primary, *FALLBACK_ORDER.get(primary, ()), *MODEL_OPTIONS.values(), *VISION_MODELS]
+    pool = [primary, *FALLBACK_ORDER.get(primary, ()), *MODEL_OPTIONS.values()]
     ordered = list(dict.fromkeys(pool))
-    if has_images:
-        ordered = [t for t in ordered if _is_vision_model(t)]
     return [t for t in ordered if not _is_cooling(t)] + [t for t in ordered if _is_cooling(t)]
 
 
-def route_model(selected_model: str, has_image: bool) -> tuple[str, bool]:
-    """Trả về (model_thuc_su_su_dung, co_tu_dong_chuyen_luong_vision)."""
-    if not has_image or _is_vision_model(selected_model):
-        return selected_model, False
-    return VISION_MODELS[0], True
-
-
 def build_enriched_prompt(user_prompt: str, uploaded_file=None) -> tuple[str, str | None]:
-    """Gắn nội dung tài liệu cục bộ (nếu có) vào prompt người dùng."""
+    """Gắn nội dung tài liệu cục bộ (Word/PDF/CSV/XLSX/TXT) vào prompt người dùng."""
     q = (user_prompt or "").strip() or "Hãy tóm tắt nội dung chính."
     if uploaded_file is None:
         return q, None
@@ -885,8 +840,8 @@ def build_enriched_prompt(user_prompt: str, uploaded_file=None) -> tuple[str, st
 
     for f in files:
         name = getattr(f, "name", "") or "tệp"
-        if name.lower().endswith(IMAGE_EXTENSIONS):
-            notes.append(f"Đã đính kèm ảnh: {name}")
+        if name.lower().endswith(_IMAGE_EXTS):
+            notes.append(f"Đã bỏ qua ảnh {name} (VTUS AI không còn đọc hình ảnh)")
             continue
         if extract_text_from_uploaded_file is None:
             errors.append(f"Chưa có bộ đọc tài liệu để đọc {name}")
@@ -931,32 +886,26 @@ def _prepare_messages(
     prompt: str,
     history: List[Dict[str, Any]] | None,
     system_instruction: str,
-    images: Sequence[Any] | None = None,
 ) -> List[Dict[str, Any]]:
     system_instruction = system_instruction or ""
-    already_built = _STYLE_MARK in system_instruction
-    has_search = _SEARCH_HEADER in system_instruction
 
-    web_ctx = ""
-    if not has_search and prompt.strip() and _needs_web(prompt):
-        web_ctx = web_search(prompt)
-
-    if already_built:
+    # app.py đã dựng sẵn system prompt (kèm kết quả tìm web nếu có) -> KHÔNG tìm web lần nữa
+    if _STYLE_MARK in system_instruction:
         return build_prompt(
             user_prompt=prompt,
             history=history or [],
             system_instruction=system_instruction,
-            web_context=web_ctx,
-            images=images,
         )
+
+    web_ctx = ""
+    if _SEARCH_HEADER not in system_instruction and prompt.strip() and _needs_web(prompt):
+        web_ctx = web_search(prompt)
     return build_prompt(
         user_prompt=prompt,
         history=history or [],
         system_instruction=build_system_instruction(
             base_instruction=system_instruction, search_context=web_ctx
         ),
-        web_context="",
-        images=images,
     )
 
 
@@ -972,7 +921,7 @@ def _is_transport_err(exc: Exception) -> bool:
 
 
 def _failure_policy(exc: Exception) -> Tuple[bool, float]:
-    """Trả về (có nên thử lại cùng model không, số giây cho model 'nghỉ')."""
+    """Trả về (có nên thử lại cùng model/key không, số giây cho 'nghỉ')."""
     status = getattr(exc, "status", None)
     if status == 429:
         return False, min(getattr(exc, "retry_after", None) or 60.0, 300.0)
@@ -1032,7 +981,7 @@ def _failover(
 # ----------------------------------------------------------------------
 # Public functions
 # ----------------------------------------------------------------------
-_EMPTY_MSG = "Bạn chưa nhập nội dung câu hỏi hoặc dán hình ảnh."
+_EMPTY_MSG = "Bạn chưa nhập nội dung câu hỏi."
 
 
 def stream_reply(
@@ -1041,16 +990,14 @@ def stream_reply(
     model_name: str = DEFAULT_MODEL,
     system_instruction: str = "",
     temperature: float = 0.7,
-    images: Sequence[Any] | None = None,
 ) -> Iterator[str]:
     cleaned = (prompt or "").strip()
-    imgs = prepare_images(images)
-    if not cleaned and not imgs:
+    if not cleaned:
         yield _EMPTY_MSG
         return
 
-    messages = _prepare_messages(cleaned, history, system_instruction, images=imgs)
-    candidates = _get_candidate_targets(model_name, has_images=bool(imgs))
+    messages = _prepare_messages(cleaned, history, system_instruction)
+    candidates = _get_candidate_targets(model_name)
     yield from _failover(candidates, temperature, lambda c: c.stream(messages))
 
 
@@ -1060,15 +1007,13 @@ def generate_reply(
     model_name: str = DEFAULT_MODEL,
     system_instruction: str = "",
     temperature: float = 0.7,
-    images: Sequence[Any] | None = None,
 ) -> str:
     cleaned = (prompt or "").strip()
-    imgs = prepare_images(images)
-    if not cleaned and not imgs:
+    if not cleaned:
         return _EMPTY_MSG
 
-    messages = _prepare_messages(cleaned, history, system_instruction, images=imgs)
-    candidates = _get_candidate_targets(model_name, has_images=bool(imgs))
+    messages = _prepare_messages(cleaned, history, system_instruction)
+    candidates = _get_candidate_targets(model_name)
     parts = _failover(
         candidates, temperature, lambda c: iter([(c.generate(messages) or "").strip()])
     )
