@@ -1,5 +1,4 @@
 from datetime import datetime
-import inspect
 import json
 from pathlib import Path
 import queue
@@ -104,7 +103,9 @@ def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[
 
 
 def _session_file(session_id: str) -> Path:
-    safe_id = "".join(ch for ch in session_id if ch.isalnum() or ch in ("-", "_"))
+    safe_id = "".join(ch for ch in (session_id or "") if ch.isalnum() or ch in ("-", "_"))
+    if not safe_id:
+        safe_id = "default"
     return SESSIONS_DIR / f"{safe_id}.json"
 
 
@@ -161,8 +162,11 @@ def _save_session_record(record: dict) -> None:
 
 def _delete_session_record(session_id: str) -> None:
     path = _session_file(session_id)
-    if path.exists():
-        path.unlink()
+    try:
+        if path.parent.resolve() == SESSIONS_DIR.resolve() and path.exists():
+            path.unlink()
+    except OSError:
+        pass
 
 
 def _make_session_title(first_user_msg: str) -> str:
@@ -410,6 +414,8 @@ def _run_assistant_turn(
         session["messages"].append(record)
         session["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_session_record(session)
+        st.session_state.last_error = None
+        st.session_state.last_failed_prompt = None
     else:
         st.session_state.last_failed_prompt = effective_prompt
         st.session_state.last_error = error_text or reply or "Không nhận được phản hồi."
@@ -611,19 +617,18 @@ if not current_session["messages"]:
     cols = st.columns(2)
     for idx, suggestion in enumerate(st.session_state.visible_suggestions):
         with cols[idx % 2]:
-            if _wide(st.button, suggestion, key=f"quick_{idx}_{suggestion[:12]}"):
+            if _wide(st.button, suggestion, key=f"quick_{idx}_{hash(suggestion)}"):
                 st.session_state.pending_prompt = suggestion
                 st.rerun()
 
 # --- Ô nhập chat -------------------------------------------------------
-chat_sig = inspect.signature(st.chat_input)
-if "accept_file" in chat_sig.parameters:
+try:
     raw_chat_input = st.chat_input(
         "Nhập câu hỏi hoặc đính kèm tài liệu (PDF, Word, Excel, CSV, TXT) cho VTUS AI...",
         accept_file="multiple",
         file_type=ALLOWED_UPLOAD_TYPES,
     )
-else:
+except TypeError:
     raw_chat_input = st.chat_input("Nhập câu hỏi cho VTUS AI...")
 
 typed_prompt = ""
@@ -635,9 +640,8 @@ if raw_chat_input is not None:
     else:
         typed_prompt = str(raw_chat_input).strip()
 
-user_prompt = typed_prompt or (st.session_state.pending_prompt or "")
-if st.session_state.pending_prompt and typed_prompt:
-    st.session_state.pending_prompt = None
+popped_suggestion = st.session_state.pop("pending_prompt", None) or ""
+user_prompt = typed_prompt or popped_suggestion
 
 # CHỈ gửi khi người dùng thật sự gửi (nhập chữ / chọn gợi ý / đính kèm tài liệu).
 if user_prompt or attached_docs:
