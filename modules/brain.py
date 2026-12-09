@@ -6,12 +6,14 @@ from __future__ import annotations
 # - CHỈ xử lý văn bản (đã BỎ phần đọc hình ảnh); đọc Word/PDF/CSV/XLSX/TXT vẫn giữ
 # - Hỗ trợ streaming (Iterator[str]) và trả về chuỗi đầy đủ (str)
 # - Ghép system prompt, lịch sử hội thoại, ngữ cảnh tìm kiếm web
-# - Tự động xoay vòng nhiều API key Gemini trước khi chuyển model dự phòng
-# - Tăng tốc: Groq GPT-OSS chạy reasoning mức "low", web search timeout ngắn,
+# - Hỗ trợ nhiều API key Gemini qua GEMINI_API_KEY / GEMINI_API_KEY_2 / GEMINI_API_KEYS
+# - Tự động chuyển model dự phòng; retry lỗi tạm thời; tạm "nghỉ" model hay lỗi
+# - Groq chạy mức bình thường theo mặc định; web search timeout ngắn,
 #   không tìm web lặp hai lần
-# - API key: CHỈ đọc từ env / .env / st.secrets (không còn key mặc định trong code)
+# - API key: CHỈ đọc từ env / .env / st.secrets (không có key mặc định trong code)
 # ------------------------------------------------------------
 
+from collections import OrderedDict
 import json
 import logging
 import os
@@ -128,8 +130,8 @@ REQUEST_TIMEOUT = _num("LLM_TIMEOUT_SECONDS", 45.0, float)
 SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 6.0, float)
 MAX_DOC_CHARS = _num("MAX_DOC_CHARS", 20000)
 WEB_SEARCH_MODE = _get_secret("WEB_SEARCH_MODE", "auto").lower()
-# Mức suy luận của Groq GPT-OSS: low = nhanh nhất | medium | high | (để trống = tắt tùy chọn này)
-GROQ_REASONING_EFFORT = _get_secret("GROQ_REASONING_EFFORT", "low").lower()
+# Mặc định để trống -> chạy mức bình thường của model; chỉ gửi khi cấu hình rõ low/medium/high
+GROQ_REASONING_EFFORT = _get_secret("GROQ_REASONING_EFFORT", "").lower()
 
 # Chỉ dùng để nhận ra tệp ảnh lỡ bị đính kèm (ảnh không còn được đọc)
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
@@ -274,17 +276,26 @@ def _post_json(
 def _get_json(url: str, params: Dict[str, Any] | None = None, timeout: float = 10.0) -> Any:
     client = _http()
     if client is not None:
-        resp = client.get(url, params=params, timeout=timeout)
-        resp.raise_for_status()
-        return resp.json()
+        try:
+            resp = client.get(url, params=params, timeout=timeout)
+            _check(resp, "HTTP GET")
+            return resp.json()
+        except httpx.RequestError as exc:
+            raise LLMError(f"Lỗi kết nối mạng: {exc}") from exc
 
     full_url = url
     if params:
         sep = "&" if "?" in full_url else "?"
         full_url = f"{full_url}{sep}{urllib.parse.urlencode(params)}"
     req = urllib.request.Request(full_url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read() if hasattr(exc, "read") else b""
+        _check(_SimpleResponse(exc.code, raw, dict(exc.headers or {})), "HTTP GET")
+    except urllib.error.URLError as exc:
+        raise LLMError(f"Lỗi kết nối mạng: {exc.reason}") from exc
 
 
 def _check(resp: Any, label: str) -> None:
@@ -362,9 +373,10 @@ def build_system_instruction(
 
 
 # ----------------------------------------------------------------------
-# Helper – Web search (SerpAPI, tùy chọn) + cache
+# Helper – Web search (SerpAPI, tùy chọn) + cache LRU
 # ----------------------------------------------------------------------
-_SEARCH_CACHE: Dict[str, Tuple[float, str]] = {}
+_SEARCH_CACHE: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
+_SEARCH_CACHE_MAX = 64
 _SEARCH_TTL = 600.0
 _WEB_RE = re.compile(
     r"hôm nay|hiện (?:nay|tại|giờ)|mới nhất|gần đây|tin tức|tin mới|tỷ giá|tỉ giá|giá cước|giá cả"
@@ -375,9 +387,10 @@ _WEB_RE = re.compile(
 
 
 def _needs_web(prompt: str) -> bool:
-    if WEB_SEARCH_MODE == "off":
+    mode = _get_secret("WEB_SEARCH_MODE", WEB_SEARCH_MODE).lower()
+    if mode == "off":
         return False
-    if WEB_SEARCH_MODE == "always":
+    if mode == "always":
         return True
     return len(prompt) <= 400 and bool(_WEB_RE.search(prompt))
 
@@ -387,15 +400,19 @@ needs_web = _needs_web
 
 def web_search(query: str, max_results: int = 3) -> str:
     q = " ".join((query or "").split())[:200]
-    if not SEARCH_API_KEY or not q:
+    api_key = _get_secret("SERPAPI_KEY", SEARCH_API_KEY)
+    if not api_key or not q:
         return ""
 
     key = q.lower()
     cached = _SEARCH_CACHE.get(key)
     if cached and time.monotonic() - cached[0] < _SEARCH_TTL:
+        _SEARCH_CACHE.move_to_end(key)
         return cached[1]
+    if cached:
+        _SEARCH_CACHE.pop(key, None)
 
-    params = {"engine": "google", "q": q, "num": max_results, "api_key": SEARCH_API_KEY}
+    params = {"engine": "google", "q": q, "num": max_results, "api_key": api_key}
     try:
         data = _get_json("https://serpapi.com/search", params=params, timeout=SEARCH_TIMEOUT)
         items = (data or {}).get("organic_results") or []
@@ -410,8 +427,8 @@ def web_search(query: str, max_results: int = 3) -> str:
             lines.append(f"- {title}: {it['snippet']}" if title else f"- {it['snippet']}")
     result = "\n".join(lines)
 
-    if len(_SEARCH_CACHE) >= 64:
-        _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
+    if len(_SEARCH_CACHE) >= _SEARCH_CACHE_MAX:
+        _SEARCH_CACHE.popitem(last=False)
     _SEARCH_CACHE[key] = (time.monotonic(), result)
     return result
 
@@ -431,6 +448,23 @@ def _is_error_text(text: str) -> bool:
         or (len(t) <= 300 and any(f in t for f in _ERROR_FRAGMENTS))
         or t.lower().startswith(_REFUSAL_PREFIXES)
     )
+
+
+def _extract_text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            b.get("text", "")
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+        )
+    if isinstance(content, dict):
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        if isinstance(content.get("content"), str):
+            return content["content"]
+    return str(content or "")
 
 
 # ----------------------------------------------------------------------
@@ -454,7 +488,7 @@ def build_prompt(
         role = turn.get("role", "user")
         if role not in ("user", "assistant", "system"):
             role = "assistant" if role == "model" else "user"
-        content = (turn.get("content") or "").strip()
+        content = _extract_text_from_content(turn.get("content")).strip()
         if not content or _is_error_text(content):
             continue
         content = content[:MAX_MESSAGE_CHARS]
@@ -473,18 +507,6 @@ def build_prompt(
     return messages
 
 
-def _extract_text_from_content(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            b.get("text", "")
-            for b in content
-            if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
-        )
-    return str(content or "")
-
-
 # ----------------------------------------------------------------------
 # Clients
 # ----------------------------------------------------------------------
@@ -493,16 +515,17 @@ class BaseModelClient:
     LABEL = "Base"
     DEFAULT_MODEL = ""
 
-    def __init__(self, model: str | None = None, temperature: float = 0.7):
+    def __init__(self, model: str | None = None, temperature: float = 0.7, api_key: str | None = None):
         self.model = model or self.DEFAULT_MODEL
         self.temperature = temperature
+        self._override_key = (api_key or "").strip() if api_key is not None else None
         self.name = self.provider
 
     def _api_key(self) -> str:
         raise NotImplementedError
 
     def _require_key(self) -> str:
-        key = self._api_key()
+        key = self._override_key if self._override_key is not None else self._api_key()
         if not key:
             raise LLMError(f"{self.provider.upper()}_API_KEY chưa được thiết lập.")
         return key
@@ -582,12 +605,12 @@ class GroqClient(_OpenAICompatClient):
     ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 
     def _api_key(self) -> str:
-        return GROQ_API_KEY
+        return _get_secret("GROQ_API_KEY", GROQ_API_KEY)
 
     def _extra_payload(self) -> Dict[str, Any]:
-        # Chỉ GPT-OSS hỗ trợ reasoning_effort; "low" giúp chữ đầu tiên hiện ra sớm hơn rõ rệt
-        if GROQ_REASONING_EFFORT in ("low", "medium", "high") and "gpt-oss" in self.model.lower():
-            return {"reasoning_effort": GROQ_REASONING_EFFORT}
+        effort = _get_secret("GROQ_REASONING_EFFORT", GROQ_REASONING_EFFORT).lower()
+        if effort in ("low", "medium", "high") and "gpt-oss" in self.model.lower():
+            return {"reasoning_effort": effort}
         return {}
 
 
@@ -596,7 +619,7 @@ class OpenRouterClient(_OpenAICompatClient):
     ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 
     def _api_key(self) -> str:
-        return OPENROUTER_API_KEY
+        return _get_secret("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -618,11 +641,11 @@ class GeminiClient(BaseModelClient):
     GENERATE_ENDPOINT = BASE + "generateContent"
 
     def _api_key(self) -> str:
-        keys = _get_gemini_keys()
-        return keys[0] if keys else ""
+        keys = _get_gemini_keys() or GEMINI_API_KEYS
+        return keys[0] if keys else GEMINI_API_KEY
 
-    def _headers_with_key(self, api_key: str) -> Dict[str, str]:
-        return {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    def _headers(self) -> Dict[str, str]:
+        return {"x-goog-api-key": self._require_key(), "Content-Type": "application/json"}
 
     def _build_payload(self, messages: List[Dict[str, Any]], stream: bool) -> Dict[str, Any]:
         system_parts: List[Dict[str, str]] = []
@@ -664,17 +687,9 @@ class GeminiClient(BaseModelClient):
             p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")
         )
 
-    def _ordered_gemini_keys(self) -> List[str]:
-        all_keys = _get_gemini_keys()
-        if not all_keys:
-            return []
-        active = [k for k in all_keys if not _is_key_cooling("gemini", k)]
-        cooling = [k for k in all_keys if _is_key_cooling("gemini", k)]
-        return active + cooling
-
-    def _stream_with_key(self, payload: Dict[str, Any], api_key: str) -> Iterator[str]:
+    def _stream_text(self, payload: Dict[str, Any]) -> Iterator[str]:
         url = self.STREAM_ENDPOINT.format(model=self.model)
-        headers = self._headers_with_key(api_key)
+        headers = self._headers()
         with _post_json(url, headers=headers, payload=payload, params={"alt": "sse"}, stream=True) as resp:
             _check(resp, self.LABEL)
             for chunk in _sse_json(resp):
@@ -682,63 +697,11 @@ class GeminiClient(BaseModelClient):
                 if text:
                     yield text
 
-    def _generate_with_key(self, payload: Dict[str, Any], api_key: str) -> str:
+    def _generate_text(self, payload: Dict[str, Any]) -> str:
         url = self.GENERATE_ENDPOINT.format(model=self.model)
-        resp = _post_json(url, headers=self._headers_with_key(api_key), payload=payload, stream=False)
+        resp = _post_json(url, headers=self._headers(), payload=payload, stream=False)
         _check(resp, self.LABEL)
         return self._parts_text(resp.json() or {})
-
-    def _run_across_keys(
-        self,
-        payload: Dict[str, Any],
-        runner: Callable[[Dict[str, Any], str], Iterator[str]],
-    ) -> Iterator[str]:
-        keys = self._ordered_gemini_keys()
-        if not keys:
-            raise LLMError("GEMINI_API_KEY chưa được thiết lập.")
-
-        last_exc: Exception | None = None
-        for idx, api_key in enumerate(keys, start=1):
-            for attempt in (1, 2):
-                emitted = False
-                try:
-                    for chunk in runner(payload, api_key):
-                        if chunk:
-                            emitted = True
-                            yield chunk
-                    if emitted:
-                        return
-                    raise LLMError("Mô hình Gemini không trả về nội dung văn bản.")
-                except Exception as exc:
-                    if emitted:
-                        raise
-                    last_exc = exc
-                    retry, cooldown = _failure_policy(exc)
-                    log.warning(
-                        "Gemini key #%d lỗi (lần %d): %s",
-                        idx,
-                        attempt,
-                        _describe(exc),
-                    )
-                    if retry and attempt == 1:
-                        time.sleep(0.5)
-                        continue
-                    if cooldown:
-                        _cool_key("gemini", api_key, cooldown)
-                    break
-
-        raise last_exc or LLMError("Tất cả API key Gemini đều lỗi.")
-
-    def _stream_text(self, payload: Dict[str, Any]) -> Iterator[str]:
-        return self._run_across_keys(payload, self._stream_with_key)
-
-    def _generate_text(self, payload: Dict[str, Any]) -> str:
-        def _single_iter(p: Dict[str, Any], k: str) -> Iterator[str]:
-            txt = (self._generate_with_key(p, k) or "").strip()
-            if txt:
-                yield txt
-
-        return "".join(self._run_across_keys(payload, _single_iter)).strip()
 
 
 _PROVIDERS: Dict[str, Tuple[type, str]] = {
@@ -747,9 +710,9 @@ _PROVIDERS: Dict[str, Tuple[type, str]] = {
     "openrouter": (OpenRouterClient, OPENROUTER_FREE_AUTO),
 }
 _KEYS = {
-    "gemini": lambda: bool(_get_gemini_keys()),
-    "groq": lambda: bool(GROQ_API_KEY),
-    "openrouter": lambda: bool(OPENROUTER_API_KEY),
+    "gemini": lambda: bool(_get_gemini_keys() or GEMINI_API_KEYS or _get_secret("GEMINI_API_KEY", GEMINI_API_KEY)),
+    "groq": lambda: bool(_get_secret("GROQ_API_KEY", GROQ_API_KEY)),
+    "openrouter": lambda: bool(_get_secret("OPENROUTER_API_KEY", OPENROUTER_API_KEY)),
 }
 
 
@@ -772,13 +735,15 @@ def _normalize_model_target(model_name: str | None) -> str:
     return f"groq:{raw}"
 
 
-def _build_client_for_target(target: str, temperature: float) -> BaseModelClient:
+def _build_client_for_target(
+    target: str, temperature: float, api_key: str | None = None
+) -> BaseModelClient:
     normalized = _normalize_model_target(target)
     provider, _, model_id = normalized.partition(":")
     if provider not in _PROVIDERS:
-        return GroqClient(model=normalized, temperature=temperature)
+        return GroqClient(model=normalized, temperature=temperature, api_key=api_key)
     cls, default_model = _PROVIDERS[provider]
-    return cls(model=model_id.strip() or default_model, temperature=temperature)
+    return cls(model=model_id.strip() or default_model, temperature=temperature, api_key=api_key)
 
 
 def _has_key(target: str) -> bool:
@@ -792,7 +757,6 @@ def model_has_key(model_name: str | None) -> bool:
 
 
 _COOLDOWN: Dict[str, float] = {}
-_KEY_COOLDOWN: Dict[str, float] = {}
 
 
 def _cool(target: str, seconds: float) -> None:
@@ -803,23 +767,24 @@ def _is_cooling(target: str) -> bool:
     return _COOLDOWN.get(target, 0.0) > time.monotonic()
 
 
-def _key_slot(provider: str, api_key: str) -> str:
-    return f"{provider}:{api_key[-6:]}"
-
-
-def _cool_key(provider: str, api_key: str, seconds: float) -> None:
-    _KEY_COOLDOWN[_key_slot(provider, api_key)] = time.monotonic() + seconds
-
-
-def _is_key_cooling(provider: str, api_key: str) -> bool:
-    return _KEY_COOLDOWN.get(_key_slot(provider, api_key), 0.0) > time.monotonic()
-
-
 def _get_candidate_targets(model_name: str | None) -> List[str]:
     primary = _normalize_model_target(model_name)
     pool = [primary, *FALLBACK_ORDER.get(primary, ()), *MODEL_OPTIONS.values()]
     ordered = list(dict.fromkeys(pool))
     return [t for t in ordered if not _is_cooling(t)] + [t for t in ordered if _is_cooling(t)]
+
+
+def _iter_target_invocations(
+    candidates: List[str], temperature: float
+) -> Iterator[Tuple[str, BaseModelClient]]:
+    for target in candidates:
+        provider = target.split(":", 1)[0]
+        if provider == "gemini":
+            gemini_keys = _get_gemini_keys() or GEMINI_API_KEYS
+            for k in gemini_keys:
+                yield target, _build_client_for_target(target, temperature, api_key=k)
+        elif _has_key(target):
+            yield target, _build_client_for_target(target, temperature)
 
 
 def build_enriched_prompt(user_prompt: str, uploaded_file=None) -> tuple[str, str | None]:
@@ -920,8 +885,10 @@ def _is_transport_err(exc: Exception) -> bool:
 
 
 def _failure_policy(exc: Exception) -> Tuple[bool, float]:
-    """Trả về (có nên thử lại cùng model/key không, số giây cho 'nghỉ')."""
+    """Trả về (có nên thử lại cùng model không, số giây cho model 'nghỉ')."""
     status = getattr(exc, "status", None)
+    if status is None and HAS_HTTPX and httpx is not None and isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
     if status == 429:
         return False, min(getattr(exc, "retry_after", None) or 60.0, 300.0)
     if status in (401, 402, 403, 404):
@@ -935,20 +902,23 @@ def _describe(exc: Exception | None) -> str:
     return (str(exc) or type(exc).__name__) if exc else "không rõ"
 
 
-def _failover(
-    candidates: List[str],
-    temperature: float,
-    call: Callable[[BaseModelClient], Iterator[str]],
-) -> Iterator[str]:
-    usable = [t for t in candidates if _has_key(t)]
-    if not usable:
+def _ensure_any_key(candidates: List[str]) -> None:
+    if not any(_has_key(t) for t in candidates):
         raise RuntimeError(
             "Chưa cấu hình API key nào (GROQ_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY)."
         )
 
+
+def _failover_stream(
+    candidates: List[str],
+    temperature: float,
+    call: Callable[[BaseModelClient], Iterator[str]],
+) -> Iterator[str]:
+    _ensure_any_key(candidates)
     last_exc: Exception | None = None
-    for target in usable:
-        client = _build_client_for_target(target, temperature)
+    tried: List[str] = []
+    for target, client in _iter_target_invocations(candidates, temperature):
+        tried.append(target)
         for attempt in (1, 2):
             emitted = False
             try:
@@ -973,7 +943,39 @@ def _failover(
                 break
 
     raise RuntimeError(
-        f"Tất cả model đã thử ({', '.join(usable)}) đều lỗi: {_describe(last_exc)}"
+        f"Tất cả model đã thử ({', '.join(dict.fromkeys(tried))}) đều lỗi: {_describe(last_exc)}"
+    )
+
+
+def _failover_generate(
+    candidates: List[str],
+    temperature: float,
+    call: Callable[[BaseModelClient], str],
+) -> str:
+    _ensure_any_key(candidates)
+    last_exc: Exception | None = None
+    tried: List[str] = []
+    for target, client in _iter_target_invocations(candidates, temperature):
+        tried.append(target)
+        for attempt in (1, 2):
+            try:
+                text = (call(client) or "").strip()
+                if text:
+                    return text
+                raise LLMError("Mô hình không trả về nội dung văn bản.")
+            except Exception as exc:
+                last_exc = exc
+                retry, cooldown = _failure_policy(exc)
+                log.warning("Model %s lỗi (lần %d): %s", target, attempt, _describe(exc))
+                if retry and attempt == 1:
+                    time.sleep(0.5)
+                    continue
+                if cooldown:
+                    _cool(target, cooldown)
+                break
+
+    raise RuntimeError(
+        f"Tất cả model đã thử ({', '.join(dict.fromkeys(tried))}) đều lỗi: {_describe(last_exc)}"
     )
 
 
@@ -997,7 +999,7 @@ def stream_reply(
 
     messages = _prepare_messages(cleaned, history, system_instruction)
     candidates = _get_candidate_targets(model_name)
-    yield from _failover(candidates, temperature, lambda c: c.stream(messages))
+    yield from _failover_stream(candidates, temperature, lambda c: c.stream(messages))
 
 
 def generate_reply(
@@ -1013,7 +1015,4 @@ def generate_reply(
 
     messages = _prepare_messages(cleaned, history, system_instruction)
     candidates = _get_candidate_targets(model_name)
-    parts = _failover(
-        candidates, temperature, lambda c: iter([(c.generate(messages) or "").strip()])
-    )
-    return "".join(parts).strip()
+    return _failover_generate(candidates, temperature, lambda c: c.generate(messages))
