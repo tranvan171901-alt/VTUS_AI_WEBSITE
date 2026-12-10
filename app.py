@@ -38,7 +38,7 @@ SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Chỉ nhận tài liệu (đã bỏ ảnh)
 ALLOWED_UPLOAD_TYPES = ["pdf", "docx", "csv", "xlsx", "txt"]
-HISTORY_LIMIT = 6          # số tin nhắn lịch sử gửi kèm mỗi lượt
+HISTORY_LIMIT = 12         # số tin nhắn lịch sử gửi kèm mỗi lượt (đồng bộ với brain.py)
 TIMER_TICK = 0.1           # giây: tần suất cập nhật đồng hồ khi AI đang suy nghĩ
 RENDER_INTERVAL = 0.05     # giây: tần suất vẽ lại chữ khi đang stream
 
@@ -109,6 +109,11 @@ def _session_file(session_id: str) -> Path:
     return SESSIONS_DIR / f"{safe_id}.json"
 
 
+def _sort_sessions_in_state() -> None:
+    if "sessions" in st.session_state and isinstance(st.session_state.sessions, list):
+        st.session_state.sessions.sort(key=lambda s: str(s.get("updated_at") or ""), reverse=True)
+
+
 def _create_new_session_record(title: str = "Cuộc trò chuyện mới") -> dict:
     now = datetime.now().isoformat(timespec="seconds")
     record = {
@@ -158,6 +163,7 @@ def _save_session_record(record: dict) -> None:
     payload = json.dumps(record, ensure_ascii=False, indent=2)
     tmp_path.write_text(payload, encoding="utf-8")
     tmp_path.replace(path)
+    _sort_sessions_in_state()
 
 
 def _delete_session_record(session_id: str) -> None:
@@ -348,18 +354,35 @@ def _run_assistant_turn(
     first_token: float | None = None
     text = ""
     worker_error: Exception | None = None
+    user_stopped = False
 
     with st.chat_message("assistant"):
         status_ph = st.empty()   # dòng "⏳ Đang suy nghĩ... 3.2s"
         body_ph = st.empty()     # nội dung trả lời
+        stop_ph = st.empty()     # nút "⏹ Dừng phản hồi" khi đang stream
+
         stage = "Đang tra cứu Internet" if will_search else "Đang suy nghĩ"
         started = time.monotonic()
         status_ph.markdown(_thinking_label(stage, 0.0))
 
         q, stop = _start_worker(_work)
+
+        def _on_stop_click() -> None:
+            stop.set()
+
+        stop_ph.button(
+            "⏹ Dừng phản hồi",
+            key=f"stop_stream_{session['id']}_{uuid.uuid4().hex[:6]}",
+            on_click=_on_stop_click,
+        )
+
         last_draw = 0.0
         try:
             while True:
+                if stop.is_set() and not user_stopped:
+                    user_stopped = True
+                    break
+
                 try:
                     kind, value = q.get(timeout=TIMER_TICK)
                 except queue.Empty:
@@ -387,13 +410,17 @@ def _run_assistant_turn(
                 elif kind == "end":
                     break
         finally:
-            stop.set()  # nếu trang bị rerun giữa chừng, luồng nền tự dừng
+            stop.set()  # đảm bảo luồng nền dừng hẳn
+            stop_ph.empty()
 
         elapsed = time.monotonic() - started
         status_ph.empty()
         text = text.strip()
 
-        if not text and worker_error is not None:
+        if user_stopped and not text:
+            error_text = "Đã dừng phản hồi theo yêu cầu."
+            body_ph.markdown(f"⏹ {error_text}")
+        elif not text and worker_error is not None:
             error_text = f"Đã xảy ra lỗi khi gọi mô hình: {worker_error}"
             body_ph.markdown(error_text)
         elif not text:
@@ -402,7 +429,11 @@ def _run_assistant_turn(
         else:
             reply = text
             body_ph.markdown(reply)
-            if worker_error is not None:  # giữ lại phần đã nhận được thay vì mất sạch
+            if user_stopped:
+                note = "Đã dừng phản hồi giữa chừng."
+                st.caption(f"⏹ {note}")
+                st.session_state.flash_notes.append(f"⏹ {note}")
+            elif worker_error is not None:  # giữ lại phần đã nhận được thay vì mất sạch
                 note = f"Phản hồi bị ngắt giữa chừng: {worker_error}"
                 st.warning(note)
                 st.session_state.flash_notes.append(f"⚠️ {note}")
@@ -417,6 +448,9 @@ def _run_assistant_turn(
         st.session_state.last_error = None
         st.session_state.last_failed_prompt = None
     else:
+        # Vẫn cập nhật thời gian & lưu phiên để không mất tin nhắn user vừa gửi khi API lỗi
+        session["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        _save_session_record(session)
         st.session_state.last_failed_prompt = effective_prompt
         st.session_state.last_error = error_text or reply or "Không nhận được phản hồi."
 
