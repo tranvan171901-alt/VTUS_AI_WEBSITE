@@ -2,14 +2,12 @@ from __future__ import annotations
 
 # modules/brain.py
 # ------------------------------------------------------------
-# Gọi các mô hình AI đám mây (Groq, Gemini, OpenRouter) để trả lời câu hỏi
+# Gọi các mô hình AI đám mây (Groq, Gemini, NVIDIA NIM, OpenRouter) để trả lời câu hỏi
 # - CHỈ xử lý văn bản (đã BỎ phần đọc hình ảnh); đọc Word/PDF/CSV/XLSX/TXT vẫn giữ
 # - Hỗ trợ streaming (Iterator[str]) và trả về chuỗi đầy đủ (str)
-# - Ghép system prompt, lịch sử hội thoại, ngữ cảnh tìm kiếm web
+# - Ghép system prompt, lịch sử hội thoại, ngữ cảnh tìm kiếm web & tài liệu đính kèm
 # - Hỗ trợ nhiều API key Gemini qua GEMINI_API_KEY / GEMINI_API_KEY_2 / GEMINI_API_KEYS
 # - Tự động chuyển model dự phòng; retry lỗi tạm thời; tạm "nghỉ" model hay lỗi
-# - Groq chạy mức bình thường theo mặc định; web search timeout ngắn,
-#   không tìm web lặp hai lần
 # - API key: CHỈ đọc từ env / .env / st.secrets (không có key mặc định trong code)
 # ------------------------------------------------------------
 
@@ -44,11 +42,11 @@ log = logging.getLogger("brain")
 if not HAS_HTTPX:
     log.warning("Chưa cài httpx -> chữ sẽ hiện một lần thay vì chạy dần. Chạy: pip install httpx")
 
-try:  # nạp file .env ở thư mục gốc dự án (ngang hàng app.py)
+try:  # nạp file .env ở thư mục gốc dự án (ưu tiên biến môi trường / st.secrets có sẵn)
     from dotenv import load_dotenv
 
     _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
-    load_dotenv(dotenv_path=_ENV_PATH, override=True)
+    load_dotenv(dotenv_path=_ENV_PATH, override=False)
 except ImportError:
     pass
 
@@ -108,12 +106,16 @@ def _get_gemini_keys() -> List[str]:
 GROQ_API_KEY = _get_secret("GROQ_API_KEY")
 GEMINI_API_KEYS: List[str] = _get_gemini_keys()
 GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
+NVIDIA_API_KEY = _get_secret("NVIDIA_API_KEY")
 OPENROUTER_API_KEY = _get_secret("OPENROUTER_API_KEY")
 SEARCH_API_KEY = _get_secret("SERPAPI_KEY")
 
 GEMINI_MODEL_1 = _get_secret("GEMINI_MODEL_1", "gemini-3.8-flash")
 GROQ_MODEL_1 = _get_secret("GROQ_MODEL_1", "openai/gpt-oss-120b")
 GROQ_MODEL_2 = _get_secret("GROQ_MODEL_2", "openai/gpt-oss-20b")
+NVIDIA_MODEL_1 = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3.5-lightning-30b-a3b")
+NVIDIA_MODEL_2 = _get_secret("NVIDIA_MODEL_2", "google/gemma-4-31b-it")
+NVIDIA_MODEL_3 = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-v4.1-flash")
 OPENROUTER_FREE_AUTO = _get_secret("OPENROUTER_FREE_AUTO", "openrouter/free")
 # Tên biến cũ OPENROUTER_VISION_FREE vẫn được đọc để .env cũ không bị lỗi
 OPENROUTER_GEMMA_FREE = _get_secret("OPENROUTER_GEMMA_FREE") or _get_secret(
@@ -123,26 +125,31 @@ OPENROUTER_REASONING_FREE = _get_secret(
     "OPENROUTER_REASONING_FREE", "nvidia/nemotron-3-ultra:free"
 )
 
-MAX_HISTORY_TURNS = _num("MAX_HISTORY_TURNS", 8)
-MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 3500)
+MAX_HISTORY_TURNS = _num("MAX_HISTORY_TURNS", 12)
+MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 4000)
 MAX_OUTPUT_TOKENS = _num("MAX_OUTPUT_TOKENS", 4096)
 REQUEST_TIMEOUT = _num("LLM_TIMEOUT_SECONDS", 45.0, float)
 SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 6.0, float)
-MAX_DOC_CHARS = _num("MAX_DOC_CHARS", 20000)
+MAX_DOC_CHARS = _num("MAX_DOC_CHARS", 60000)
 WEB_SEARCH_MODE = _get_secret("WEB_SEARCH_MODE", "auto").lower()
 # Mặc định để trống -> chạy mức bình thường của model; chỉ gửi khi cấu hình rõ low/medium/high
 GROQ_REASONING_EFFORT = _get_secret("GROQ_REASONING_EFFORT", "").lower()
 
 # Chỉ dùng để nhận ra tệp ảnh lỡ bị đính kèm (ảnh không còn được đọc)
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_DOC_BLOCK_HEADER = "Dựa vào nội dung tệp dưới đây để trả lời:\n\n"
+_DOC_QUESTION_SEP = "\n\n=== CÂU HỎI ===\n"
 
 # ----------------------------------------------------------------------
-# Danh sách model (Gemini mặc định ở đầu)
+# Danh sách model (Gemini mặc định ở đầu, kèm Groq, NVIDIA NIM, OpenRouter)
 # ----------------------------------------------------------------------
 MODEL_OPTIONS: Dict[str, str] = {
     "Gemini (Flash)": f"gemini:{GEMINI_MODEL_1}",
     "Groq (GPT-OSS 120B)": f"groq:{GROQ_MODEL_1}",
     "Groq (GPT-OSS 20B)": f"groq:{GROQ_MODEL_2}",
+    "NVIDIA (Nemotron 3.5 Lightning 30B)": f"nvidia:{NVIDIA_MODEL_1}",
+    "NVIDIA (Gemma 4 31B)": f"nvidia:{NVIDIA_MODEL_2}",
+    "NVIDIA (DeepSeek V4.1 Flash)": f"nvidia:{NVIDIA_MODEL_3}",
     "OpenRouter (Auto Free)": f"openrouter:{OPENROUTER_FREE_AUTO}",
     "OpenRouter (Gemma 4 26B Free)": f"openrouter:{OPENROUTER_GEMMA_FREE}",
     "OpenRouter (Nemotron Ultra Free)": f"openrouter:{OPENROUTER_REASONING_FREE}",
@@ -153,31 +160,55 @@ DEFAULT_MODEL = next(iter(MODEL_OPTIONS.values()))
 FALLBACK_ORDER: Dict[str, tuple[str, ...]] = {
     f"gemini:{GEMINI_MODEL_1}": (
         f"groq:{GROQ_MODEL_1}",
+        f"nvidia:{NVIDIA_MODEL_1}",
         f"openrouter:{OPENROUTER_FREE_AUTO}",
         f"groq:{GROQ_MODEL_2}",
     ),
     f"groq:{GROQ_MODEL_1}": (
         f"gemini:{GEMINI_MODEL_1}",
+        f"nvidia:{NVIDIA_MODEL_1}",
         f"openrouter:{OPENROUTER_FREE_AUTO}",
         f"groq:{GROQ_MODEL_2}",
     ),
     f"groq:{GROQ_MODEL_2}": (
-        f"gemini:{GEMINI_MODEL_1}",
-        f"openrouter:{OPENROUTER_FREE_AUTO}",
         f"groq:{GROQ_MODEL_1}",
+        f"gemini:{GEMINI_MODEL_1}",
+        f"nvidia:{NVIDIA_MODEL_1}",
+        f"openrouter:{OPENROUTER_FREE_AUTO}",
+    ),
+    f"nvidia:{NVIDIA_MODEL_1}": (
+        f"nvidia:{NVIDIA_MODEL_2}",
+        f"gemini:{GEMINI_MODEL_1}",
+        f"groq:{GROQ_MODEL_1}",
+        f"openrouter:{OPENROUTER_FREE_AUTO}",
+    ),
+    f"nvidia:{NVIDIA_MODEL_2}": (
+        f"nvidia:{NVIDIA_MODEL_1}",
+        f"gemini:{GEMINI_MODEL_1}",
+        f"groq:{GROQ_MODEL_1}",
+        f"openrouter:{OPENROUTER_FREE_AUTO}",
+    ),
+    f"nvidia:{NVIDIA_MODEL_3}": (
+        f"nvidia:{NVIDIA_MODEL_1}",
+        f"gemini:{GEMINI_MODEL_1}",
+        f"groq:{GROQ_MODEL_1}",
+        f"openrouter:{OPENROUTER_FREE_AUTO}",
     ),
     f"openrouter:{OPENROUTER_FREE_AUTO}": (
         f"gemini:{GEMINI_MODEL_1}",
         f"groq:{GROQ_MODEL_1}",
+        f"nvidia:{NVIDIA_MODEL_1}",
         f"openrouter:{OPENROUTER_GEMMA_FREE}",
     ),
     f"openrouter:{OPENROUTER_GEMMA_FREE}": (
         f"gemini:{GEMINI_MODEL_1}",
+        f"nvidia:{NVIDIA_MODEL_2}",
         f"openrouter:{OPENROUTER_FREE_AUTO}",
         f"groq:{GROQ_MODEL_1}",
     ),
     f"openrouter:{OPENROUTER_REASONING_FREE}": (
         f"gemini:{GEMINI_MODEL_1}",
+        f"nvidia:{NVIDIA_MODEL_1}",
         f"openrouter:{OPENROUTER_FREE_AUTO}",
         f"groq:{GROQ_MODEL_1}",
     ),
@@ -467,6 +498,15 @@ def _extract_text_from_content(content: Any) -> str:
     return str(content or "")
 
 
+def _split_attached_docs(raw_prompt: str) -> Tuple[str, str]:
+    """Tách riêng nội dung tệp đính kèm khỏi câu hỏi để đưa vào khối system."""
+    text = (raw_prompt or "").strip()
+    if text.startswith(_DOC_BLOCK_HEADER) and _DOC_QUESTION_SEP in text:
+        doc_part, _, question_part = text[len(_DOC_BLOCK_HEADER):].partition(_DOC_QUESTION_SEP)
+        return question_part.strip() or "Hãy tóm tắt nội dung chính.", doc_part.strip()
+    return text, ""
+
+
 # ----------------------------------------------------------------------
 # Helper – Ghép prompt (chỉ văn bản)
 # ----------------------------------------------------------------------
@@ -503,7 +543,20 @@ def build_prompt(
     if web_context and web_context.strip():
         messages.append({"role": "system", "content": f"Web search context:\n{web_context.strip()}"})
 
-    messages.append({"role": "user", "content": (user_prompt or "").strip()})
+    clean_question, doc_context = _split_attached_docs(user_prompt)
+    if doc_context:
+        messages.append(
+            {
+                "role": "system",
+                "content": (
+                    "Tài liệu tham khảo do người dùng đính kèm "
+                    "(hãy dựa vào nội dung này để trả lời câu hỏi kế tiếp):\n\n"
+                    f"{doc_context}"
+                ),
+            }
+        )
+
+    messages.append({"role": "user", "content": clean_question})
     return messages
 
 
@@ -547,7 +600,7 @@ class BaseModelClient:
 
 
 class _OpenAICompatClient(BaseModelClient):
-    """Dùng chung cho Groq và OpenRouter (chuẩn OpenAI chat/completions)."""
+    """Dùng chung cho Groq, NVIDIA NIM và OpenRouter (chuẩn OpenAI chat/completions)."""
 
     ENDPOINT = ""
 
@@ -612,6 +665,14 @@ class GroqClient(_OpenAICompatClient):
         if effort in ("low", "medium", "high") and "gpt-oss" in self.model.lower():
             return {"reasoning_effort": effort}
         return {}
+
+
+class NvidiaClient(_OpenAICompatClient):
+    provider, LABEL, DEFAULT_MODEL = "nvidia", "NVIDIA NIM", NVIDIA_MODEL_1
+    ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+    def _api_key(self) -> str:
+        return _get_secret("NVIDIA_API_KEY", NVIDIA_API_KEY)
 
 
 class OpenRouterClient(_OpenAICompatClient):
@@ -707,11 +768,13 @@ class GeminiClient(BaseModelClient):
 _PROVIDERS: Dict[str, Tuple[type, str]] = {
     "gemini": (GeminiClient, GEMINI_MODEL_1),
     "groq": (GroqClient, GROQ_MODEL_1),
+    "nvidia": (NvidiaClient, NVIDIA_MODEL_1),
     "openrouter": (OpenRouterClient, OPENROUTER_FREE_AUTO),
 }
 _KEYS = {
     "gemini": lambda: bool(_get_gemini_keys() or GEMINI_API_KEYS or _get_secret("GEMINI_API_KEY", GEMINI_API_KEY)),
     "groq": lambda: bool(_get_secret("GROQ_API_KEY", GROQ_API_KEY)),
+    "nvidia": lambda: bool(_get_secret("NVIDIA_API_KEY", NVIDIA_API_KEY)),
     "openrouter": lambda: bool(_get_secret("OPENROUTER_API_KEY", OPENROUTER_API_KEY)),
 }
 
@@ -730,7 +793,11 @@ def _normalize_model_target(model_name: str | None) -> str:
     raw = raw.removeprefix("models/")
     if raw.startswith("gemini"):
         return f"gemini:{raw}"
-    if "/" in raw or raw.endswith(":free"):
+    if raw.endswith(":free"):
+        return f"openrouter:{raw}"
+    if raw.startswith(("nvidia/", "deepseek-ai/", "moonshotai/", "google/gemma-4-31b")):
+        return f"nvidia:{raw}"
+    if "/" in raw:
         return f"openrouter:{raw}"
     return f"groq:{raw}"
 
@@ -839,9 +906,9 @@ def build_enriched_prompt(user_prompt: str, uploaded_file=None) -> tuple[str, st
         return q, note
 
     prompt = (
-        "Dựa vào nội dung tệp dưới đây để trả lời:\n\n"
+        f"{_DOC_BLOCK_HEADER}"
         + "\n\n".join(blocks)
-        + f"\n\n=== CÂU HỎI ===\n{q}"
+        + f"{_DOC_QUESTION_SEP}{q}"
     )
     return prompt, note
 
@@ -852,6 +919,7 @@ def _prepare_messages(
     system_instruction: str,
 ) -> List[Dict[str, Any]]:
     system_instruction = system_instruction or ""
+    question_only, _ = _split_attached_docs(prompt)
 
     # app.py đã dựng sẵn system prompt (kèm kết quả tìm web nếu có) -> KHÔNG tìm web lần nữa
     if _STYLE_MARK in system_instruction:
@@ -862,8 +930,8 @@ def _prepare_messages(
         )
 
     web_ctx = ""
-    if _SEARCH_HEADER not in system_instruction and prompt.strip() and _needs_web(prompt):
-        web_ctx = web_search(prompt)
+    if _SEARCH_HEADER not in system_instruction and question_only.strip() and _needs_web(question_only):
+        web_ctx = web_search(question_only)
     return build_prompt(
         user_prompt=prompt,
         history=history or [],
@@ -905,7 +973,7 @@ def _describe(exc: Exception | None) -> str:
 def _ensure_any_key(candidates: List[str]) -> None:
     if not any(_has_key(t) for t in candidates):
         raise RuntimeError(
-            "Chưa cấu hình API key nào (GROQ_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY)."
+            "Chưa cấu hình API key nào (GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY / OPENROUTER_API_KEY)."
         )
 
 
