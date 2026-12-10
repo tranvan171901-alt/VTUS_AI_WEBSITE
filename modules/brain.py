@@ -141,77 +141,33 @@ _DOC_BLOCK_HEADER = "Dựa vào nội dung tệp dưới đây để trả lời
 _DOC_QUESTION_SEP = "\n\n=== CÂU HỎI ===\n"
 
 # ----------------------------------------------------------------------
-# Danh sách model (Gemini mặc định ở đầu, kèm Groq, NVIDIA NIM, OpenRouter)
+# Danh sách model (ưu tiên tốc độ lên đầu, tên gọn & có viết tắt dễ hiểu)
 # ----------------------------------------------------------------------
 MODEL_OPTIONS: Dict[str, str] = {
-    "Gemini (Flash)": f"gemini:{GEMINI_MODEL_1}",
-    "Groq (GPT-OSS 120B)": f"groq:{GROQ_MODEL_1}",
-    "Groq (GPT-OSS 20B)": f"groq:{GROQ_MODEL_2}",
-    "NVIDIA (Nemotron 3.5 Lightning 30B)": f"nvidia:{NVIDIA_MODEL_1}",
-    "NVIDIA (Gemma 4 31B)": f"nvidia:{NVIDIA_MODEL_2}",
-    "NVIDIA (DeepSeek V4.1 Flash)": f"nvidia:{NVIDIA_MODEL_3}",
-    "OpenRouter (Auto Free)": f"openrouter:{OPENROUTER_FREE_AUTO}",
-    "OpenRouter (Gemma 4 26B Free)": f"openrouter:{OPENROUTER_GEMMA_FREE}",
-    "OpenRouter (Nemotron Ultra Free)": f"openrouter:{OPENROUTER_REASONING_FREE}",
+    "Groq · 20B (Fast)": f"groq:{GROQ_MODEL_2}",
+    "NV · Nemotron 30B (Fast)": f"nvidia:{NVIDIA_MODEL_1}",
+    "Gemini · Flash": f"gemini:{GEMINI_MODEL_1}",
+    "Groq · 120B (Pro)": f"groq:{GROQ_MODEL_1}",
+    "NV · Gemma 4 31B": f"nvidia:{NVIDIA_MODEL_2}",
+    "NV · DeepSeek V4.1": f"nvidia:{NVIDIA_MODEL_3}",
+    "OR · Auto Free": f"openrouter:{OPENROUTER_FREE_AUTO}",
 }
 
 DEFAULT_MODEL = next(iter(MODEL_OPTIONS.values()))
 
+_PRIORITY_ORDER: tuple[str, ...] = (
+    f"groq:{GROQ_MODEL_2}",
+    f"nvidia:{NVIDIA_MODEL_1}",
+    f"gemini:{GEMINI_MODEL_1}",
+    f"groq:{GROQ_MODEL_1}",
+    f"nvidia:{NVIDIA_MODEL_2}",
+    f"nvidia:{NVIDIA_MODEL_3}",
+    f"openrouter:{OPENROUTER_FREE_AUTO}",
+)
+
 FALLBACK_ORDER: Dict[str, tuple[str, ...]] = {
-    f"gemini:{GEMINI_MODEL_1}": (
-        f"groq:{GROQ_MODEL_1}",
-        f"nvidia:{NVIDIA_MODEL_1}",
-        f"openrouter:{OPENROUTER_FREE_AUTO}",
-        f"groq:{GROQ_MODEL_2}",
-    ),
-    f"groq:{GROQ_MODEL_1}": (
-        f"gemini:{GEMINI_MODEL_1}",
-        f"nvidia:{NVIDIA_MODEL_1}",
-        f"openrouter:{OPENROUTER_FREE_AUTO}",
-        f"groq:{GROQ_MODEL_2}",
-    ),
-    f"groq:{GROQ_MODEL_2}": (
-        f"groq:{GROQ_MODEL_1}",
-        f"gemini:{GEMINI_MODEL_1}",
-        f"nvidia:{NVIDIA_MODEL_1}",
-        f"openrouter:{OPENROUTER_FREE_AUTO}",
-    ),
-    f"nvidia:{NVIDIA_MODEL_1}": (
-        f"nvidia:{NVIDIA_MODEL_2}",
-        f"gemini:{GEMINI_MODEL_1}",
-        f"groq:{GROQ_MODEL_1}",
-        f"openrouter:{OPENROUTER_FREE_AUTO}",
-    ),
-    f"nvidia:{NVIDIA_MODEL_2}": (
-        f"nvidia:{NVIDIA_MODEL_1}",
-        f"gemini:{GEMINI_MODEL_1}",
-        f"groq:{GROQ_MODEL_1}",
-        f"openrouter:{OPENROUTER_FREE_AUTO}",
-    ),
-    f"nvidia:{NVIDIA_MODEL_3}": (
-        f"nvidia:{NVIDIA_MODEL_1}",
-        f"gemini:{GEMINI_MODEL_1}",
-        f"groq:{GROQ_MODEL_1}",
-        f"openrouter:{OPENROUTER_FREE_AUTO}",
-    ),
-    f"openrouter:{OPENROUTER_FREE_AUTO}": (
-        f"gemini:{GEMINI_MODEL_1}",
-        f"groq:{GROQ_MODEL_1}",
-        f"nvidia:{NVIDIA_MODEL_1}",
-        f"openrouter:{OPENROUTER_GEMMA_FREE}",
-    ),
-    f"openrouter:{OPENROUTER_GEMMA_FREE}": (
-        f"gemini:{GEMINI_MODEL_1}",
-        f"nvidia:{NVIDIA_MODEL_2}",
-        f"openrouter:{OPENROUTER_FREE_AUTO}",
-        f"groq:{GROQ_MODEL_1}",
-    ),
-    f"openrouter:{OPENROUTER_REASONING_FREE}": (
-        f"gemini:{GEMINI_MODEL_1}",
-        f"nvidia:{NVIDIA_MODEL_1}",
-        f"openrouter:{OPENROUTER_FREE_AUTO}",
-        f"groq:{GROQ_MODEL_1}",
-    ),
+    target: tuple(m for m in _PRIORITY_ORDER if m != target)
+    for target in MODEL_OPTIONS.values()
 }
 
 
@@ -654,7 +610,7 @@ class _OpenAICompatClient(BaseModelClient):
 
 
 class GroqClient(_OpenAICompatClient):
-    provider, LABEL, DEFAULT_MODEL = "groq", "Groq", GROQ_MODEL_1
+    provider, LABEL, DEFAULT_MODEL = "groq", "Groq", GROQ_MODEL_2
     ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 
     def _api_key(self) -> str:
@@ -766,9 +722,9 @@ class GeminiClient(BaseModelClient):
 
 
 _PROVIDERS: Dict[str, Tuple[type, str]] = {
-    "gemini": (GeminiClient, GEMINI_MODEL_1),
-    "groq": (GroqClient, GROQ_MODEL_1),
+    "groq": (GroqClient, GROQ_MODEL_2),
     "nvidia": (NvidiaClient, NVIDIA_MODEL_1),
+    "gemini": (GeminiClient, GEMINI_MODEL_1),
     "openrouter": (OpenRouterClient, OPENROUTER_FREE_AUTO),
 }
 _KEYS = {
