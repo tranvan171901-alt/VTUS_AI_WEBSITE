@@ -343,3 +343,16 @@ def save_message(role: str, content: str, chat_id: str | None = None) -> str:
 
     append_message(chats, target_id, role, content)
     return target_id
+    # ==================== TƯƠNG THÍCH VỚI app.py (DẠNG CHUỖI) ====================
+
+def load_memory() -> str:
+    """Trả về toàn bộ trí nhớ dài hạn dưới dạng chuỗi để hiển thị trên UI."""
+    items = load_memories()
+    return "\n".join(items)
+
+
+def save_memory(text: str) -> str:
+    """Lưu nội dung ô Trí nhớ dài hạn (mỗi dòng là một ghi nhớ)."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    saved = save_memories(lines)
+    return "\n".join(saved)
