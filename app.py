@@ -43,23 +43,42 @@ TIMER_TICK = 0.1           # giây: tần suất cập nhật đồng hồ khi A
 RENDER_INTERVAL = 0.05     # giây: tần suất vẽ lại chữ khi đang stream
 
 ALL_SUGGESTIONS = [
-    "Đố vui trắc nghiệm 5 câu hại não, hết câu mới lộ đáp án",
-    "Kể một câu chuyện ngắn plot twist cực gắt, đọc cuốn tới phút cuối",
-    "Tạo một tình huống giả tưởng 'nếu bạn có siêu năng lực...' và cho tôi lựa chọn",
-    "Gợi ý vài bộ phim, game hoặc nhạc chill hợp tâm trạng đang chán",
-    "Chơi trò đoán từ hoặc giải câu đố suy luận logic với tôi nhé",
-    "Viết một đoạn đối thoại ngắn vui nhộn giữa hai người bạn lâu ngày mới gặp",
-    "Hôm nay tâm trạng hơi lửng lơ, nói chuyện phiếm với tôi cho đỡ chán đi",
-    "Phân tích giúp mình một góc nhìn thú vị về thói quen trì hoãn",
-    "Nếu phải chọn chỉ 3 thứ mang theo khi đi xa dài ngày, bạn sẽ chọn gì và vì sao?",
-    "Đặt cho mình vài câu hỏi sâu một chút để tự nhìn lại bản thân cuối năm",
-    "Gợi ý vài cách kiếm thêm thu nhập nhỏ, thực tế mà không cần vốn lớn",
-    "Lên thực đơn ăn uống nhanh gọn, ngon miệng cho mấy ngày lười nấu nướng",
-    "Tóm tắt nhanh những xu hướng công nghệ và AI đáng chú ý hiện nay",
-    "Gợi ý cách sắp xếp lại bàn làm việc hoặc lịch trình ngày cho đỡ rối",
-    "Giải thích một khái niệm khó theo kiểu ví dụ đời thường, dễ nhớ nhất",
-    "Giúp mình rà lại code hoặc ý tưởng dự án cho gọn, mượt và ít lỗi hơn",
+    "Lên kế hoạch học và ôn tập hiệu quả trong 1 tuần",
+    "Giải thích nhanh khái niệm này bằng ví dụ thực tế, dễ hiểu",
+    "Tóm tắt ý chính giúp mình cho gọn và dễ nhớ",
+    "Gợi ý thực đơn ăn uống nhanh gọn, tiết kiệm hôm nay",
+    "Sắp xếp lại lịch trình ngày sao cho đỡ rối và bớt trễ việc",
+    "Kiểm tra và sửa lỗi giúp mình đoạn code hoặc văn bản này",
+    "So sánh ưu nhược điểm của 2 lựa chọn để mình dễ quyết định",
+    "Gợi ý cách quản lý chi tiêu cá nhân hằng tháng đơn giản",
+    "Soạn giúp mình tin nhắn hoặc email ngắn gọn, lịch sự",
+    "Tạo bộ câu hỏi ôn tập trắc nghiệm để tự kiểm tra kiến thức",
+    "Gợi ý cách khắc phục thói quen trì hoãn khi làm việc",
+    "Cập nhật thông tin mới nhất về chủ đề mình đang quan tâm",
 ]
+
+# Thu nhỏ nút gợi ý trên điện thoại để đỡ chiếm diện tích màn hình
+st.markdown(
+    """
+    <style>
+    @media (max-width: 640px) {
+        .vtus-quick-wrap .stButton > button {
+            font-size: 0.76rem !important;
+            line-height: 1.2 !important;
+            padding: 0.32rem 0.5rem !important;
+            min-height: 1.9rem !important;
+            white-space: normal !important;
+            text-align: left !important;
+        }
+        .vtus-quick-wrap [data-testid="column"] {
+            padding-left: 0.2rem !important;
+            padding-right: 0.2rem !important;
+        }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
 # ----------------------------------------------------------------------
@@ -112,15 +131,10 @@ def _session_file(session_id: str) -> Path:
     return target
 
 
-def _current_owner_sid() -> str:
-    return str(st.session_state.get("client_sid") or "")
-
-
 def _create_new_session_record(title: str = "Cuộc trò chuyện mới") -> dict:
     now = datetime.now().isoformat(timespec="seconds")
     record = {
         "id": str(uuid.uuid4())[:8],
-        "owner_sid": _current_owner_sid(),
         "title": title,
         "updated_at": now,
         "messages": [],
@@ -129,18 +143,14 @@ def _create_new_session_record(title: str = "Cuộc trò chuyện mới") -> dic
     return record
 
 
-def _load_all_sessions(owner_sid: str = "") -> list[dict]:
+def _load_all_sessions() -> list[dict]:
     sessions: list[dict] = []
     for path in SESSIONS_DIR.glob("*.json"):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("id"):
-                rec_owner = str(data.get("owner_sid") or "")
-                if owner_sid and rec_owner and rec_owner != owner_sid:
-                    continue
                 sessions.append({
                     "id": str(data["id"]),
-                    "owner_sid": rec_owner or owner_sid,
                     "title": str(data.get("title") or "Cuộc trò chuyện mới"),
                     "updated_at": str(data.get("updated_at") or ""),
                     "messages": data.get("messages") if isinstance(data.get("messages"), list) else [],
@@ -165,8 +175,6 @@ def _ensure_startup_empty_session(sessions: list[dict]) -> tuple[list[dict], str
 
 
 def _save_session_record(record: dict) -> None:
-    if not record.get("owner_sid") and _current_owner_sid():
-        record["owner_sid"] = _current_owner_sid()
     path = _session_file(record["id"])
     tmp_path = path.with_suffix(".json.tmp")
     payload = json.dumps(record, ensure_ascii=False, indent=2)
@@ -248,7 +256,14 @@ def _run_web_search(query: str) -> tuple[str, str]:
         if web_search is not None:
             fn = getattr(web_search, "search", None) or getattr(web_search, "search_web", None)
             if callable(fn):
-                raw = str(fn(query) or "").strip()
+                result = fn(query)
+                if isinstance(result, dict):
+                    if result.get("ok"):
+                        context = str(result.get("context_text") or "").strip()
+                        if context:
+                            return context, "Đã lấy dữ liệu từ Internet"
+                    return "", "Không tìm thấy dữ liệu Internet phù hợp"
+                raw = str(result or "").strip()
         if not raw:
             brain_fn = getattr(brain, "web_search", None)
             if callable(brain_fn):
@@ -440,11 +455,8 @@ def _run_assistant_turn(
 # ----------------------------------------------------------------------
 # Khởi tạo state
 # ----------------------------------------------------------------------
-if "client_sid" not in st.session_state:
-    st.session_state.client_sid = str(uuid.uuid4())[:12]
-
 if "sessions" not in st.session_state or "active_session_id" not in st.session_state:
-    loaded_sessions = _load_all_sessions(st.session_state.client_sid)
+    loaded_sessions = _load_all_sessions()
     st.session_state.sessions, st.session_state.active_session_id = _ensure_startup_empty_session(
         loaded_sessions
     )
@@ -488,7 +500,8 @@ with st.sidebar:
         "MODEL_OPTIONS",
         {"Gemini (Flash)": "gemini:gemini-3.8-flash"},
     )
-    selected_label = st.selectbox(
+    # Dùng radio để chỉ bấm chọn, không hiện ô nhập/gõ chữ
+    selected_label = st.radio(
         "Chọn mô hình AI",
         options=list(model_options.keys()),
         index=0,
@@ -623,11 +636,12 @@ if has_unanswered_user_or_failed:
             st.rerun()
 
 if not current_session["messages"]:
+    st.markdown('<div class="vtus-quick-wrap">', unsafe_allow_html=True)
     head_col, refresh_col = st.columns([0.78, 0.22])
     with head_col:
-        st.caption("Bắt đầu trò chuyện hoặc chọn một gợi ý tự nhiên bên dưới:")
+        st.caption("Gợi ý thực tế:")
     with refresh_col:
-        if _wide(st.button, "🔄 Đổi gợi ý", key="refresh_suggestions"):
+        if _wide(st.button, "🔄 Đổi", key="refresh_suggestions"):
             st.session_state.visible_suggestions = _pick_suggestions(
                 4, exclude=st.session_state.visible_suggestions
             )
@@ -639,6 +653,7 @@ if not current_session["messages"]:
             if _wide(st.button, suggestion, key=f"quick_{idx}_{hash(suggestion)}"):
                 st.session_state.pending_prompt = suggestion
                 st.rerun()
+    st.markdown("</div>", unsafe_allow_html=True)
 
 # --- Ô nhập chat -------------------------------------------------------
 try:
