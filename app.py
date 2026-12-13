@@ -63,16 +63,16 @@ st.markdown(
     <style>
     @media (max-width: 640px) {
         .vtus-quick-wrap .stButton > button {
-            font-size: 0.76rem !important;
-            line-height: 1.2 !important;
-            padding: 0.32rem 0.5rem !important;
-            min-height: 1.9rem !important;
+            font-size: 0.72rem !important;
+            line-height: 1.15 !important;
+            padding: 0.25rem 0.42rem !important;
+            min-height: 1.7rem !important;
             white-space: normal !important;
             text-align: left !important;
         }
         .vtus-quick-wrap [data-testid="column"] {
-            padding-left: 0.2rem !important;
-            padding-right: 0.2rem !important;
+            padding-left: 0.16rem !important;
+            padding-right: 0.16rem !important;
         }
     }
     </style>
@@ -108,6 +108,21 @@ def _wide(fn, *args, **kwargs):
         except (TypeError, st.errors.StreamlitAPIException):
             continue
     return fn(*args, **kwargs)
+
+
+def _clean_model_label(label: str) -> str:
+    """Làm gọn tên model, bỏ dấu thanh dọc hoặc ký tự ngăn cách dư thừa."""
+    cleaned = label.replace("|", " ").replace("·", " ")
+    return " ".join(cleaned.split())
+
+
+def _get_clean_model_options() -> dict[str, str]:
+    raw_options = getattr(
+        brain,
+        "MODEL_OPTIONS",
+        {"Gemini Flash": "gemini:gemini-3.8-flash"},
+    )
+    return {_clean_model_label(k): v for k, v in raw_options.items()}
 
 
 # ----------------------------------------------------------------------
@@ -495,18 +510,17 @@ if current_session is None:
 with st.sidebar:
     st.title("⚡ VTUS AI")
 
-    model_options = getattr(
-        brain,
-        "MODEL_OPTIONS",
-        {"Gemini (Flash)": "gemini:gemini-3.8-flash"},
-    )
-    # Dùng radio để chỉ bấm chọn, không hiện ô nhập/gõ chữ
-    selected_label = st.radio(
-        "Chọn mô hình AI",
-        options=list(model_options.keys()),
-        index=0,
-        key="model_label",
-    )
+    model_options = _get_clean_model_options()
+    if "model_label" not in st.session_state or st.session_state.model_label not in model_options:
+        st.session_state.model_label = next(iter(model_options.keys()))
+
+    with st.expander(f"🤖 Mô hình: {st.session_state.model_label}", expanded=False):
+        selected_label = st.radio(
+            "Chọn mô hình AI",
+            options=list(model_options.keys()),
+            key="model_label",
+            label_visibility="collapsed",
+        )
     selected_model = model_options[selected_label]
 
     has_key_fn = getattr(brain, "model_has_key", None)
