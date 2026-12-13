@@ -4,7 +4,7 @@ from pypdf import PdfReader
 from docx import Document
 
 
-def _clean_and_limit(text: str, max_chars: int = 8000) -> str:
+def _clean_and_limit(text: str, max_chars: int = 60000) -> str:
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
     cleaned = "\n".join(lines)
     if len(cleaned) <= max_chars:
@@ -12,7 +12,7 @@ def _clean_and_limit(text: str, max_chars: int = 8000) -> str:
     return cleaned[:max_chars].rsplit(" ", 1)[0] + "\n...[Đã cắt bớt để giữ tốc độ phản hồi]..."
 
 
-def extract_text_from_uploaded_file(uploaded_file, max_chars: int = 8000) -> dict:
+def extract_text_from_uploaded_file(uploaded_file, max_chars: int = 60000) -> dict:
     if uploaded_file is None:
         return {"ok": False, "text": "", "error": "Chưa có tệp nào được chọn."}
 
@@ -57,7 +57,7 @@ def extract_text_from_uploaded_file(uploaded_file, max_chars: int = 8000) -> dic
                 return {
                     "ok": False,
                     "text": "",
-                    "error": "PDF này là dạng ảnh scan không có lớp chữ. Hãy chụp ảnh trang cần xem để gửi vào luồng Vision.",
+                    "error": "PDF này là dạng ảnh scan không có lớp chữ nên hệ thống chưa trích xuất được văn bản.",
                 }
             return {"ok": True, "text": _clean_and_limit(joined, max_chars), "error": None}
 
