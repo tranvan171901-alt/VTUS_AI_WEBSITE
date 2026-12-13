@@ -38,7 +38,7 @@ SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Chỉ nhận tài liệu (đã bỏ ảnh)
 ALLOWED_UPLOAD_TYPES = ["pdf", "docx", "csv", "xlsx", "txt"]
-HISTORY_LIMIT = 12         # số tin nhắn lịch sử gửi kèm mỗi lượt (đồng bộ với brain.py)
+HISTORY_LIMIT = 6          # số tin nhắn lịch sử gửi kèm mỗi lượt
 TIMER_TICK = 0.1           # giây: tần suất cập nhật đồng hồ khi AI đang suy nghĩ
 RENDER_INTERVAL = 0.05     # giây: tần suất vẽ lại chữ khi đang stream
 
@@ -106,18 +106,21 @@ def _session_file(session_id: str) -> Path:
     safe_id = "".join(ch for ch in (session_id or "") if ch.isalnum() or ch in ("-", "_"))
     if not safe_id:
         safe_id = "default"
-    return SESSIONS_DIR / f"{safe_id}.json"
+    target = (SESSIONS_DIR / f"{safe_id}.json").resolve()
+    if target.parent != SESSIONS_DIR.resolve():
+        return (SESSIONS_DIR / "default.json").resolve()
+    return target
 
 
-def _sort_sessions_in_state() -> None:
-    if "sessions" in st.session_state and isinstance(st.session_state.sessions, list):
-        st.session_state.sessions.sort(key=lambda s: str(s.get("updated_at") or ""), reverse=True)
+def _current_owner_sid() -> str:
+    return str(st.session_state.get("client_sid") or "")
 
 
 def _create_new_session_record(title: str = "Cuộc trò chuyện mới") -> dict:
     now = datetime.now().isoformat(timespec="seconds")
     record = {
         "id": str(uuid.uuid4())[:8],
+        "owner_sid": _current_owner_sid(),
         "title": title,
         "updated_at": now,
         "messages": [],
@@ -126,14 +129,18 @@ def _create_new_session_record(title: str = "Cuộc trò chuyện mới") -> dic
     return record
 
 
-def _load_all_sessions() -> list[dict]:
+def _load_all_sessions(owner_sid: str = "") -> list[dict]:
     sessions: list[dict] = []
     for path in SESSIONS_DIR.glob("*.json"):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("id"):
+                rec_owner = str(data.get("owner_sid") or "")
+                if owner_sid and rec_owner and rec_owner != owner_sid:
+                    continue
                 sessions.append({
                     "id": str(data["id"]),
+                    "owner_sid": rec_owner or owner_sid,
                     "title": str(data.get("title") or "Cuộc trò chuyện mới"),
                     "updated_at": str(data.get("updated_at") or ""),
                     "messages": data.get("messages") if isinstance(data.get("messages"), list) else [],
@@ -158,12 +165,13 @@ def _ensure_startup_empty_session(sessions: list[dict]) -> tuple[list[dict], str
 
 
 def _save_session_record(record: dict) -> None:
+    if not record.get("owner_sid") and _current_owner_sid():
+        record["owner_sid"] = _current_owner_sid()
     path = _session_file(record["id"])
     tmp_path = path.with_suffix(".json.tmp")
     payload = json.dumps(record, ensure_ascii=False, indent=2)
     tmp_path.write_text(payload, encoding="utf-8")
     tmp_path.replace(path)
-    _sort_sessions_in_state()
 
 
 def _delete_session_record(session_id: str) -> None:
@@ -354,35 +362,18 @@ def _run_assistant_turn(
     first_token: float | None = None
     text = ""
     worker_error: Exception | None = None
-    user_stopped = False
 
     with st.chat_message("assistant"):
         status_ph = st.empty()   # dòng "⏳ Đang suy nghĩ... 3.2s"
         body_ph = st.empty()     # nội dung trả lời
-        stop_ph = st.empty()     # nút "⏹ Dừng phản hồi" khi đang stream
-
         stage = "Đang tra cứu Internet" if will_search else "Đang suy nghĩ"
         started = time.monotonic()
         status_ph.markdown(_thinking_label(stage, 0.0))
 
         q, stop = _start_worker(_work)
-
-        def _on_stop_click() -> None:
-            stop.set()
-
-        stop_ph.button(
-            "⏹ Dừng phản hồi",
-            key=f"stop_stream_{session['id']}_{uuid.uuid4().hex[:6]}",
-            on_click=_on_stop_click,
-        )
-
         last_draw = 0.0
         try:
             while True:
-                if stop.is_set() and not user_stopped:
-                    user_stopped = True
-                    break
-
                 try:
                     kind, value = q.get(timeout=TIMER_TICK)
                 except queue.Empty:
@@ -410,17 +401,13 @@ def _run_assistant_turn(
                 elif kind == "end":
                     break
         finally:
-            stop.set()  # đảm bảo luồng nền dừng hẳn
-            stop_ph.empty()
+            stop.set()  # nếu trang bị rerun giữa chừng, luồng nền tự dừng
 
         elapsed = time.monotonic() - started
         status_ph.empty()
         text = text.strip()
 
-        if user_stopped and not text:
-            error_text = "Đã dừng phản hồi theo yêu cầu."
-            body_ph.markdown(f"⏹ {error_text}")
-        elif not text and worker_error is not None:
+        if not text and worker_error is not None:
             error_text = f"Đã xảy ra lỗi khi gọi mô hình: {worker_error}"
             body_ph.markdown(error_text)
         elif not text:
@@ -429,11 +416,7 @@ def _run_assistant_turn(
         else:
             reply = text
             body_ph.markdown(reply)
-            if user_stopped:
-                note = "Đã dừng phản hồi giữa chừng."
-                st.caption(f"⏹ {note}")
-                st.session_state.flash_notes.append(f"⏹ {note}")
-            elif worker_error is not None:  # giữ lại phần đã nhận được thay vì mất sạch
+            if worker_error is not None:  # giữ lại phần đã nhận được thay vì mất sạch
                 note = f"Phản hồi bị ngắt giữa chừng: {worker_error}"
                 st.warning(note)
                 st.session_state.flash_notes.append(f"⚠️ {note}")
@@ -448,7 +431,6 @@ def _run_assistant_turn(
         st.session_state.last_error = None
         st.session_state.last_failed_prompt = None
     else:
-        # Vẫn cập nhật thời gian & lưu phiên để không mất tin nhắn user vừa gửi khi API lỗi
         session["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_session_record(session)
         st.session_state.last_failed_prompt = effective_prompt
@@ -458,8 +440,11 @@ def _run_assistant_turn(
 # ----------------------------------------------------------------------
 # Khởi tạo state
 # ----------------------------------------------------------------------
+if "client_sid" not in st.session_state:
+    st.session_state.client_sid = str(uuid.uuid4())[:12]
+
 if "sessions" not in st.session_state or "active_session_id" not in st.session_state:
-    loaded_sessions = _load_all_sessions()
+    loaded_sessions = _load_all_sessions(st.session_state.client_sid)
     st.session_state.sessions, st.session_state.active_session_id = _ensure_startup_empty_session(
         loaded_sessions
     )
