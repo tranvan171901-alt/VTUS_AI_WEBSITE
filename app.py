@@ -514,13 +514,11 @@ with st.sidebar:
     if "model_label" not in st.session_state or st.session_state.model_label not in model_options:
         st.session_state.model_label = next(iter(model_options.keys()))
 
-    with st.expander(f"🤖 Mô hình: {st.session_state.model_label}", expanded=False):
-        selected_label = st.radio(
-            "Chọn mô hình AI",
-            options=list(model_options.keys()),
-            key="model_label",
-            label_visibility="collapsed",
-        )
+    selected_label = st.selectbox(
+        "Chọn mô hình AI",
+        options=list(model_options.keys()),
+        key="model_label",
+    )
     selected_model = model_options[selected_label]
 
     has_key_fn = getattr(brain, "model_has_key", None)
