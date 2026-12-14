@@ -79,12 +79,12 @@ def _session_path(sid: str) -> Path:
 
 
 def _load_all_sessions() -> Dict[str, Dict[str, Any]]:
-    sessions: Dict[str, Dict[str, Any]] = {}
+    loaded: Dict[str, Dict[str, Any]] = {}
     for p in sorted(SESSIONS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("id"):
-                sessions[str(data["id"])] = {
+                loaded[str(data["id"])] = {
                     "id": str(data["id"]),
                     "title": str(data.get("title") or "Cuộc trò chuyện mới"),
                     "messages": list(data.get("messages") or []),
@@ -92,7 +92,7 @@ def _load_all_sessions() -> Dict[str, Dict[str, Any]]:
                 }
         except Exception:
             continue
-    return sessions
+    return loaded
 
 
 def _save_session(session: Dict[str, Any]) -> None:
@@ -125,14 +125,15 @@ def _delete_session_file(sid: str) -> None:
 
 def _create_session(title: str = "Cuộc trò chuyện mới") -> str:
     sid = uuid.uuid4().hex[:10]
-    st.session_state.sessions[sid] = {
+    sessions_map: Dict[str, Dict[str, Any]] = st.session_state["vtus_sessions"]
+    sessions_map[sid] = {
         "id": sid,
         "title": title,
         "messages": [],
         "updated_at": time.time(),
     }
-    st.session_state.current_session_id = sid
-    _save_session(st.session_state.sessions[sid])
+    st.session_state["vtus_current_sid"] = sid
+    _save_session(sessions_map[sid])
     return sid
 
 
@@ -167,23 +168,21 @@ def _run_web_search(query: str) -> tuple[str, List[Dict[str, str]], str]:
 
 
 def _init_state() -> None:
-    if "sessions" not in st.session_state:
-        loaded = _load_all_sessions()
-        st.session_state.sessions = loaded
-    if not st.session_state.sessions:
+    if not isinstance(st.session_state.get("vtus_sessions"), dict):
+        st.session_state["vtus_sessions"] = _load_all_sessions()
+    if not st.session_state["vtus_sessions"]:
         _create_session()
-    if (
-        "current_session_id" not in st.session_state
-        or st.session_state.current_session_id not in st.session_state.sessions
-    ):
-        st.session_state.current_session_id = next(iter(st.session_state.sessions.keys()))
-    if "long_term_memory" not in st.session_state:
-        st.session_state.long_term_memory = _load_memory()
-    if "uploader_key" not in st.session_state:
-        st.session_state.uploader_key = 0
+    cur_sid = st.session_state.get("vtus_current_sid")
+    if not cur_sid or cur_sid not in st.session_state["vtus_sessions"]:
+        st.session_state["vtus_current_sid"] = next(iter(st.session_state["vtus_sessions"].keys()))
+    if "vtus_memory" not in st.session_state:
+        st.session_state["vtus_memory"] = _load_memory()
+    if "vtus_uploader_key" not in st.session_state:
+        st.session_state["vtus_uploader_key"] = 0
 
 
 _init_state()
+sessions_dict: Dict[str, Dict[str, Any]] = st.session_state["vtus_sessions"]
 
 # ----------------------------------------------------------------------
 # Thanh bên (Sidebar)
@@ -198,13 +197,13 @@ with st.sidebar:
     with st.expander("🧠 Trí nhớ dài hạn", expanded=False):
         mem_input = st.text_area(
             "Nội dung ghi nhớ",
-            value=st.session_state.long_term_memory,
+            value=st.session_state["vtus_memory"],
             height=110,
             label_visibility="collapsed",
         )
         if st.button("Lưu trí nhớ", use_container_width=True):
-            st.session_state.long_term_memory = mem_input.strip()
-            _save_memory(st.session_state.long_term_memory)
+            st.session_state["vtus_memory"] = mem_input.strip()
+            _save_memory(st.session_state["vtus_memory"])
             st.success("Đã lưu trí nhớ.")
 
     with st.expander("⚙️ Cài đặt nâng cao", expanded=False):
@@ -216,13 +215,13 @@ with st.sidebar:
 
     st.caption("Phiên trò chuyện")
     ordered_ids = sorted(
-        st.session_state.sessions.keys(),
-        key=lambda k: st.session_state.sessions[k].get("updated_at", 0.0),
+        sessions_dict.keys(),
+        key=lambda k: sessions_dict[k].get("updated_at", 0.0),
         reverse=True,
     )
     for sid in ordered_ids:
-        sess = st.session_state.sessions[sid]
-        is_active = sid == st.session_state.current_session_id
+        sess = sessions_dict[sid]
+        is_active = sid == st.session_state["vtus_current_sid"]
         msg_count = len(sess.get("messages") or [])
         short_title = (sess.get("title") or "Cuộc trò chuyện mới").strip()
         if len(short_title) > 28:
@@ -236,22 +235,22 @@ with st.sidebar:
                 key=f"sel_{sid}",
                 use_container_width=True,
             ):
-                st.session_state.current_session_id = sid
+                st.session_state["vtus_current_sid"] = sid
                 st.rerun()
         with col_del:
             if st.button("🗑️", key=f"del_{sid}", use_container_width=True):
                 _delete_session_file(sid)
-                del st.session_state.sessions[sid]
-                if not st.session_state.sessions:
+                del sessions_dict[sid]
+                if not sessions_dict:
                     _create_session()
-                elif st.session_state.current_session_id == sid:
-                    st.session_state.current_session_id = next(iter(st.session_state.sessions.keys()))
+                elif st.session_state["vtus_current_sid"] == sid:
+                    st.session_state["vtus_current_sid"] = next(iter(sessions_dict.keys()))
                 st.rerun()
 
 # ----------------------------------------------------------------------
 # Khu vực trò chuyện chính
 # ----------------------------------------------------------------------
-current_session = st.session_state.sessions[st.session_state.current_session_id]
+current_session = sessions_dict[st.session_state["vtus_current_sid"]]
 st.title(current_session.get("title") or "VTUS AI")
 
 for msg in current_session["messages"]:
@@ -265,7 +264,7 @@ uploaded_files = st.file_uploader(
     "Đính kèm tài liệu hoặc ảnh",
     type=["pdf", "docx", "doc", "xlsx", "xls", "csv", "txt", "png", "jpg", "jpeg", "webp"],
     accept_multiple_files=True,
-    key=f"uploader_{st.session_state.uploader_key}",
+    key=f"uploader_{st.session_state['vtus_uploader_key']}",
     label_visibility="collapsed",
 )
 
@@ -308,7 +307,7 @@ if user_input and user_input.strip():
             st.caption(" · ".join(status_badges))
 
         sys_prompt = brain.build_system_instruction(
-            long_term_memory=st.session_state.long_term_memory,
+            long_term_memory=st.session_state["vtus_memory"],
             search_context=search_ctx,
         )
 
@@ -363,5 +362,5 @@ if user_input and user_input.strip():
             placeholder.error(err_msg)
 
     if uploaded_files:
-        st.session_state.uploader_key += 1
+        st.session_state["vtus_uploader_key"] += 1
         st.rerun()
