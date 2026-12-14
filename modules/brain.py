@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# modules/brain.py (Bản web - giống bản máy tính, có thêm NVIDIA NIM)
+# modules/brain.py (Bản web - đã tối ưu NVIDIA NIM, fallback & grounding)
 import base64
 from datetime import datetime
 import json
@@ -103,9 +103,9 @@ SEARCH_API_KEY = _get_secret("SERPAPI_KEY")
 GEMINI_MODEL_1 = _get_secret("GEMINI_MODEL_1", "gemini-2.5-flash")
 GROQ_MODEL_1 = _get_secret("GROQ_MODEL_1", "openai/gpt-oss-120b")
 GROQ_MODEL_2 = _get_secret("GROQ_MODEL_2", "openai/gpt-oss-20b")
-NVIDIA_MODEL_1 = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3.5-lightning-30b-a3b")
-NVIDIA_MODEL_2 = _get_secret("NVIDIA_MODEL_2", "google/gemma-4-31b-it")
-NVIDIA_MODEL_3 = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-v4.1-flash")
+NVIDIA_MODEL_1 = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3-nano-30b-a3b")
+NVIDIA_MODEL_2 = _get_secret("NVIDIA_MODEL_2", "meta/llama-3.3-70b-instruct")
+NVIDIA_MODEL_3 = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-r1-distill-qwen-32b")
 OPENROUTER_FREE_AUTO = _get_secret("OPENROUTER_FREE_AUTO", "openrouter/free")
 OPENROUTER_GEMMA_FREE = _get_secret("OPENROUTER_GEMMA_FREE") or _get_secret(
     "OPENROUTER_VISION_FREE", "google/gemma-3-27b-it:free"
@@ -130,8 +130,8 @@ MODEL_OPTIONS: Dict[str, str] = {
     "NV Nemotron 30B (Fast)": f"nvidia:{NVIDIA_MODEL_1}",
     "Gemini 2.5 Flash (Đa phương thức)": f"gemini:{GEMINI_MODEL_1}",
     "Groq 120B (Pro)": f"groq:{GROQ_MODEL_1}",
-    "NV Gemma 4 31B": f"nvidia:{NVIDIA_MODEL_2}",
-    "NV DeepSeek V4.1": f"nvidia:{NVIDIA_MODEL_3}",
+    "NV Llama 3.3 70B": f"nvidia:{NVIDIA_MODEL_2}",
+    "NV DeepSeek Distill 32B": f"nvidia:{NVIDIA_MODEL_3}",
     "OR Auto Free": f"openrouter:{OPENROUTER_FREE_AUTO}",
     "OR Gemma Free": f"openrouter:{OPENROUTER_GEMMA_FREE}",
 }
@@ -600,7 +600,7 @@ def _normalize_model_target(model_name: str | None) -> str:
         return f"gemini:{raw}"
     if raw.endswith(":free"):
         return f"openrouter:{raw}"
-    if raw.startswith(("nvidia/", "deepseek-ai/", "moonshotai/", "google/gemma-4-31b")):
+    if raw.startswith(("nvidia/", "deepseek-ai/", "meta/", "moonshotai/", "google/gemma")):
         return f"nvidia:{raw}"
     if "/" in raw:
         return f"openrouter:{raw}"
@@ -704,6 +704,8 @@ def stream_reply(
         yield "Bạn chưa nhập nội dung câu hỏi."
         return
 
+    should_ground = bool(use_grounding or (not media_parts and needs_web(cleaned)))
+
     messages = build_prompt(
         user_prompt=cleaned or "Hãy phân tích nội dung đính kèm.",
         history=history or [],
@@ -715,6 +717,9 @@ def stream_reply(
     candidates = [primary, *FALLBACK_ORDER.get(primary, ())]
     if media_parts:
         candidates = [c for c in candidates if c.startswith("gemini:")] or [f"gemini:{GEMINI_MODEL_1}"]
+    elif not ALLOW_CROSS_PROVIDER_FALLBACK:
+        primary_provider = primary.split(":", 1)[0]
+        candidates = [c for c in candidates if c.startswith(f"{primary_provider}:")] or [primary]
 
     now = time.monotonic()
     candidates = [c for c in candidates if _COOLDOWN.get(c, 0.0) <= now] + [
@@ -732,7 +737,7 @@ def stream_reply(
             client = cls(model=mod_id or default_m, temperature=temperature, api_key=k)
             emitted = False
             try:
-                for chunk in client.stream(messages, use_grounding=use_grounding and provider == "gemini"):
+                for chunk in client.stream(messages, use_grounding=should_ground and provider == "gemini"):
                     if chunk:
                         emitted = True
                         yield chunk
@@ -745,8 +750,8 @@ def stream_reply(
                 status = getattr(exc, "status", None)
                 if status == 429:
                     _COOLDOWN[target] = time.monotonic() + 60.0
-                elif status in (401, 403, 404):
-                    _COOLDOWN[target] = time.monotonic() + 300.0
+                elif status in (401, 403, 404, 410):
+                    _COOLDOWN[target] = time.monotonic() + 180.0
 
     raise RuntimeError(f"Không gọi được model nào: {last_exc or 'Thiếu API key'}")
 
