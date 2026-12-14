@@ -37,18 +37,26 @@ _CURRENCY_NOISE_RE = re.compile(
 )
 
 
-def _get_serpapi_key() -> str:
-    val = (os.getenv("SERPAPI_KEY") or "").strip()
+def _get_secret(key: str) -> str:
+    val = (os.getenv(key) or "").strip()
     if val:
         return val
     try:
         import streamlit as st  # type: ignore
 
-        if hasattr(st, "secrets") and "SERPAPI_KEY" in st.secrets:
-            return str(st.secrets["SERPAPI_KEY"]).strip()
+        if hasattr(st, "secrets") and key in st.secrets:
+            return str(st.secrets[key]).strip()
     except Exception:
         pass
     return ""
+
+
+def _get_tavily_key() -> str:
+    return _get_secret("TAVILY_API_KEY")
+
+
+def _get_serpapi_key() -> str:
+    return _get_secret("SERPAPI_KEY")
 
 
 def clean_text(text: str, max_chars: int = 1200) -> str:
@@ -99,8 +107,49 @@ def _filter_irrelevant(items: list[dict[str, Any]], query: str) -> list[dict[str
     return out
 
 
+def _tavily_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
+    """Ưu tiên tìm kiếm qua Tavily API nếu có cấu hình TAVILY_API_KEY."""
+    api_key = _get_tavily_key()
+    if not api_key:
+        return []
+    try:
+        resp = requests.post(
+            "https://api.tavily.com/search",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "query": query,
+                "max_results": max_results + 2,
+                "search_depth": "basic",
+                "include_answer": False,
+            },
+            timeout=8,
+        )
+        resp.raise_for_status()
+        data = resp.json() or {}
+        raw_items = data.get("results") or []
+        items: list[dict[str, Any]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            candidate = {
+                "title": str(entry.get("title") or "").strip(),
+                "href": str(entry.get("url") or "").strip(),
+                "body": str(entry.get("content") or "").strip(),
+            }
+            if (candidate["title"] or candidate["body"]) and _filter_irrelevant([candidate], query):
+                items.append(candidate)
+            if len(items) >= max_results:
+                break
+        return items
+    except Exception:
+        return []
+
+
 def _serpapi_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
-    """Ưu tiên tìm kiếm qua SerpAPI nếu có cấu hình SERPAPI_KEY."""
+    """Tìm kiếm qua SerpAPI nếu có cấu hình SERPAPI_KEY."""
     api_key = _get_serpapi_key()
     if not api_key:
         return []
@@ -227,7 +276,9 @@ def search_web(query: str, max_results: int = 4, deep_read: bool = False) -> dic
             "error": "Từ khóa tìm kiếm trống.",
         }
 
-    results_raw = _serpapi_search(refined, max_results=max_results)
+    results_raw = _tavily_search(refined, max_results=max_results)
+    if not results_raw:
+        results_raw = _serpapi_search(refined, max_results=max_results)
     if not results_raw:
         results_raw = _google_news_rss(refined, max_results=max_results)
     if not results_raw:
