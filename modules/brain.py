@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# modules/brain.py
+# modules/brain.py (Bản web/stream - có NVIDIA NIM)
 # ------------------------------------------------------------
 # Gọi các mô hình AI đám mây (Groq, Gemini, NVIDIA NIM, OpenRouter) để trả lời câu hỏi
 # - CHỈ xử lý văn bản (đã BỎ phần đọc hình ảnh); đọc Word/PDF/CSV/XLSX/TXT vẫn giữ
@@ -12,17 +12,17 @@ from __future__ import annotations
 # ------------------------------------------------------------
 
 from collections import OrderedDict
+from datetime import datetime
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import time
+from typing import Any, Callable, Dict, Iterator, List, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
-from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Tuple
 
 try:
     import httpx
@@ -156,13 +156,13 @@ _DOC_QUESTION_SEP = "\n\n=== CÂU HỎI ===\n"
 # Danh sách model (ưu tiên tốc độ lên đầu, tên gọn & có viết tắt dễ hiểu)
 # ----------------------------------------------------------------------
 MODEL_OPTIONS: Dict[str, str] = {
-    "Groq · 20B (Fast)": f"groq:{GROQ_MODEL_2}",
-    "NV · Nemotron 30B (Fast)": f"nvidia:{NVIDIA_MODEL_1}",
-    "Gemini · Flash": f"gemini:{GEMINI_MODEL_1}",
-    "Groq · 120B (Pro)": f"groq:{GROQ_MODEL_1}",
-    "NV · Gemma 4 31B": f"nvidia:{NVIDIA_MODEL_2}",
-    "NV · DeepSeek V4.1": f"nvidia:{NVIDIA_MODEL_3}",
-    "OR · Auto Free": f"openrouter:{OPENROUTER_FREE_AUTO}",
+    "Groq 20B (Fast)": f"groq:{GROQ_MODEL_2}",
+    "NV Nemotron 30B (Fast)": f"nvidia:{NVIDIA_MODEL_1}",
+    "Gemini Flash": f"gemini:{GEMINI_MODEL_1}",
+    "Groq 120B (Pro)": f"groq:{GROQ_MODEL_1}",
+    "NV Gemma 4 31B": f"nvidia:{NVIDIA_MODEL_2}",
+    "NV DeepSeek V4.1": f"nvidia:{NVIDIA_MODEL_3}",
+    "OR Auto Free": f"openrouter:{OPENROUTER_FREE_AUTO}",
 }
 
 DEFAULT_MODEL = next(iter(MODEL_OPTIONS.values()))
@@ -359,13 +359,17 @@ def build_system_instruction(
         parts.append(
             f"{_SEARCH_HEADER}\n"
             f"{search_context.strip()}\n"
-            "Nguyên tắc: Chỉ dùng thông tin tìm kiếm ở trên cho các sự kiện, số liệu hoặc thông tin cập nhật; "
-            "nếu không đủ dữ liệu để khẳng định, hãy nói rõ là chưa đủ thông tin, tuyệt đối không tự đoán."
+            "Nguyên tắc: Dùng dữ liệu tìm kiếm ở trên để trả lời tự nhiên, mạch lạc và có nhận định rõ ràng; "
+            "nếu có URL xuất hiện trong dữ liệu tìm kiếm thì ghi kèm đúng URL đó, tuyệt đối không tự bịa URL. "
+            "Nếu dữ liệu tìm kiếm chưa đủ số liệu cụ thể, hãy phân tích xu hướng/khái niệm một cách tự nhiên và "
+            "nêu rõ điểm nào chưa có số liệu xác thực, không trả lời rập khuôn hay nhắc tới nguồn không liên quan."
         )
     if _STYLE_MARK not in base:
         parts.append(
             f"{_STYLE_MARK} Tự nhiên, rõ ràng, mạch lạc, đủ ý, trả lời thẳng vào trọng tâm bằng tiếng Việt "
-            "(trừ khi người dùng yêu cầu ngôn ngữ khác). Không mở đầu sáo rỗng, không ngắt câu dở dang."
+            "(trừ khi người dùng yêu cầu ngôn ngữ khác). Không mở đầu sáo rỗng, không ngắt câu dở dang. "
+            "Khi không chắc chắn về số liệu, sự kiện hoặc đường dẫn, hãy nói rõ là chưa rõ hoặc không có link xác thực, "
+            "tuyệt đối không tự bịa URL."
         )
         parts.append(f"Ngày hiện tại: {datetime.now():%d/%m/%Y}.")
     return "\n\n".join(parts)
@@ -423,7 +427,11 @@ def web_search(query: str, max_results: int = 3) -> str:
     for it in items:
         if isinstance(it, dict) and it.get("snippet"):
             title = it.get("title")
-            lines.append(f"- {title}: {it['snippet']}" if title else f"- {it['snippet']}")
+            link = it.get("link") or it.get("url") or ""
+            entry = f"- {title}: {it['snippet']}" if title else f"- {it['snippet']}"
+            if link:
+                entry += f" (URL: {link})"
+            lines.append(entry)
     result = "\n".join(lines)
 
     if len(_SEARCH_CACHE) >= _SEARCH_CACHE_MAX:
