@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import queue
 import random
+import re
 import threading
 import time
 from typing import Any
@@ -44,6 +45,13 @@ ALLOWED_UPLOAD_TYPES = ["pdf", "docx", "doc", "csv", "xlsx", "xls", "txt", "png"
 HISTORY_LIMIT = 6          # số tin nhắn lịch sử gửi kèm mỗi lượt
 TIMER_TICK = 0.1           # giây: tần suất cập nhật đồng hồ khi AI đang suy nghĩ
 RENDER_INTERVAL = 0.05     # giây: tần suất vẽ lại chữ khi đang stream
+
+_EXTRA_WEB_RE = re.compile(
+    r"hôm nay|hiện nay|hiện tại|mới nhất|gần đây|tin tức|tỷ giá|tỉ giá|giá bao nhiêu"
+    r"|giá vàng|giá xăng|thời tiết|năm nay|tuần này|tháng này|cập nhật|thông tư|nghị định"
+    r"|\b20\d{2}\b|latest|today|news|price|current|https?://",
+    re.IGNORECASE,
+)
 
 ALL_SUGGESTIONS = [
     "Lên kế hoạch học và ôn tập hiệu quả trong 1 tuần",
@@ -243,7 +251,7 @@ def _is_error_message(text: str) -> bool:
 
 
 # ----------------------------------------------------------------------
-# Tìm kiếm web (dùng chung quy tắc với brain.py, không tìm lặp hai lần)
+# Tìm kiếm web
 # ----------------------------------------------------------------------
 def _search_available() -> bool:
     return HAS_WEB_SEARCH or bool(getattr(brain, "SEARCH_API_KEY", ""))
@@ -259,20 +267,22 @@ def _should_auto_search_web(query: str) -> bool:
     }
     if cleaned in casual_short or len(cleaned) <= 3:
         return False
-    mode = str(getattr(brain, "WEB_SEARCH_MODE", "auto"))
+    mode = str(getattr(brain, "WEB_SEARCH_MODE", "auto")).lower()
     if mode == "off":
         return False
     if mode == "always":
         return True
     needs = getattr(brain, "needs_web", None)
-    return bool(needs(cleaned)) if callable(needs) else True
+    if callable(needs) and needs(cleaned):
+        return True
+    return len(cleaned) <= 500 and bool(_EXTRA_WEB_RE.search(cleaned))
 
 
 def _run_web_search(query: str) -> tuple[str, list[dict[str, str]], str]:
     """Trả về (context_text, danh_sách_nguồn, ghi_chú_trạng_thái)."""
     try:
         if web_search is not None:
-            fn = getattr(web_search, "search", None) or getattr(web_search, "search_web", None)
+            fn = getattr(web_search, "search_web", None) or getattr(web_search, "search", None)
             if callable(fn):
                 result = fn(query)
                 if isinstance(result, dict):
@@ -282,7 +292,7 @@ def _run_web_search(query: str) -> tuple[str, list[dict[str, str]], str]:
                             s for s in (result.get("results") or []) if isinstance(s, dict)
                         ]
                         if context:
-                            return context, sources, "Đã lấy dữ liệu từ Internet"
+                            return context, sources, f"Đã lấy {len(sources) or 1} nguồn dữ liệu từ Internet"
                     err_msg = str(result.get("error") or "").strip()
                     if err_msg:
                         return "", [], f"Chưa lấy được dữ liệu Internet ({err_msg})"
@@ -296,9 +306,9 @@ def _run_web_search(query: str) -> tuple[str, list[dict[str, str]], str]:
             raw = str(brain_fn(query) or "").strip()
             if raw:
                 return raw, [], "Đã lấy dữ liệu từ Internet"
-        return "", [], "Không có dữ liệu mới từ Internet, trả lời bằng kiến thức có sẵn"
+        return "", [], "Chưa bật module tìm kiếm Internet"
     except Exception as exc:
-        return "", [], f"Không thể tra cứu Internet ({type(exc).__name__}), trả lời bằng kiến thức có sẵn"
+        return "", [], f"Lỗi tra cứu Internet ({type(exc).__name__}: {exc})"
 
 
 # ----------------------------------------------------------------------
@@ -321,6 +331,8 @@ def _prepare_prompt(
 
 
 def _render_message_content(msg: dict) -> None:
+    if msg.get("web_note"):
+        st.caption(f"🌐 {msg['web_note']}")
     content = msg.get("content") or ""
     if content:
         st.markdown(content)
@@ -424,8 +436,10 @@ def _run_assistant_turn(
     text = ""
     worker_error: Exception | None = None
     collected_sources: list[dict[str, str]] = []
+    web_note_text = ""
 
     with st.chat_message("assistant"):
+        note_ph = st.empty()     # hiện ngay trạng thái tìm kiếm Internet
         status_ph = st.empty()   # dòng "⏳ Đang suy nghĩ... 3.2s"
         body_ph = st.empty()     # nội dung trả lời
         stage = "Đang tra cứu Internet" if will_search else "Đang suy nghĩ"
@@ -459,7 +473,9 @@ def _run_assistant_turn(
                 elif kind == "sources":
                     collected_sources = list(value or [])
                 elif kind == "note":
-                    st.session_state.flash_notes.append(f"🌐 {value}")
+                    web_note_text = str(value or "").strip()
+                    if web_note_text:
+                        note_ph.caption(f"🌐 {web_note_text}")
                 elif kind == "error":
                     worker_error = value
                 elif kind == "end":
@@ -498,6 +514,8 @@ def _run_assistant_turn(
         record: dict = {"role": "assistant", "content": reply, "elapsed": round(elapsed, 1)}
         if first_token is not None:
             record["first_token"] = round(first_token, 1)
+        if web_note_text:
+            record["web_note"] = web_note_text
         session["messages"].append(record)
         session["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_session_record(session)
@@ -655,7 +673,7 @@ for msg in current_session["messages"]:
     with st.chat_message(msg["role"]):
         _render_message_content(msg)
 
-# ghi chú của lượt trước (đã đọc tệp, đã tra cứu web, cảnh báo...)
+# ghi chú của lượt trước (đã đọc tệp, cảnh báo...)
 if st.session_state.flash_notes:
     for note in st.session_state.flash_notes:
         st.caption(note)
@@ -744,7 +762,7 @@ if user_prompt or attached_docs:
     base_query = user_prompt
     if attached_docs and not user_prompt:
         names = ", ".join(f"'{d.name}'" for d in attached_docs)
-        base_query = f"Hãy tóm tắt và phân tích nội liệu {names}."
+        base_query = f"Hãy tóm tắt và phân tích nội dung tài liệu {names}."
 
     display_text = base_query
     missing_names = [d.name for d in attached_docs if d.name not in display_text]
