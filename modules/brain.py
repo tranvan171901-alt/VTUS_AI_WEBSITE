@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# modules/brain.py (Bản web - đã tối ưu NVIDIA NIM, fallback & grounding)
+# modules/brain.py (Bản web - tích hợp Tavily Search, NVIDIA NIM, fallback & grounding)
 import base64
 from datetime import datetime
 import json
@@ -98,7 +98,8 @@ GEMINI_API_KEYS: List[str] = _get_gemini_keys()
 GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
 NVIDIA_API_KEY = _get_secret("NVIDIA_API_KEY")
 OPENROUTER_API_KEY = _get_secret("OPENROUTER_API_KEY")
-SEARCH_API_KEY = _get_secret("SERPAPI_KEY")
+TAVILY_API_KEY = _get_secret("TAVILY_API_KEY")
+SEARCH_API_KEY = TAVILY_API_KEY or _get_secret("SERPAPI_KEY")
 
 GEMINI_MODEL_1 = _get_secret("GEMINI_MODEL_1", "gemini-2.5-flash")
 GROQ_MODEL_1 = _get_secret("GROQ_MODEL_1", "openai/gpt-oss-120b")
@@ -115,7 +116,7 @@ MAX_HISTORY_TURNS = _num("MAX_HISTORY_TURNS", 16)
 MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 6000)
 MAX_OUTPUT_TOKENS = _num("MAX_OUTPUT_TOKENS", 4096)
 REQUEST_TIMEOUT = _num("LLM_TIMEOUT_SECONDS", 45.0, float)
-SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 6.0, float)
+SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 8.0, float)
 MAX_DOC_CHARS = _num("MAX_DOC_CHARS", 60000)
 WEB_SEARCH_MODE = _get_secret("WEB_SEARCH_MODE", "auto").lower()
 ALLOW_CROSS_PROVIDER_FALLBACK = _bool("ALLOW_CROSS_PROVIDER_FALLBACK", True)
@@ -209,9 +210,11 @@ def _post_json(
     payload: Dict[str, Any],
     params: Dict[str, Any] | None = None,
     stream: bool = False,
+    timeout: float | None = None,
 ) -> Any:
+    req_timeout = timeout or REQUEST_TIMEOUT
     client = _http()
-    if client is not None:
+    if client is not None and timeout is None:
         if stream:
             return client.stream("POST", url, params=params, headers=headers, json=payload)
         return client.post(url, params=params, headers=headers, json=payload)
@@ -227,7 +230,7 @@ def _post_json(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
             return _SimpleResponse(resp.status, resp.read(), dict(resp.headers))
     except urllib.error.HTTPError as exc:
         raw = exc.read() if hasattr(exc, "read") else b""
@@ -325,6 +328,88 @@ def needs_web(prompt: str) -> bool:
 
 
 _needs_web = needs_web
+
+
+def _tavily_search_direct(query: str, max_results: int = 4) -> Tuple[str, List[str]]:
+    """Gọi trực tiếp Tavily API (TAVILY_API_KEY) không phụ thuộc thư viện ngoài."""
+    api_key = _get_secret("TAVILY_API_KEY", TAVILY_API_KEY)
+    if not api_key:
+        return "", []
+    try:
+        resp = _post_json(
+            "https://api.tavily.com/search",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            payload={
+                "query": query,
+                "max_results": max_results,
+                "search_depth": "basic",
+                "include_answer": True,
+            },
+            stream=False,
+            timeout=SEARCH_TIMEOUT,
+        )
+        if resp.status_code >= 400:
+            log.warning("Tavily HTTP %s: %s", resp.status_code, resp.text[:200])
+            return "", []
+        data = resp.json() or {}
+        blocks: List[str] = []
+        links: List[str] = []
+        answer = str(data.get("answer") or "").strip()
+        if answer:
+            blocks.append(f"[Tóm tắt nhanh] {answer}")
+        for idx, item in enumerate(data.get("results") or [], start=1):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "Nguồn tham khảo").strip()
+            url = str(item.get("url") or "").strip()
+            content = str(item.get("content") or "").strip()[:500]
+            if not (title or content):
+                continue
+            blocks.append(
+                f"[Nguồn {idx}] {title}\n"
+                + (f"URL: {url}\n" if url else "")
+                + f"Nội dung: {content}"
+            )
+            if url:
+                links.append(f"- [{title}]({url})")
+        return "\n\n---\n\n".join(blocks), links
+    except Exception as exc:
+        log.warning("Tavily search lỗi: %s", exc)
+        return "", []
+
+
+def web_search(query: str, max_results: int = 4) -> Tuple[str, List[str]]:
+    """Tìm kiếm Internet qua Tavily API hoặc modules.web_search."""
+    q = (query or "").strip()
+    if not q:
+        return "", []
+
+    ctx, links = _tavily_search_direct(q, max_results=max_results)
+    if ctx:
+        return ctx, links
+
+    try:
+        from modules import web_search as ws_mod  # type: ignore
+        fn = getattr(ws_mod, "search_web", None) or getattr(ws_mod, "search", None)
+        if callable(fn):
+            res = fn(q, max_results=max_results)
+            if isinstance(res, dict) and res.get("ok"):
+                ctx = str(res.get("context_text") or "").strip()
+                for item in res.get("results") or []:
+                    if isinstance(item, dict) and item.get("url"):
+                        t = str(item.get("title") or item["url"]).strip()
+                        links.append(f"- [{t}]({item['url']})")
+                if ctx:
+                    return ctx, links
+            elif isinstance(res, str) and res.strip():
+                return res.strip(), []
+    except Exception as exc:
+        log.warning("Fallback modules.web_search lỗi: %s", exc)
+
+    return "", []
 
 
 def _extract_text_from_content(content: Any) -> str:
@@ -550,27 +635,37 @@ class GeminiClient(BaseModelClient):
 
     def stream(self, messages: List[Dict[str, Any]], use_grounding: bool = False) -> Iterator[str]:
         url = self.STREAM_ENDPOINT.format(model=self.model)
-        payload = self._build_payload(messages, use_grounding)
-        collected_links: List[str] = []
-        with _post_json(url, headers=self._headers(), payload=payload, params={"alt": "sse"}, stream=True) as resp:
-            _check(resp, self.LABEL)
-            for chunk in _sse_json(resp):
-                cands = chunk.get("candidates") or []
-                if not cands or not isinstance(cands[0], dict):
+        # Nếu grounding bị từ chối (HTTP 400), tự thử lại ngay không bật tools
+        for ground_flag in ([True, False] if use_grounding else [False]):
+            payload = self._build_payload(messages, ground_flag)
+            collected_links: List[str] = []
+            emitted_any = False
+            with _post_json(url, headers=self._headers(), payload=payload, params={"alt": "sse"}, stream=True) as resp:
+                if resp.status_code == 400 and ground_flag:
+                    if hasattr(resp, "read"):
+                        resp.read()
                     continue
-                parts = (cands[0].get("content") or {}).get("parts") or []
-                for p in parts:
-                    if isinstance(p, dict) and not p.get("thought") and p.get("text"):
-                        yield p["text"]
-                gc = (cands[0].get("groundingMetadata") or {}).get("groundingChunks") or []
-                for item in gc:
-                    web = item.get("web") or {}
-                    uri = web.get("uri")
-                    title = web.get("title") or uri
-                    if uri and uri not in collected_links:
-                        collected_links.append(f"- [{title}]({uri})")
-        if collected_links:
-            yield "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(collected_links[:5])
+                _check(resp, self.LABEL)
+                for chunk in _sse_json(resp):
+                    cands = chunk.get("candidates") or []
+                    if not cands or not isinstance(cands[0], dict):
+                        continue
+                    parts = (cands[0].get("content") or {}).get("parts") or []
+                    for p in parts:
+                        if isinstance(p, dict) and not p.get("thought") and p.get("text"):
+                            emitted_any = True
+                            yield p["text"]
+                    gc = (cands[0].get("groundingMetadata") or {}).get("groundingChunks") or []
+                    for item in gc:
+                        web = item.get("web") or {}
+                        uri = web.get("uri")
+                        title = web.get("title") or uri
+                        if uri and uri not in collected_links:
+                            collected_links.append(f"- [{title}]({uri})")
+            if collected_links:
+                yield "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(collected_links[:5])
+            if emitted_any or not ground_flag:
+                return
 
 
 _PROVIDERS: Dict[str, Tuple[type, str]] = {
@@ -704,12 +799,24 @@ def stream_reply(
         yield "Bạn chưa nhập nội dung câu hỏi."
         return
 
-    should_ground = bool(use_grounding or (not media_parts and needs_web(cleaned)))
+    clean_q, _ = _split_attached_docs(cleaned)
+    want_web = bool(use_grounding or (not media_parts and needs_web(clean_q)))
+    extra_links: List[str] = []
+    effective_sys = system_instruction
+
+    # Tự động tìm kiếm Internet nếu app.py chưa ghép search_context vào system_instruction
+    if want_web and _SEARCH_HEADER not in effective_sys:
+        search_ctx, extra_links = web_search(clean_q, max_results=4)
+        if search_ctx:
+            effective_sys = build_system_instruction(
+                base_instruction=effective_sys,
+                search_context=search_ctx,
+            )
 
     messages = build_prompt(
         user_prompt=cleaned or "Hãy phân tích nội dung đính kèm.",
         history=history or [],
-        system_instruction=system_instruction,
+        system_instruction=effective_sys,
         media_parts=media_parts,
     )
 
@@ -736,12 +843,18 @@ def stream_reply(
         for k in keys:
             client = cls(model=mod_id or default_m, temperature=temperature, api_key=k)
             emitted = False
+            tail_buf = ""
+            # Chỉ bật Gemini google_search khi chưa có kết quả từ Tavily/web_search
+            gemini_ground = bool(want_web and not extra_links and provider == "gemini")
             try:
-                for chunk in client.stream(messages, use_grounding=should_ground and provider == "gemini"):
+                for chunk in client.stream(messages, use_grounding=gemini_ground):
                     if chunk:
                         emitted = True
+                        tail_buf += chunk
                         yield chunk
                 if emitted:
+                    if extra_links and "**Nguồn tham khảo:**" not in tail_buf:
+                        yield "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4])
                     return
             except Exception as exc:
                 if emitted:
