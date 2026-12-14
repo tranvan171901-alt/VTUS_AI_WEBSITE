@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# modules/brain.py (Bản web - tích hợp Tavily Search lọc nguồn chính thống, NVIDIA NIM, fallback & grounding)
+# modules/brain.py (Bản web - kết hợp Gemini Google Search Grounding + Tavily VN + đa model)
 import base64
 from datetime import datetime
 import json
@@ -120,6 +120,7 @@ SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 8.0, float)
 MAX_DOC_CHARS = _num("MAX_DOC_CHARS", 60000)
 WEB_SEARCH_MODE = _get_secret("WEB_SEARCH_MODE", "auto").lower()
 ALLOW_CROSS_PROVIDER_FALLBACK = _bool("ALLOW_CROSS_PROVIDER_FALLBACK", True)
+PREFER_GEMINI_GOOGLE_SEARCH = _bool("PREFER_GEMINI_GOOGLE_SEARCH", True)
 GROQ_REASONING_EFFORT = _get_secret("GROQ_REASONING_EFFORT", "").lower()
 
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
@@ -129,7 +130,7 @@ _DOC_QUESTION_SEP = "\n\n=== CÂU HỎI ===\n"
 MODEL_OPTIONS: Dict[str, str] = {
     "Groq 20B (Fast)": f"groq:{GROQ_MODEL_2}",
     "NV Nemotron 30B (Fast)": f"nvidia:{NVIDIA_MODEL_1}",
-    "Gemini 2.5 Flash (Đa phương thức)": f"gemini:{GEMINI_MODEL_1}",
+    "Gemini 2.5 Flash (Google Search)": f"gemini:{GEMINI_MODEL_1}",
     "Groq 120B (Pro)": f"groq:{GROQ_MODEL_1}",
     "NV Llama 3.3 70B": f"nvidia:{NVIDIA_MODEL_2}",
     "NV DeepSeek Distill 32B": f"nvidia:{NVIDIA_MODEL_3}",
@@ -278,6 +279,18 @@ _STYLE_MARK = "Phong cách phản hồi:"
 _SEARCH_HEADER = "Dữ liệu tham khảo mới nhất từ Internet:"
 
 
+def _strip_search_block(instruction: str) -> str:
+    """Loại bỏ khối search_context cũ khi dùng trực tiếp Google Search của Gemini."""
+    text = (instruction or "").strip()
+    if _SEARCH_HEADER not in text:
+        return text
+    kept: List[str] = []
+    for block in text.split("\n\n"):
+        if not block.strip().startswith(_SEARCH_HEADER):
+            kept.append(block)
+    return "\n\n".join(kept).strip()
+
+
 def build_system_instruction(
     base_instruction: str = "",
     long_term_memory: str = "",
@@ -296,7 +309,7 @@ def build_system_instruction(
             f"{_SEARCH_HEADER}\n"
             f"{search_context.strip()}\n"
             "Nguyên tắc: Dùng dữ liệu tìm kiếm ở trên để trả lời tự nhiên, mạch lạc và có nhận định rõ ràng; "
-            "ưu tiên số liệu mới nhất và nguồn chính thống; nếu có URL xuất hiện trong dữ liệu tìm kiếm thì ghi kèm "
+            "ưu tiên số liệu mới nhất và nguồn chính thống Việt Nam; nếu có URL xuất hiện trong dữ liệu tìm kiếm thì ghi kèm "
             "đúng URL đó, tuyệt đối không tự bịa URL. Nếu dữ liệu tìm kiếm chưa đủ số liệu xác thực mới nhất, "
             "hãy nêu rõ điểm nào chưa có số liệu xác thực, không trả lời rập khuôn hay nhắc tới nguồn không liên quan."
         )
@@ -317,10 +330,35 @@ _WEB_RE = re.compile(
     re.IGNORECASE,
 )
 
-_NEWS_TOPIC_RE = re.compile(
-    r"hôm nay|tin tức|mới nhất|gần đây|giá xăng|giá vàng|tỷ giá|tỉ giá|thời tiết|tuần này|tháng này|news|today",
+_TODAY_RE = re.compile(
+    r"hôm nay|hiện (?:nay|tại|giờ)|mới nhất|giá xăng|giá vàng|tỷ giá|tỉ giá|thời tiết|today|current",
     re.IGNORECASE,
 )
+
+_VI_DIACRITICS_RE = re.compile(
+    r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
+    re.IGNORECASE,
+)
+
+_VN_TRUSTED_DOMAINS: List[str] = [
+    "vnexpress.net",
+    "tuoitre.vn",
+    "thanhnien.vn",
+    "dantri.com.vn",
+    "vietnamnet.vn",
+    "laodong.vn",
+    "nld.com.vn",
+    "baochinhphu.vn",
+    "vtv.vn",
+    "vov.vn",
+    "cafef.vn",
+    "vneconomy.vn",
+    "petrolimex.com.vn",
+    "pvoil.com.vn",
+    "sjc.com.vn",
+    "thuvienphapluat.vn",
+    "vi.wikipedia.org",
+]
 
 _EXCLUDED_SOCIAL_DOMAINS: List[str] = [
     "instagram.com",
@@ -345,52 +383,76 @@ def needs_web(prompt: str) -> bool:
 _needs_web = needs_web
 
 
+def _is_vietnamese_query(query: str) -> bool:
+    lower = (query or "").lower()
+    return bool(_VI_DIACRITICS_RE.search(lower)) or any(
+        w in lower for w in ("viet nam", "vietnam", "gia xang", "gia vang", "ty gia", "hom nay")
+    )
+
+
 def _prepare_search_query(query: str) -> str:
     q = re.sub(r"\s+", " ", (query or "")).strip(" \t\r\n?!.")
     lower = q.lower()
     has_vn_hint = any(
         k in lower for k in ("việt nam", "viet nam", "vietnam", "tp.hcm", "hà nội", "sjc", "pvoil", "petrolimex")
     )
-    has_vi_diacritics = bool(
-        re.search(r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]", lower)
-    )
-    if has_vi_diacritics and not has_vn_hint and len(q) <= 120:
+    if _is_vietnamese_query(q) and not has_vn_hint and len(q) <= 120:
         q = f"{q} Việt Nam"
     return q
 
 
+def _call_tavily_once(api_key: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    resp = _post_json(
+        "https://api.tavily.com/search",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        payload=payload,
+        stream=False,
+        timeout=SEARCH_TIMEOUT,
+    )
+    if resp.status_code >= 400:
+        log.warning("Tavily HTTP %s: %s", resp.status_code, resp.text[:200])
+        return {}
+    return resp.json() or {}
+
+
 def _tavily_search_direct(query: str, max_results: int = 4) -> Tuple[str, List[str]]:
-    """Gọi trực tiếp Tavily API (TAVILY_API_KEY), lọc bỏ mạng xã hội và ưu tiên tin mới."""
+    """Gọi Tavily API, ưu tiên trực tiếp các báo & nguồn chính thống tại Việt Nam."""
     api_key = _get_secret("TAVILY_API_KEY", TAVILY_API_KEY)
     if not api_key:
         return "", []
     try:
         search_q = _prepare_search_query(query)
-        is_news = bool(_NEWS_TOPIC_RE.search(query))
-        payload: Dict[str, Any] = {
-            "query": search_q,
-            "max_results": max_results,
-            "search_depth": "basic",
-            "include_answer": True,
-            "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS,
-        }
-        if is_news:
-            payload["topic"] = "news"
+        is_vn = _is_vietnamese_query(query)
+        is_today = bool(_TODAY_RE.search(query))
 
-        resp = _post_json(
-            "https://api.tavily.com/search",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            payload=payload,
-            stream=False,
-            timeout=SEARCH_TIMEOUT,
-        )
-        if resp.status_code >= 400:
-            log.warning("Tavily HTTP %s: %s", resp.status_code, resp.text[:200])
-            return "", []
-        data = resp.json() or {}
+        data: Dict[str, Any] = {}
+        if is_vn:
+            vn_payload: Dict[str, Any] = {
+                "query": search_q,
+                "topic": "general",
+                "max_results": max_results,
+                "search_depth": "basic",
+                "include_answer": True,
+                "include_domains": _VN_TRUSTED_DOMAINS,
+            }
+            if is_today:
+                vn_payload["days"] = 3
+            data = _call_tavily_once(api_key, vn_payload)
+
+        if not (data.get("results") or data.get("answer")):
+            broad_payload: Dict[str, Any] = {
+                "query": search_q,
+                "topic": "general",
+                "max_results": max_results,
+                "search_depth": "basic",
+                "include_answer": True,
+                "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS,
+            }
+            data = _call_tavily_once(api_key, broad_payload)
+
         blocks: List[str] = []
         links: List[str] = []
         answer = str(data.get("answer") or "").strip()
@@ -842,26 +904,22 @@ def stream_reply(
     extra_links: List[str] = []
     effective_sys = system_instruction
 
-    # Tự động tìm kiếm Internet nếu app.py chưa ghép search_context vào system_instruction
-    if want_web and _SEARCH_HEADER not in effective_sys:
-        search_ctx, extra_links = web_search(clean_q, max_results=4)
-        if search_ctx:
-            effective_sys = build_system_instruction(
-                base_instruction=effective_sys,
-                search_context=search_ctx,
-            )
-
-    messages = build_prompt(
-        user_prompt=cleaned or "Hãy phân tích nội dung đính kèm.",
-        history=history or [],
-        system_instruction=effective_sys,
-        media_parts=media_parts,
-    )
-
     primary = _normalize_model_target(model_name)
     candidates = [primary, *FALLBACK_ORDER.get(primary, ())]
+
+    # Khi hỏi thông tin mới trên web và có GEMINI_API_KEY, ưu tiên Gemini dùng Google Search Grounding
+    gemini_target = f"gemini:{GEMINI_MODEL_1}"
+    if (
+        want_web
+        and PREFER_GEMINI_GOOGLE_SEARCH
+        and _KEYS["gemini"]()
+        and (primary.startswith("gemini:") or ALLOW_CROSS_PROVIDER_FALLBACK)
+    ):
+        g_first = primary if primary.startswith("gemini:") else gemini_target
+        candidates = [g_first, *[c for c in candidates if c != g_first]]
+
     if media_parts:
-        candidates = [c for c in candidates if c.startswith("gemini:")] or [f"gemini:{GEMINI_MODEL_1}"]
+        candidates = [c for c in candidates if c.startswith("gemini:")] or [gemini_target]
     elif not ALLOW_CROSS_PROVIDER_FALLBACK:
         primary_provider = primary.split(":", 1)[0]
         candidates = [c for c in candidates if c.startswith(f"{primary_provider}:")] or [primary]
@@ -871,27 +929,51 @@ def stream_reply(
         c for c in candidates if _COOLDOWN.get(c, 0.0) > now
     ]
 
+    # Chỉ gọi Tavily khi không dùng Gemini Google Search hoặc khi rơi sang model dự phòng
+    tavily_loaded = _SEARCH_HEADER in effective_sys
+
     last_exc: Exception | None = None
     for target in candidates:
         provider, _, mod_id = target.partition(":")
         if not _KEYS.get(provider, lambda: False)():
             continue
+
+        use_gemini_google = bool(want_web and provider == "gemini")
+        if use_gemini_google:
+            # Dùng trực tiếp Google Search của Gemini, tránh bị dữ liệu cũ từ Tavily làm nhiễu
+            run_sys = _strip_search_block(effective_sys)
+        else:
+            if want_web and not tavily_loaded:
+                search_ctx, extra_links = web_search(clean_q, max_results=4)
+                tavily_loaded = True
+                if search_ctx:
+                    effective_sys = build_system_instruction(
+                        base_instruction=effective_sys,
+                        search_context=search_ctx,
+                    )
+            run_sys = effective_sys
+
+        messages = build_prompt(
+            user_prompt=cleaned or "Hãy phân tích nội dung đính kèm.",
+            history=history or [],
+            system_instruction=run_sys,
+            media_parts=media_parts,
+        )
+
         cls, default_m = _PROVIDERS[provider]
         keys = (_get_gemini_keys() or [GEMINI_API_KEY]) if provider == "gemini" else [None]
         for k in keys:
             client = cls(model=mod_id or default_m, temperature=temperature, api_key=k)
             emitted = False
             tail_buf = ""
-            # Chỉ bật Gemini google_search khi chưa có kết quả từ Tavily/web_search
-            gemini_ground = bool(want_web and not extra_links and provider == "gemini")
             try:
-                for chunk in client.stream(messages, use_grounding=gemini_ground):
+                for chunk in client.stream(messages, use_grounding=use_gemini_google):
                     if chunk:
                         emitted = True
                         tail_buf += chunk
                         yield chunk
                 if emitted:
-                    if extra_links and "**Nguồn tham khảo:**" not in tail_buf:
+                    if not use_gemini_google and extra_links and "**Nguồn tham khảo:**" not in tail_buf:
                         yield "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4])
                     return
             except Exception as exc:
