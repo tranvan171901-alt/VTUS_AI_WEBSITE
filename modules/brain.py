@@ -485,13 +485,6 @@ class OpenRouterClient(_OpenAICompatClient):
     def _api_key(self) -> str:
         return _get_secret("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
 
-    def _headers(self) -> Dict[str, str]:
-        return {
-            **super()._headers(),
-            "HTTP-Referer": _get_secret("OPENROUTER_REFERER", "http://localhost:8501"),
-            "X-Title": "VTUS AI",
-        }
-
 
 class GeminiClient(BaseModelClient):
     provider, LABEL, DEFAULT_MODEL = "gemini", "Gemini", GEMINI_MODEL_1
