@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# modules/brain.py (Bản web - kết hợp Gemini Google Search Grounding + Tavily VN + đa model)
+# modules/brain.py (Bản web - Gemini Google Search Grounding + Tavily VN tối ưu)
 import base64
 from datetime import datetime
 import json
@@ -280,7 +280,6 @@ _SEARCH_HEADER = "Dữ liệu tham khảo mới nhất từ Internet:"
 
 
 def _strip_search_block(instruction: str) -> str:
-    """Loại bỏ khối search_context cũ khi dùng trực tiếp Google Search của Gemini."""
     text = (instruction or "").strip()
     if _SEARCH_HEADER not in text:
         return text
@@ -308,10 +307,8 @@ def build_system_instruction(
         parts.append(
             f"{_SEARCH_HEADER}\n"
             f"{search_context.strip()}\n"
-            "Nguyên tắc: Dùng dữ liệu tìm kiếm ở trên để trả lời tự nhiên, mạch lạc và có nhận định rõ ràng; "
-            "ưu tiên số liệu mới nhất và nguồn chính thống Việt Nam; nếu có URL xuất hiện trong dữ liệu tìm kiếm thì ghi kèm "
-            "đúng URL đó, tuyệt đối không tự bịa URL. Nếu dữ liệu tìm kiếm chưa đủ số liệu xác thực mới nhất, "
-            "hãy nêu rõ điểm nào chưa có số liệu xác thực, không trả lời rập khuôn hay nhắc tới nguồn không liên quan."
+            "Nguyên tắc: Trình bày trực tiếp số liệu và thông tin tìm được từ dữ liệu ở trên kèm ngày/nguồn "
+            "của bài viết nếu có, ghi kèm đúng URL nếu có trong kết quả, tuyệt đối không tự bịa URL."
         )
     if _STYLE_MARK not in base_instruction:
         parts.append(
@@ -327,11 +324,6 @@ _WEB_RE = re.compile(
     r"hôm nay|hiện (?:nay|tại|giờ)|mới nhất|gần đây|tin tức|tỷ giá|tỉ giá|giá bao nhiêu"
     r"|giá vàng|giá xăng|thời tiết|năm nay|tuần này|tháng này|cập nhật|thông tư|nghị định"
     r"|\b20\d{2}\b|latest|today|news|price|current|https?://",
-    re.IGNORECASE,
-)
-
-_TODAY_RE = re.compile(
-    r"hôm nay|hiện (?:nay|tại|giờ)|mới nhất|giá xăng|giá vàng|tỷ giá|tỉ giá|thời tiết|today|current",
     re.IGNORECASE,
 )
 
@@ -426,32 +418,33 @@ def _tavily_search_direct(query: str, max_results: int = 4) -> Tuple[str, List[s
     try:
         search_q = _prepare_search_query(query)
         is_vn = _is_vietnamese_query(query)
-        is_today = bool(_TODAY_RE.search(query))
 
         data: Dict[str, Any] = {}
         if is_vn:
-            vn_payload: Dict[str, Any] = {
-                "query": search_q,
-                "topic": "general",
-                "max_results": max_results,
-                "search_depth": "basic",
-                "include_answer": True,
-                "include_domains": _VN_TRUSTED_DOMAINS,
-            }
-            if is_today:
-                vn_payload["days"] = 3
-            data = _call_tavily_once(api_key, vn_payload)
+            data = _call_tavily_once(
+                api_key,
+                {
+                    "query": search_q,
+                    "topic": "general",
+                    "max_results": max_results,
+                    "search_depth": "basic",
+                    "include_answer": True,
+                    "include_domains": _VN_TRUSTED_DOMAINS,
+                },
+            )
 
         if not (data.get("results") or data.get("answer")):
-            broad_payload: Dict[str, Any] = {
-                "query": search_q,
-                "topic": "general",
-                "max_results": max_results,
-                "search_depth": "basic",
-                "include_answer": True,
-                "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS,
-            }
-            data = _call_tavily_once(api_key, broad_payload)
+            data = _call_tavily_once(
+                api_key,
+                {
+                    "query": search_q,
+                    "topic": "general",
+                    "max_results": max_results,
+                    "search_depth": "basic",
+                    "include_answer": True,
+                    "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS,
+                },
+            )
 
         blocks: List[str] = []
         links: List[str] = []
@@ -735,7 +728,6 @@ class GeminiClient(BaseModelClient):
 
     def stream(self, messages: List[Dict[str, Any]], use_grounding: bool = False) -> Iterator[str]:
         url = self.STREAM_ENDPOINT.format(model=self.model)
-        # Nếu grounding bị từ chối (HTTP 400), tự thử lại ngay không bật tools
         for ground_flag in ([True, False] if use_grounding else [False]):
             payload = self._build_payload(messages, ground_flag)
             collected_links: List[str] = []
@@ -907,7 +899,6 @@ def stream_reply(
     primary = _normalize_model_target(model_name)
     candidates = [primary, *FALLBACK_ORDER.get(primary, ())]
 
-    # Khi hỏi thông tin mới trên web và có GEMINI_API_KEY, ưu tiên Gemini dùng Google Search Grounding
     gemini_target = f"gemini:{GEMINI_MODEL_1}"
     if (
         want_web
@@ -929,7 +920,6 @@ def stream_reply(
         c for c in candidates if _COOLDOWN.get(c, 0.0) > now
     ]
 
-    # Chỉ gọi Tavily khi không dùng Gemini Google Search hoặc khi rơi sang model dự phòng
     tavily_loaded = _SEARCH_HEADER in effective_sys
 
     last_exc: Exception | None = None
@@ -940,7 +930,6 @@ def stream_reply(
 
         use_gemini_google = bool(want_web and provider == "gemini")
         if use_gemini_google:
-            # Dùng trực tiếp Google Search của Gemini, tránh bị dữ liệu cũ từ Tavily làm nhiễu
             run_sys = _strip_search_block(effective_sys)
         else:
             if want_web and not tavily_loaded:
