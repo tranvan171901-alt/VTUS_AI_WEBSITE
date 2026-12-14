@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# modules/brain.py (Bản web - tích hợp Tavily Search, NVIDIA NIM, fallback & grounding)
+# modules/brain.py (Bản web - tích hợp Tavily Search lọc nguồn chính thống, NVIDIA NIM, fallback & grounding)
 import base64
 from datetime import datetime
 import json
@@ -296,9 +296,9 @@ def build_system_instruction(
             f"{_SEARCH_HEADER}\n"
             f"{search_context.strip()}\n"
             "Nguyên tắc: Dùng dữ liệu tìm kiếm ở trên để trả lời tự nhiên, mạch lạc và có nhận định rõ ràng; "
-            "nếu có URL xuất hiện trong dữ liệu tìm kiếm thì ghi kèm đúng URL đó, tuyệt đối không tự bịa URL. "
-            "Nếu dữ liệu tìm kiếm chưa đủ số liệu cụ thể, hãy phân tích xu hướng/khái niệm một cách tự nhiên và "
-            "nêu rõ điểm nào chưa có số liệu xác thực, không trả lời rập khuôn hay nhắc tới nguồn không liên quan."
+            "ưu tiên số liệu mới nhất và nguồn chính thống; nếu có URL xuất hiện trong dữ liệu tìm kiếm thì ghi kèm "
+            "đúng URL đó, tuyệt đối không tự bịa URL. Nếu dữ liệu tìm kiếm chưa đủ số liệu xác thực mới nhất, "
+            "hãy nêu rõ điểm nào chưa có số liệu xác thực, không trả lời rập khuôn hay nhắc tới nguồn không liên quan."
         )
     if _STYLE_MARK not in base_instruction:
         parts.append(
@@ -317,6 +317,21 @@ _WEB_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NEWS_TOPIC_RE = re.compile(
+    r"hôm nay|tin tức|mới nhất|gần đây|giá xăng|giá vàng|tỷ giá|tỉ giá|thời tiết|tuần này|tháng này|news|today",
+    re.IGNORECASE,
+)
+
+_EXCLUDED_SOCIAL_DOMAINS: List[str] = [
+    "instagram.com",
+    "facebook.com",
+    "tiktok.com",
+    "threads.net",
+    "youtube.com",
+    "x.com",
+    "twitter.com",
+]
+
 
 def needs_web(prompt: str) -> bool:
     mode = _get_secret("WEB_SEARCH_MODE", WEB_SEARCH_MODE).lower()
@@ -330,24 +345,45 @@ def needs_web(prompt: str) -> bool:
 _needs_web = needs_web
 
 
+def _prepare_search_query(query: str) -> str:
+    q = re.sub(r"\s+", " ", (query or "")).strip(" \t\r\n?!.")
+    lower = q.lower()
+    has_vn_hint = any(
+        k in lower for k in ("việt nam", "viet nam", "vietnam", "tp.hcm", "hà nội", "sjc", "pvoil", "petrolimex")
+    )
+    has_vi_diacritics = bool(
+        re.search(r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]", lower)
+    )
+    if has_vi_diacritics and not has_vn_hint and len(q) <= 120:
+        q = f"{q} Việt Nam"
+    return q
+
+
 def _tavily_search_direct(query: str, max_results: int = 4) -> Tuple[str, List[str]]:
-    """Gọi trực tiếp Tavily API (TAVILY_API_KEY) không phụ thuộc thư viện ngoài."""
+    """Gọi trực tiếp Tavily API (TAVILY_API_KEY), lọc bỏ mạng xã hội và ưu tiên tin mới."""
     api_key = _get_secret("TAVILY_API_KEY", TAVILY_API_KEY)
     if not api_key:
         return "", []
     try:
+        search_q = _prepare_search_query(query)
+        is_news = bool(_NEWS_TOPIC_RE.search(query))
+        payload: Dict[str, Any] = {
+            "query": search_q,
+            "max_results": max_results,
+            "search_depth": "basic",
+            "include_answer": True,
+            "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS,
+        }
+        if is_news:
+            payload["topic"] = "news"
+
         resp = _post_json(
             "https://api.tavily.com/search",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
-            payload={
-                "query": query,
-                "max_results": max_results,
-                "search_depth": "basic",
-                "include_answer": True,
-            },
+            payload=payload,
             stream=False,
             timeout=SEARCH_TIMEOUT,
         )
@@ -366,10 +402,12 @@ def _tavily_search_direct(query: str, max_results: int = 4) -> Tuple[str, List[s
             title = str(item.get("title") or "Nguồn tham khảo").strip()
             url = str(item.get("url") or "").strip()
             content = str(item.get("content") or "").strip()[:500]
+            pub_date = str(item.get("published_date") or "").strip()
             if not (title or content):
                 continue
             blocks.append(
                 f"[Nguồn {idx}] {title}\n"
+                + (f"Ngày đăng: {pub_date}\n" if pub_date else "")
                 + (f"URL: {url}\n" if url else "")
                 + f"Nội dung: {content}"
             )
