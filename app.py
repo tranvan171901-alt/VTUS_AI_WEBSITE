@@ -267,7 +267,6 @@ def _should_auto_search_web(query: str) -> bool:
 
 def _run_web_search(query: str) -> tuple[str, str]:
     try:
-        raw = ""
         if web_search is not None:
             fn = getattr(web_search, "search", None) or getattr(web_search, "search_web", None)
             if callable(fn):
@@ -277,14 +276,19 @@ def _run_web_search(query: str) -> tuple[str, str]:
                         context = str(result.get("context_text") or "").strip()
                         if context:
                             return context, "Đã lấy dữ liệu từ Internet"
+                    err_msg = str(result.get("error") or "").strip()
+                    if err_msg:
+                        return "", f"Chưa lấy được dữ liệu Internet ({err_msg})"
                     return "", "Không tìm thấy dữ liệu Internet phù hợp"
                 raw = str(result or "").strip()
-        if not raw:
-            brain_fn = getattr(brain, "web_search", None)
-            if callable(brain_fn):
-                raw = str(brain_fn(query) or "").strip()
-        if raw:
-            return raw, "Đã lấy dữ liệu từ Internet"
+                if raw:
+                    return raw, "Đã lấy dữ liệu từ Internet"
+
+        brain_fn = getattr(brain, "web_search", None)
+        if callable(brain_fn):
+            raw = str(brain_fn(query) or "").strip()
+            if raw:
+                return raw, "Đã lấy dữ liệu từ Internet"
         return "", "Không có dữ liệu mới từ Internet, trả lời bằng kiến thức có sẵn"
     except Exception as exc:
         return "", f"Không thể tra cứu Internet ({type(exc).__name__}), trả lời bằng kiến thức có sẵn"
