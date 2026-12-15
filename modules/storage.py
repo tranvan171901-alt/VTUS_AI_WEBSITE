@@ -54,6 +54,9 @@ def _read_json_safe(path: Path, default: Any) -> Any:
         return default
 
 
+_read_json = _read_json_safe
+
+
 def load_memory(user_key: str | None = None) -> str:
     path = _memory_path_for(user_key)
     data = _read_json_safe(path, None)
