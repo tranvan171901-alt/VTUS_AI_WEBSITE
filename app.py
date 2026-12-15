@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import json
+import os
 from pathlib import Path
 import queue
 import random
-import re
 import threading
 import time
 from typing import Any
@@ -13,19 +14,27 @@ import uuid
 
 import streamlit as st
 
-from modules import brain, personalization, reasoning, storage
-from modules.split_pane import render_splitter_controller
-from modules.word_exporter import (
-    WORD_STYLE_PRESETS,
-    count_document_stats,
-    docx_bytes_to_markdown,
-    extract_word_title_and_body,
-    markdown_to_docx_bytes,
-    markdown_to_preview_html,
-    suggest_word_filename,
-    wants_word_edit,
-    wants_word_file,
-)
+# ----------------------------------------------------------------------
+# Kiểm tra & import các module nội bộ an toàn cho môi trường Web
+# ----------------------------------------------------------------------
+_IMPORT_ERROR: str | None = None
+
+try:
+    from modules import brain, personalization, reasoning, storage
+    from modules.split_pane import render_splitter_controller
+    from modules.word_exporter import (
+        WORD_STYLE_PRESETS,
+        count_document_stats,
+        docx_bytes_to_markdown,
+        extract_word_title_and_body,
+        markdown_to_docx_bytes,
+        markdown_to_preview_html,
+        suggest_word_filename,
+        wants_word_edit,
+        wants_word_file,
+    )
+except Exception as exc:  # noqa: BLE001
+    _IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
 try:
     from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
@@ -39,10 +48,40 @@ st.set_page_config(
     layout="wide",
 )
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-SESSIONS_DIR = DATA_DIR / "sessions"
-SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+if _IMPORT_ERROR:
+    st.error("Ứng dụng web chưa khởi động được do thiếu module hoặc thư viện phụ thuộc.")
+    st.code(_IMPORT_ERROR, language="text")
+    st.info(
+        "Nếu đang chạy trên Streamlit Cloud, hãy kiểm tra file `requirements.txt` "
+        "(ví dụ: `beautifulsoup4`, `python-docx`, `requests`, `pypdf`, `openpyxl`, `pillow`, v.v.) "
+        "và bấm **Reboot app** trong phần *Manage app*."
+    )
+    st.stop()
+
+
+def _resolve_sessions_dir() -> Path:
+    """Ưu tiên thư mục dự án, tự chuyển sang /tmp nếu môi trường web hạn chế ghi."""
+    base_dir = Path(__file__).resolve().parent
+    candidates = [
+        base_dir / "data" / "sessions",
+        Path(os.environ.get("TMPDIR", "/tmp")) / "vtus_ai_web" / "sessions",
+    ]
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            test_file = candidate / ".write_test"
+            test_file.write_text("ok", encoding="utf-8")
+            test_file.unlink(missing_ok=True)
+            return candidate
+        except OSError:
+            continue
+    fallback = Path.cwd() / ".vtus_sessions"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+SESSIONS_DIR = _resolve_sessions_dir()
+_FILE_LOCK = threading.Lock()
 
 ALLOWED_UPLOAD_TYPES = [
     "pdf", "docx", "doc", "csv", "xlsx", "xls", "txt", "png", "jpg", "jpeg", "webp",
@@ -127,6 +166,10 @@ WORD_QUICK_TEMPLATES: dict[str, tuple[str, str]] = {
 # ----------------------------------------------------------------------
 # Tiện ích định dạng & tương thích phiên bản Streamlit
 # ----------------------------------------------------------------------
+def _stable_digest(text: str) -> str:
+    return hashlib.md5(text.encode("utf-8")).hexdigest()[:10]
+
+
 def _clean_model_label(label: str) -> str:
     cleaned = label.replace("|", " ").replace("·", " ")
     return " ".join(cleaned.split())
@@ -150,7 +193,7 @@ def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[
 
 
 # ----------------------------------------------------------------------
-# Quản lý phiên trò chuyện (JSON persistence)
+# Quản lý phiên trò chuyện (An toàn trên Web / Cloud)
 # ----------------------------------------------------------------------
 def _session_file(session_id: str) -> Path:
     safe_id = "".join(ch for ch in (session_id or "") if ch.isalnum() or ch in ("-", "_"))
@@ -176,22 +219,23 @@ def _create_new_session_record(title: str = "Cuộc trò chuyện mới") -> dic
 
 def _load_all_sessions() -> list[dict]:
     sessions: list[dict] = []
-    for path in SESSIONS_DIR.glob("*.json"):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("id"):
-                msgs = data.get("messages") if isinstance(data.get("messages"), list) else []
-                for idx, m in enumerate(msgs):
-                    if isinstance(m, dict) and not m.get("id"):
-                        m["id"] = f"{data['id']}_{idx}"
-                sessions.append({
-                    "id": str(data["id"]),
-                    "title": str(data.get("title") or "Cuộc trò chuyện mới"),
-                    "updated_at": str(data.get("updated_at") or ""),
-                    "messages": msgs,
-                })
-        except Exception:
-            continue
+    with _FILE_LOCK:
+        for path in SESSIONS_DIR.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("id"):
+                    msgs = data.get("messages") if isinstance(data.get("messages"), list) else []
+                    for idx, m in enumerate(msgs):
+                        if isinstance(m, dict) and not m.get("id"):
+                            m["id"] = f"{data['id']}_{idx}"
+                    sessions.append({
+                        "id": str(data["id"]),
+                        "title": str(data.get("title") or "Cuộc trò chuyện mới"),
+                        "updated_at": str(data.get("updated_at") or ""),
+                        "messages": msgs,
+                    })
+            except Exception:
+                continue
 
     sessions.sort(key=lambda s: s["updated_at"], reverse=True)
     if not sessions:
@@ -210,19 +254,27 @@ def _ensure_startup_empty_session(sessions: list[dict]) -> tuple[list[dict], str
 
 def _save_session_record(record: dict) -> None:
     path = _session_file(record["id"])
-    tmp_path = path.with_suffix(".json.tmp")
     payload = json.dumps(record, ensure_ascii=False, indent=2)
-    tmp_path.write_text(payload, encoding="utf-8")
-    tmp_path.replace(path)
+    with _FILE_LOCK:
+        try:
+            tmp_path = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp_path.write_text(payload, encoding="utf-8")
+            tmp_path.replace(path)
+        except OSError:
+            try:
+                path.write_text(payload, encoding="utf-8")
+            except OSError:
+                pass
 
 
 def _delete_session_record(session_id: str) -> None:
     path = _session_file(session_id)
-    try:
-        if path.parent.resolve() == SESSIONS_DIR.resolve() and path.exists():
-            path.unlink()
-    except OSError:
-        pass
+    with _FILE_LOCK:
+        try:
+            if path.parent.resolve() == SESSIONS_DIR.resolve() and path.exists():
+                path.unlink()
+        except OSError:
+            pass
 
 
 def _make_session_title(first_user_msg: str) -> str:
@@ -359,7 +411,7 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
         st.markdown(content)
 
     if msg.get("role") == "assistant" and content.strip() and not _is_error_message(content):
-        uid = msg.get("id") or msg_key or str(abs(hash(content)))
+        uid = msg.get("id") or msg_key or _stable_digest(content)
         with st.container(horizontal=True, vertical_alignment="center"):
             st.button(
                 "Xem bản Word" if msg.get("is_word") else "Mở trong Word",
@@ -912,7 +964,7 @@ def _render_chat_input_widget() -> Any:
             return st.chat_input("Nhập câu hỏi cho VTUS AI...", key="vtus_chat_input")
 
 
-def _process_chat_submission(raw_chat_input: Any) -> None:
+def _process_chat_submission(raw_chat_input: Any) -> bool:
     typed_prompt = ""
     attached_docs: list = []
     if raw_chat_input is not None:
@@ -926,7 +978,7 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
     user_prompt = typed_prompt or popped_suggestion
 
     if not user_prompt and not attached_docs:
-        return
+        return False
 
     st.session_state.pending_prompt = None
     st.session_state.last_failed_prompt = None
@@ -976,7 +1028,6 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
     if file_status:
         st.session_state.flash_notes.append(f":material/attach_file: {file_status}")
 
-    # Truy xuất ngữ cảnh tài liệu đã tải lên trước đó trong phiên (nếu lượt này không gửi lại file)
     retrieved_doc_ctx = ""
     if not attached_docs:
         existing_chunks = st.session_state.session_doc_chunks.get(current_session["id"]) or []
@@ -995,7 +1046,7 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
         media_parts=media_parts,
         doc_context=retrieved_doc_ctx,
     )
-    st.rerun()
+    return True
 
 
 def _render_chat_body() -> None:
@@ -1059,7 +1110,7 @@ def _render_chat_body() -> None:
             with cols[idx % 2]:
                 if st.button(
                     suggestion,
-                    key=f"quick_{idx}_{hash(suggestion)}",
+                    key=f"quick_{idx}_{_stable_digest(suggestion)}",
                     width="stretch",
                     wrap=True,
                 ):
@@ -1073,7 +1124,6 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
     doc_title = (st.session_state.get("word_doc_title") or "").strip() or "Tài liệu VTUS AI"
 
     with st.container(border=True):
-        # Header của khung Word
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
             st.subheader("Xem trước tài liệu Word", icon=":material/description:", anchor=False)
             with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
@@ -1106,7 +1156,7 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                     st.button(
                         tpl_label,
                         icon=":material/post_add:",
-                        key=f"tpl_{tpl_label}",
+                        key=f"tpl_{_stable_digest(tpl_label)}",
                         on_click=_load_doc_into_word,
                         args=(tpl_body, tpl_title, True),
                     )
@@ -1149,7 +1199,6 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                     st.error(f"Không đọc được file Word: {exc}")
             return
 
-        # Thanh công cụ tài liệu Word
         ctrl_cols = st.columns([0.44, 0.34, 0.22], vertical_alignment="bottom", gap="small")
         with ctrl_cols[0]:
             new_title = st.text_input(
@@ -1306,6 +1355,8 @@ with st.container(horizontal=True, horizontal_alignment="distribute", vertical_a
                 on_click=_toggle_word_fullscreen,
             )
 
+submitted = False
+
 if word_fullscreen:
     _render_word_preview_panel(fullscreen=True)
 elif word_open:
@@ -1323,7 +1374,7 @@ elif word_open:
             raw_chat_input = _render_chat_input_widget()
             with chat_box:
                 _render_chat_body()
-                _process_chat_submission(raw_chat_input)
+                submitted = _process_chat_submission(raw_chat_input)
 
         with word_col:
             _render_word_preview_panel(fullscreen=False)
@@ -1340,4 +1391,7 @@ else:
     raw_chat_input = _render_chat_input_widget()
     with chat_main_slot:
         _render_chat_body()
-        _process_chat_submission(raw_chat_input)
+        submitted = _process_chat_submission(raw_chat_input)
+
+if submitted:
+    st.rerun()
