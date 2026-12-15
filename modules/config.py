@@ -14,7 +14,7 @@ from typing import Dict
 try:
     from dotenv import load_dotenv
 
-    _ENV_PATH = Path(__file__).resolve().parent / ".env"
+    _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
     load_dotenv(dotenv_path=_ENV_PATH, override=False)
 except ImportError:
     pass
@@ -42,7 +42,7 @@ def _num(key: str, default, cast=int):
 
 
 # --- Đường dẫn thư mục dữ liệu ---
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 SESSIONS_DIR = DATA_DIR / "sessions"
 DATA_DIR.mkdir(exist_ok=True)
@@ -58,10 +58,10 @@ SEARCH_API_KEY = _get_secret("SERPAPI_KEY")
 # --- Tên các mô hình AI ---
 GROQ_FAST_MODEL = _get_secret("GROQ_MODEL_2", "openai/gpt-oss-20b")
 GROQ_PRO_MODEL = _get_secret("GROQ_MODEL_1", "openai/gpt-oss-120b")
-NVIDIA_FAST_MODEL = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3.5-lightning-30b-a3b")
-NVIDIA_GEMMA_MODEL = _get_secret("NVIDIA_MODEL_2", "google/gemma-4-31b-it")
-NVIDIA_DEEPSEEK_MODEL = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-v4.1-flash")
-GEMINI_DEFAULT_MODEL = _get_secret("GEMINI_MODEL_1", "gemini-3.8-flash")
+NVIDIA_FAST_MODEL = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3-nano-30b-a3b")
+NVIDIA_GEMMA_MODEL = _get_secret("NVIDIA_MODEL_2", "meta/llama-3.3-70b-instruct")
+NVIDIA_DEEPSEEK_MODEL = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-r1-distill-qwen-32b")
+GEMINI_DEFAULT_MODEL = _get_secret("GEMINI_MODEL_1", "gemini-2.5-flash")
 OPENROUTER_AUTO_MODEL = _get_secret("OPENROUTER_FREE_AUTO", "openrouter/free")
 
 MODEL_OPTIONS: Dict[str, str] = {
