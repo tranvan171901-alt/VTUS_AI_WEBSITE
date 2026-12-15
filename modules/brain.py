@@ -677,6 +677,40 @@ class OpenRouterClient(_OpenAICompatClient):
         headers["X-Title"] = "VTUS AI"
         return headers
 
+    def _build_payload(
+        self,
+        messages: List[Dict[str, Any]],
+        stream: bool,
+        include_reasoning: bool = True,
+    ) -> Dict[str, Any]:
+        normalized: List[Dict[str, Any]] = []
+        for m in messages:
+            c = m.get("content")
+            if isinstance(c, list):
+                parts: List[Dict[str, Any]] = []
+                for block in c:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "text" and block.get("text"):
+                        parts.append({"type": "text", "text": block["text"]})
+                    elif block.get("type") == "inline_data" and str(block.get("mime_type", "")).startswith("image/"):
+                        mime = block["mime_type"]
+                        b64 = block.get("data", "")
+                        if b64:
+                            parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                normalized.append({"role": m.get("role", "user"), "content": parts or _extract_text_from_content(c)})
+            else:
+                normalized.append({"role": m.get("role", "user"), "content": c})
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": normalized,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "stream": stream,
+        }
+        payload.update(self._extra_payload(include_reasoning=include_reasoning))
+        return payload
+
 
 class GeminiClient(BaseModelClient):
     provider, LABEL, DEFAULT_MODEL = "gemini", "Gemini", GEMINI_MODEL_1
@@ -956,16 +990,31 @@ def build_enriched_prompt(
 
 
 _COOLDOWN: Dict[str, float] = {}
+_KEY_COOLDOWN: Dict[str, float] = {}
+
+_COMPLEX_QUERY_RE = re.compile(
+    r"```|def\s+\w+|class\s+\w+|SELECT\s+.+FROM|traceback|exception|debug|tối ưu|kiến trúc|phân tích"
+    r"|chứng minh|giải thích chi tiết|so sánh|kế hoạch|báo cáo|tiểu luận|hợp đồng|lập luận|tại sao"
+    r"|word|docx|thuật toán|hệ thống|chiến lược",
+    re.IGNORECASE,
+)
+
+
+def _is_complex_query(text: str) -> bool:
+    t = (text or "").strip()
+    return len(t) >= 220 or bool(_COMPLEX_QUERY_RE.search(t))
 
 
 def get_provider_status() -> List[Dict[str, Any]]:
     """Trả về trạng thái sẵn sàng & cooldown của 4 nhà AI miễn phí + Search API."""
     now = time.monotonic()
     items: List[Dict[str, Any]] = []
+    gemini_keys = _get_gemini_keys() or ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
+    gemini_desc = f"{GEMINI_MODEL_1} ({len(gemini_keys)} key)" if len(gemini_keys) > 1 else GEMINI_MODEL_1
     specs = [
         ("Groq", f"groq:{GROQ_MODEL_2}", "groq", f"{GROQ_MODEL_2} / {GROQ_MODEL_1}"),
         ("NVIDIA NIM", f"nvidia:{NVIDIA_MODEL_1}", "nvidia", f"{NVIDIA_MODEL_1} / {NVIDIA_MODEL_2}"),
-        ("Gemini", f"gemini:{GEMINI_MODEL_1}", "gemini", GEMINI_MODEL_1),
+        ("Gemini", f"gemini:{GEMINI_MODEL_1}", "gemini", gemini_desc),
         ("OpenRouter", f"openrouter:{OPENROUTER_FREE_AUTO}", "openrouter", OPENROUTER_FREE_AUTO),
     ]
     for label, target, prov, models_desc in specs:
@@ -978,16 +1027,16 @@ def get_provider_status() -> List[Dict[str, Any]]:
             "cooldown_s": wait_sec,
             "models": models_desc,
         })
+    has_tavily = bool(_get_secret("TAVILY_API_KEY", TAVILY_API_KEY))
+    has_serp = bool(_get_secret("SERPAPI_KEY"))
+    search_sources = [s for cond, s in ((has_tavily, "Tavily"), (has_serp, "SerpAPI")) if cond]
+    search_sources.extend(["Google News", "Wikipedia", "DuckDuckGo"])
     items.append({
         "name": "Web Search",
         "provider": "search",
         "configured": True,
         "cooldown_s": 0,
-        "models": (
-            "Tavily + SerpAPI + News + Wiki + DDG"
-            if _get_secret("TAVILY_API_KEY", TAVILY_API_KEY)
-            else "Google News + Wiki + DuckDuckGo"
-        ),
+        "models": " + ".join(search_sources),
     })
     return items
 
@@ -1002,22 +1051,32 @@ def format_target_label(target: str) -> str:
     return f"{prov.capitalize()}: {mod}" if mod else target
 
 
+def _has_only_image_media(media_parts: List[Dict[str, Any]] | None) -> bool:
+    if not media_parts:
+        return False
+    return all(str(p.get("mime_type", "")).startswith("image/") for p in media_parts if isinstance(p, dict))
+
+
 def _resolve_candidates(
     primary: str,
     want_web: bool = False,
     media_parts: List[Dict[str, Any]] | None = None,
     reasoning_mode: str = "balanced",
     has_preloaded_search: bool = False,
+    is_complex: bool = False,
 ) -> List[str]:
     if primary == AUTO_MODEL_ID:
         if media_parts:
             ordered = [f"gemini:{GEMINI_MODEL_1}"]
+            if _has_only_image_media(media_parts):
+                ordered.append(f"openrouter:{OPENROUTER_GEMMA_FREE}")
         elif want_web and not has_preloaded_search and PREFER_GEMINI_GOOGLE_SEARCH and _KEYS["gemini"]():
             ordered = [
                 f"gemini:{GEMINI_MODEL_1}",
+                f"groq:{GROQ_MODEL_1}",
+                f"nvidia:{NVIDIA_MODEL_2}",
                 f"groq:{GROQ_MODEL_2}",
                 f"nvidia:{NVIDIA_MODEL_1}",
-                f"groq:{GROQ_MODEL_1}",
                 f"openrouter:{OPENROUTER_FREE_AUTO}",
             ]
         elif reasoning_mode == "fast":
@@ -1027,11 +1086,22 @@ def _resolve_candidates(
                 f"gemini:{GEMINI_MODEL_1}",
                 f"openrouter:{OPENROUTER_FREE_AUTO}",
             ]
-        else:
+        elif reasoning_mode == "deep" or is_complex:
             ordered = [
+                f"groq:{GROQ_MODEL_1}",
+                f"gemini:{GEMINI_MODEL_1}",
+                f"nvidia:{NVIDIA_MODEL_3}",
+                f"nvidia:{NVIDIA_MODEL_2}",
+                f"openrouter:{OPENROUTER_FREE_AUTO}",
                 f"groq:{GROQ_MODEL_2}",
                 f"nvidia:{NVIDIA_MODEL_1}",
+                f"openrouter:{OPENROUTER_GEMMA_FREE}",
+            ]
+        else:
+            ordered = [
                 f"gemini:{GEMINI_MODEL_1}",
+                f"groq:{GROQ_MODEL_2}",
+                f"nvidia:{NVIDIA_MODEL_1}",
                 f"groq:{GROQ_MODEL_1}",
                 f"nvidia:{NVIDIA_MODEL_2}",
                 f"nvidia:{NVIDIA_MODEL_3}",
@@ -1053,7 +1123,11 @@ def _resolve_candidates(
             candidates = [g_first, *[c for c in candidates if c != g_first]]
 
     if media_parts:
-        candidates = [c for c in candidates if c.startswith("gemini:")] or [f"gemini:{GEMINI_MODEL_1}"]
+        allowed = [f"gemini:{GEMINI_MODEL_1}"]
+        if _has_only_image_media(media_parts):
+            allowed.append(f"openrouter:{OPENROUTER_GEMMA_FREE}")
+        filtered = [c for c in candidates if c.startswith("gemini:") or (c in allowed)]
+        candidates = filtered or allowed
     elif primary != AUTO_MODEL_ID and not ALLOW_CROSS_PROVIDER_FALLBACK:
         primary_provider = primary.split(":", 1)[0]
         candidates = [c for c in candidates if c.startswith(f"{primary_provider}:")] or [primary]
@@ -1098,6 +1172,7 @@ def stream_reply_events(
         media_parts=media_parts,
         reasoning_mode=reasoning_mode,
         has_preloaded_search=has_preloaded_search,
+        is_complex=_is_complex_query(clean_q),
     )
 
     tavily_loaded = has_preloaded_search
@@ -1130,7 +1205,16 @@ def stream_reply_events(
         )
 
         cls, default_m = _PROVIDERS[provider]
-        keys = (_get_gemini_keys() or [GEMINI_API_KEY]) if provider == "gemini" else [None]
+        raw_keys: List[str | None] = (
+            list(_get_gemini_keys() or [GEMINI_API_KEY]) if provider == "gemini" else [None]
+        )
+        now_ts = time.monotonic()
+        keys = [
+            k for k in raw_keys
+            if _KEY_COOLDOWN.get(f"{target}:{hash(k)}", 0.0) <= now_ts
+        ] or raw_keys
+
+        target_had_error_cd = 0.0
         for k in keys:
             client = cls(
                 model=mod_id or default_m,
@@ -1153,6 +1237,8 @@ def stream_reply_events(
                         tail_buf += chunk
                         yield ("text", chunk)
                 if emitted_text:
+                    _COOLDOWN.pop(target, None)
+                    _KEY_COOLDOWN.pop(f"{target}:{hash(k)}", None)
                     if not use_gemini_google and extra_links and "**Nguồn tham khảo:**" not in tail_buf:
                         yield ("text", "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4]))
                     return
@@ -1162,9 +1248,14 @@ def stream_reply_events(
                 last_exc = exc
                 status = getattr(exc, "status", None)
                 if status == 429:
-                    _COOLDOWN[target] = time.monotonic() + (getattr(exc, "retry_after", None) or 60.0)
+                    cd = getattr(exc, "retry_after", None) or 60.0
+                    _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + cd
+                    target_had_error_cd = max(target_had_error_cd, cd)
                 elif status in (401, 403, 404, 410):
-                    _COOLDOWN[target] = time.monotonic() + 180.0
+                    _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + 180.0
+                    target_had_error_cd = max(target_had_error_cd, 180.0)
+        if target_had_error_cd > 0:
+            _COOLDOWN[target] = time.monotonic() + target_had_error_cd
 
     raise RuntimeError(f"Không gọi được model nào: {last_exc or 'Thiếu API key'}")
 
