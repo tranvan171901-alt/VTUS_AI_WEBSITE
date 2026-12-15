@@ -53,8 +53,11 @@ RENDER_INTERVAL = 0.04
 CURSOR = ":primary[▍]"
 
 # Chiều cao CỐ ĐỊNH của hai khung (giống Claude: khung đứng yên, mỗi khung tự cuộn bên trong).
-# Khung Word cao hơn khung chat một đoạn bằng chiều cao ô nhập chat để hai khung thẳng hàng đáy.
+# CHAT_PANE_HEIGHT / WORD_PANE_HEIGHT chỉ là giá trị dự phòng; chiều cao thực tế được CSS
+# (_inject_layout_css) khớp theo chiều cao cửa sổ để TRANG không bao giờ xuất hiện thanh cuộn dọc.
+# CHAT_PANE_OFFSET = phần chiều cao cửa sổ dành cho tiêu đề + ô nhập + lề (px).
 CHAT_PANE_HEIGHT = 600
+CHAT_PANE_OFFSET = 230
 CHAT_INPUT_ALLOWANCE = 90
 WORD_PANE_HEIGHT = CHAT_PANE_HEIGHT + CHAT_INPUT_ALLOWANCE
 WORD_PREVIEW_HEIGHT = 440
@@ -1075,9 +1078,32 @@ def _render_chat_body() -> None:
                     st.rerun()
 
 
+def _inject_layout_css() -> None:
+    """Khớp chiều cao hai khung theo cửa sổ và tắt cuộn dọc của cả trang."""
+    word_offset = max(0, CHAT_PANE_OFFSET - CHAT_INPUT_ALLOWANCE)
+    st.html(
+        f"""
+        <style>
+        [data-testid="stMainBlockContainer"] {{
+            padding-top: 3.2rem !important;
+            padding-bottom: 0.6rem !important;
+        }}
+        .st-key-vtus_chat_box {{
+            height: calc(100vh - {CHAT_PANE_OFFSET}px) !important;
+            min-height: 320px;
+        }}
+        .st-key-vtus_word_box {{
+            height: calc(100vh - {word_offset}px) !important;
+            min-height: 410px;
+        }}
+        </style>
+        """
+    )
+
+
 def _render_chat_pane() -> None:
     """Khung chat cố định chiều cao: lịch sử cuộn bên trong, ô nhập luôn nằm dưới khung."""
-    chat_box = st.container(height=CHAT_PANE_HEIGHT, border=True)
+    chat_box = st.container(height=CHAT_PANE_HEIGHT, border=True, key="vtus_chat_box")
     raw_chat_input = _render_chat_input_widget()
     with chat_box:
         _render_chat_body()
@@ -1090,7 +1116,11 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
     doc_title = (st.session_state.get("word_doc_title") or "").strip() or "Tài liệu VTUS AI"
 
     # Khung Word có chiều cao cố định (tự cuộn bên trong) -> không đẩy/kéo bố cục trang.
-    with st.container(border=True, height=None if is_fs else WORD_PANE_HEIGHT):
+    with st.container(
+        border=True,
+        height=None if is_fs else WORD_PANE_HEIGHT,
+        key=None if is_fs else "vtus_word_box",
+    ):
         # Header của khung Word
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
             st.subheader("Xem trước tài liệu Word", icon=":material/description:", anchor=False)
@@ -1288,6 +1318,8 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
 word_open = bool(st.session_state.get("word_pane_open", False))
 word_fullscreen = bool(st.session_state.get("word_fullscreen", False)) and word_open
 has_word_doc = bool((st.session_state.get("word_doc_markdown") or "").strip())
+
+_inject_layout_css()
 
 with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
     with st.container(horizontal=True, vertical_alignment="center", gap="small"):
