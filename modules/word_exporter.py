@@ -107,7 +107,6 @@ def _set_cell_shading(cell, hex_color: str) -> None:
 
 
 def _add_formatted_runs(paragraph, text: str, font_size: float = 11.0, base_color: RGBColor | None = None) -> None:
-    # Tách bold (**...**), italic (*...*), code (`...`) gọn gàng
     token_re = re.compile(r"(\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`\n]+`)")
     pos = 0
     for match in token_re.finditer(text or ""):
@@ -175,7 +174,6 @@ def _try_insert_image(doc: Document, src: str, alt_text: str) -> bool:
 def markdown_to_docx_bytes(markdown_text: str, doc_title: str | None = None) -> bytes:
     doc = Document()
 
-    # Cấu hình khổ giấy A4 chuẩn và căn lề
     section = doc.sections[0]
     section.orientation = WD_ORIENT.PORTRAIT
     section.page_width = Cm(21.0)
@@ -192,7 +190,6 @@ def markdown_to_docx_bytes(markdown_text: str, doc_title: str | None = None) -> 
     normal_style.paragraph_format.line_spacing = 1.25
     normal_style.paragraph_format.space_after = Pt(6)
 
-    # Header & Footer kèm số trang
     if doc_title:
         hdr = section.header.paragraphs[0]
         hdr.alignment = WD_ALIGN_PARAGRAPH.RIGHT
@@ -305,7 +302,6 @@ def markdown_to_docx_bytes(markdown_text: str, doc_title: str | None = None) -> 
 
 
 def docx_bytes_to_preview_html(docx_bytes: bytes) -> dict[str, Any]:
-    """Chuyển DOCX bytes sang HTML thực tế qua mammoth để dựng trang A4 xem trước."""
     if not docx_bytes:
         return {"html": "<p>Chưa có dữ liệu tài liệu.</p>", "engine": "empty"}
 
@@ -319,7 +315,6 @@ def docx_bytes_to_preview_html(docx_bytes: bytes) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
 
-    # Fallback đọc đoạn văn bản trực tiếp từ docx_bytes nếu mammoth chưa khả dụng
     doc = Document(BytesIO(docx_bytes))
     parts: list[str] = []
     for p in doc.paragraphs:
