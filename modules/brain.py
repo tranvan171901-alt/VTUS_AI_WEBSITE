@@ -411,7 +411,6 @@ def _call_tavily_once(api_key: str, payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _tavily_search_direct(query: str, max_results: int = 4) -> Tuple[str, List[str]]:
-    """Gọi Tavily API, ưu tiên trực tiếp các báo & nguồn chính thống tại Việt Nam."""
     api_key = _get_secret("TAVILY_API_KEY", TAVILY_API_KEY)
     if not api_key:
         return "", []
@@ -475,7 +474,6 @@ def _tavily_search_direct(query: str, max_results: int = 4) -> Tuple[str, List[s
 
 
 def web_search(query: str, max_results: int = 4) -> Tuple[str, List[str]]:
-    """Tìm kiếm Internet qua Tavily API hoặc modules.web_search."""
     q = (query or "").strip()
     if not q:
         return "", []
@@ -826,7 +824,6 @@ def build_enriched_prompt(
     user_prompt: str,
     uploaded_file=None,
 ) -> tuple[str, str | None, List[Dict[str, Any]]]:
-    """Trả về (prompt_đã_ghép, ghi_chú_trạng_thái, danh_sách_media_parts_cho_Gemini)."""
     q = (user_prompt or "").strip() or "Hãy phân tích nội dung tệp/hình ảnh được đính kèm."
     if uploaded_file is None:
         return q, None, []
@@ -897,102 +894,61 @@ def stream_reply(
     effective_sys = system_instruction
 
     primary = _normalize_model_target(model_name)
-    candidates = [primary, *FALLBACK_ORDER.get(primary, ())]
+    candidates: List[str] = [primary]
+    if _bool("ALLOW_CROSS_PROVIDER_FALLBACK", ALLOW_CROSS_PROVIDER_FALLBACK):
+        for fb in FALLBACK_ORDER.get(primary, ()):
+            if fb not in candidates:
+                candidates.append(fb)
 
-    gemini_target = f"gemini:{GEMINI_MODEL_1}"
-    if (
-        want_web
-        and PREFER_GEMINI_GOOGLE_SEARCH
-        and _KEYS["gemini"]()
-        and (primary.startswith("gemini:") or ALLOW_CROSS_PROVIDER_FALLBACK)
-    ):
-        g_first = primary if primary.startswith("gemini:") else gemini_target
-        candidates = [g_first, *[c for c in candidates if c != g_first]]
+    if want_web and _SEARCH_HEADER not in effective_sys and not primary.startswith("gemini:"):
+        ctx, links = web_search(clean_q)
+        if ctx:
+            effective_sys = build_system_instruction(
+                base_instruction=effective_sys,
+                search_context=ctx,
+            )
+            extra_links = links
 
-    if media_parts:
-        candidates = [c for c in candidates if c.startswith("gemini:")] or [gemini_target]
-    elif not ALLOW_CROSS_PROVIDER_FALLBACK:
-        primary_provider = primary.split(":", 1)[0]
-        candidates = [c for c in candidates if c.startswith(f"{primary_provider}:")] or [primary]
-
+    errors: List[str] = []
     now = time.monotonic()
-    candidates = [c for c in candidates if _COOLDOWN.get(c, 0.0) <= now] + [
-        c for c in candidates if _COOLDOWN.get(c, 0.0) > now
-    ]
 
-    tavily_loaded = _SEARCH_HEADER in effective_sys
-
-    last_exc: Exception | None = None
     for target in candidates:
-        provider, _, mod_id = target.partition(":")
+        provider, _, mdl = target.partition(":")
+        cls, default_mdl = _PROVIDERS.get(provider, (None, ""))
+        if cls is None:
+            continue
         if not _KEYS.get(provider, lambda: False)():
             continue
+        cd_until = _COOLDOWN.get(target, 0.0)
+        if now < cd_until and len(candidates) > 1:
+            continue
 
-        use_gemini_google = bool(want_web and provider == "gemini")
-        if use_gemini_google:
-            run_sys = _strip_search_block(effective_sys)
-        else:
-            if want_web and not tavily_loaded:
-                search_ctx, extra_links = web_search(clean_q, max_results=4)
-                tavily_loaded = True
-                if search_ctx:
-                    effective_sys = build_system_instruction(
-                        base_instruction=effective_sys,
-                        search_context=search_ctx,
-                    )
-            run_sys = effective_sys
+        client = cls(model=mdl or default_mdl, temperature=temperature)
+        msgs = build_prompt(cleaned, history, effective_sys, media_parts=media_parts)
+        use_g = bool(provider == "gemini" and want_web)
+        emitted = False
+        try:
+            for chunk in client.stream(msgs, use_grounding=use_g):
+                emitted = True
+                yield chunk
+            if emitted:
+                if extra_links and "**Nguồn tham khảo:**" not in effective_sys:
+                    yield "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4])
+                return
+        except LLMError as exc:
+            log.warning("Model %s lỗi: %s", target, exc)
+            errors.append(f"{target}: {exc}")
+            if exc.status in (429, 503):
+                _COOLDOWN[target] = time.monotonic() + (exc.retry_after or 30.0)
+            if emitted:
+                raise
+        except Exception as exc:
+            log.warning("Model %s lỗi không mong muốn: %s", target, exc)
+            errors.append(f"{target}: {type(exc).__name__}: {exc}")
+            if emitted:
+                raise
 
-        messages = build_prompt(
-            user_prompt=cleaned or "Hãy phân tích nội dung đính kèm.",
-            history=history or [],
-            system_instruction=run_sys,
-            media_parts=media_parts,
-        )
-
-        cls, default_m = _PROVIDERS[provider]
-        keys = (_get_gemini_keys() or [GEMINI_API_KEY]) if provider == "gemini" else [None]
-        for k in keys:
-            client = cls(model=mod_id or default_m, temperature=temperature, api_key=k)
-            emitted = False
-            tail_buf = ""
-            try:
-                for chunk in client.stream(messages, use_grounding=use_gemini_google):
-                    if chunk:
-                        emitted = True
-                        tail_buf += chunk
-                        yield chunk
-                if emitted:
-                    if not use_gemini_google and extra_links and "**Nguồn tham khảo:**" not in tail_buf:
-                        yield "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4])
-                    return
-            except Exception as exc:
-                if emitted:
-                    raise LLMError(f"[Bị ngắt giữa chừng] {exc}") from exc
-                last_exc = exc
-                status = getattr(exc, "status", None)
-                if status == 429:
-                    _COOLDOWN[target] = time.monotonic() + 60.0
-                elif status in (401, 403, 404, 410):
-                    _COOLDOWN[target] = time.monotonic() + 180.0
-
-    raise RuntimeError(f"Không gọi được model nào: {last_exc or 'Thiếu API key'}")
-
-
-def generate_reply(
-    prompt: str,
-    history: List[Dict[str, Any]] | None = None,
-    model_name: str = DEFAULT_MODEL,
-    system_instruction: str = "",
-    temperature: float = 0.7,
-    media_parts: List[Dict[str, Any]] | None = None,
-) -> str:
-    return "".join(
-        stream_reply(
-            prompt=prompt,
-            history=history,
-            model_name=model_name,
-            system_instruction=system_instruction,
-            temperature=temperature,
-            media_parts=media_parts,
-        )
-    )
+    if errors:
+        yield "Tất cả model đã thử đều gặp lỗi:\n" + "\n".join(f"- {e}" for e in errors[-4:])
+    else:
+        yield "Chưa cấu hình API key hợp lệ cho mô hình AI."
