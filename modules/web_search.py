@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
 import re
@@ -27,13 +28,70 @@ HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    )
+        "Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
 _CURRENCY_NOISE_RE = re.compile(
     r"tỷ giá|tỉ giá|ngoại tệ|chuyển đổi tiền tệ|currency converter|vietcombank|bidv",
     re.IGNORECASE,
+)
+
+_VI_DIACRITICS_RE = re.compile(
+    r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
+    re.IGNORECASE,
+)
+
+_URL_RE = re.compile(r"https?://[^\s<>\]\)\"']+", re.IGNORECASE)
+
+_VN_TRUSTED_DOMAINS: list[str] = [
+    "vnexpress.net",
+    "tuoitre.vn",
+    "thanhnien.vn",
+    "dantri.com.vn",
+    "vietnamnet.vn",
+    "laodong.vn",
+    "nld.com.vn",
+    "baochinhphu.vn",
+    "vtv.vn",
+    "vov.vn",
+    "cafef.vn",
+    "vneconomy.vn",
+    "petrolimex.com.vn",
+    "pvoil.com.vn",
+    "sjc.com.vn",
+    "thuvienphapluat.vn",
+    "vi.wikipedia.org",
+]
+
+_EXCLUDED_SOCIAL_DOMAINS: list[str] = [
+    "instagram.com",
+    "facebook.com",
+    "tiktok.com",
+    "threads.net",
+    "x.com",
+    "twitter.com",
+]
+
+_CREDIBLE_DOMAIN_HINTS = (
+    ".gov.vn",
+    ".edu.vn",
+    "baochinhphu.vn",
+    "thuvienphapluat.vn",
+    "vnexpress.net",
+    "tuoitre.vn",
+    "thanhnien.vn",
+    "vietnamnet.vn",
+    "cafef.vn",
+    "vneconomy.vn",
+    "wikipedia.org",
+    "github.com",
+    "docs.python.org",
+    "docs.streamlit.io",
+    "arxiv.org",
+    "reuters.com",
+    "bbc.com",
 )
 
 
@@ -65,27 +123,121 @@ def clean_text(text: str, max_chars: int = 1200) -> str:
         return ""
     cleaned = re.sub(r"\s+", " ", text).strip()
     if len(cleaned) > max_chars:
-        return cleaned[:max_chars].rsplit(" ", 1)[0] + "..."
+        cut = cleaned[:max_chars]
+        return (cut.rsplit(" ", 1)[0] if " " in cut else cut) + "..."
     return cleaned
 
 
-def fetch_page_snippet(url: str, timeout: int = 4, max_chars: int = 800) -> str:
-    """Đọc nội dung chính của một trang web khi cần."""
-    if not url or not url.startswith(("http://", "https://")):
+def extract_urls(text: str, limit: int = 3) -> list[str]:
+    """Trích xuất các URL hợp lệ từ câu hỏi của người dùng."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _URL_RE.findall(text or ""):
+        url = match.rstrip(".,;:!?)")
+        norm = _normalize_url(url)
+        if url.startswith(("http://", "https://")) and norm not in seen:
+            seen.add(norm)
+            found.append(url)
+            if len(found) >= limit:
+                break
+    return found
+
+
+def _normalize_url(url: str) -> str:
+    if not url:
         return ""
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=timeout)
-        resp.raise_for_status()
-        if "text/html" not in resp.headers.get("Content-Type", "").lower():
-            return ""
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
-            tag.decompose()
-        paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
-        joined = " ".join(p for p in paragraphs if len(p) > 40)
-        return clean_text(joined, max_chars=max_chars)
+        parsed = urllib.parse.urlsplit(url.strip())
+        query_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+        filtered = [
+            (k, v)
+            for k, v in query_pairs
+            if not k.lower().startswith("utm_") and k.lower() not in ("fbclid", "gclid", "ref")
+        ]
+        clean_query = urllib.parse.urlencode(filtered)
+        path = parsed.path.rstrip("/") or "/"
+        return urllib.parse.urlunsplit(
+            (parsed.scheme.lower(), parsed.netloc.lower(), path, clean_query, "")
+        )
     except Exception:
-        return ""
+        return url.strip().lower().rstrip("/")
+
+
+def is_vietnamese_query(query: str) -> bool:
+    lower = (query or "").lower()
+    return bool(_VI_DIACRITICS_RE.search(lower)) or any(
+        w in lower for w in ("viet nam", "vietnam", "gia xang", "gia vang", "ty gia", "hom nay")
+    )
+
+
+def _extract_readable_html(html_text: str, max_chars: int = 2400) -> tuple[str, str]:
+    """Trích xuất tiêu đề + nội dung chính (headings, paragraphs, lists, tables) từ HTML."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    page_title = clean_text(soup.title.get_text(" ", strip=True), max_chars=160) if soup.title else ""
+
+    for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript", "svg", "form", "iframe"]):
+        tag.decompose()
+
+    root = soup.find("article") or soup.find("main") or soup.body or soup
+    chunks: list[str] = []
+    seen_lines: set[str] = set()
+
+    for elem in root.find_all(["h1", "h2", "h3", "p", "li", "tr"], limit=140):
+        if elem.name == "tr":
+            cells = [clean_text(c.get_text(" ", strip=True), 120) for c in elem.find_all(["th", "td"])]
+            line = " | ".join(c for c in cells if c)
+        else:
+            line = clean_text(elem.get_text(" ", strip=True), 420)
+        if not line:
+            continue
+        if elem.name in ("p", "li") and len(line) < 28:
+            continue
+        if elem.name in ("h1", "h2", "h3"):
+            line = f"## {line}"
+        key = line.lower()
+        if key in seen_lines:
+            continue
+        seen_lines.add(key)
+        chunks.append(line)
+        if sum(len(c) for c in chunks) >= max_chars + 300:
+            break
+
+    body = "\n".join(chunks)
+    if len(body) > max_chars:
+        body = body[:max_chars].rsplit(" ", 1)[0] + "..."
+    return page_title, body
+
+
+def fetch_url_content(url: str, timeout: int = 6, max_chars: int = 2400) -> dict[str, str]:
+    """Đọc nội dung sạch từ một URL cụ thể."""
+    if not url or not url.startswith(("http://", "https://")):
+        return {"url": url, "title": "", "content": ""}
+    # Bỏ qua link redirect mã hóa của Google News RSS (không phải bài gốc trực tiếp)
+    if "news.google.com/rss/articles/" in url:
+        return {"url": url, "title": "", "content": ""}
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
+        resp.raise_for_status()
+        ctype = resp.headers.get("Content-Type", "").lower()
+        if "text/html" not in ctype and "application/xhtml" not in ctype:
+            if "text/plain" in ctype or "application/json" in ctype:
+                return {
+                    "url": resp.url or url,
+                    "title": url,
+                    "content": clean_text(resp.text, max_chars=max_chars),
+                }
+            return {"url": url, "title": "", "content": ""}
+        resp.encoding = resp.encoding or resp.apparent_encoding or "utf-8"
+        title, content = _extract_readable_html(resp.text, max_chars=max_chars)
+        return {"url": resp.url or url, "title": title, "content": content}
+    except Exception:
+        return {"url": url, "title": "", "content": ""}
+
+
+def fetch_page_snippet(url: str, timeout: int = 4, max_chars: int = 1000) -> str:
+    """Đọc nội dung chính của một trang web khi cần."""
+    res = fetch_url_content(url, timeout=timeout, max_chars=max_chars)
+    return res.get("content", "")
 
 
 def _refine_query(query: str) -> str:
@@ -93,6 +245,13 @@ def _refine_query(query: str) -> str:
     lower = q.lower()
     if ("tỷ lệ sinh" in lower or "ti le sinh" in lower or "mức sinh" in lower) and "dân số" not in lower:
         q = f"{q} dân số Việt Nam"
+    has_vn_hint = any(
+        k in lower for k in ("việt nam", "viet nam", "vietnam", "tp.hcm", "hà nội", "sjc", "pvoil", "petrolimex")
+    )
+    if is_vietnamese_query(q) and not has_vn_hint and len(q) <= 100:
+        # Chỉ thêm gợi ý Việt Nam cho câu hỏi thời sự/giá/chính sách nếu chưa có địa danh
+        if any(k in lower for k in ("giá ", "tỷ giá", "thông tư", "nghị định", "luật", "thời tiết", "tin tức")):
+            q = f"{q} Việt Nam"
     return q
 
 
@@ -107,28 +266,53 @@ def _filter_irrelevant(items: list[dict[str, Any]], query: str) -> list[dict[str
     return out
 
 
-def _tavily_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
+def _tavily_search(
+    query: str,
+    max_results: int = 4,
+    search_depth: str = "basic",
+    prefer_vn_domains: bool = True,
+) -> tuple[list[dict[str, Any]], str]:
     """Ưu tiên tìm kiếm qua Tavily API nếu có cấu hình TAVILY_API_KEY."""
     api_key = _get_tavily_key()
     if not api_key:
-        return []
-    try:
+        return [], ""
+
+    def _call(payload: dict[str, Any]) -> dict[str, Any]:
         resp = requests.post(
             "https://api.tavily.com/search",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
-            json={
-                "query": query,
-                "max_results": max_results + 2,
-                "search_depth": "basic",
-                "include_answer": False,
-            },
-            timeout=8,
+            json=payload,
+            timeout=10,
         )
         resp.raise_for_status()
-        data = resp.json() or {}
+        return resp.json() or {}
+
+    try:
+        data: dict[str, Any] = {}
+        if prefer_vn_domains and is_vietnamese_query(query):
+            data = _call({
+                "query": query,
+                "topic": "general",
+                "max_results": max_results + 2,
+                "search_depth": search_depth,
+                "include_answer": True,
+                "include_domains": _VN_TRUSTED_DOMAINS,
+            })
+
+        if not (data.get("results") or data.get("answer")):
+            data = _call({
+                "query": query,
+                "topic": "general",
+                "max_results": max_results + 2,
+                "search_depth": search_depth,
+                "include_answer": True,
+                "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS,
+            })
+
+        answer = str(data.get("answer") or "").strip()
         raw_items = data.get("results") or []
         items: list[dict[str, Any]] = []
         for entry in raw_items:
@@ -138,14 +322,16 @@ def _tavily_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
                 "title": str(entry.get("title") or "").strip(),
                 "href": str(entry.get("url") or "").strip(),
                 "body": str(entry.get("content") or "").strip(),
+                "published_date": str(entry.get("published_date") or "").strip(),
+                "source": "Tavily",
             }
             if (candidate["title"] or candidate["body"]) and _filter_irrelevant([candidate], query):
                 items.append(candidate)
             if len(items) >= max_results:
                 break
-        return items
+        return items, answer
     except Exception:
-        return []
+        return [], ""
 
 
 def _serpapi_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
@@ -154,13 +340,14 @@ def _serpapi_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
     if not api_key:
         return []
     try:
+        is_vn = is_vietnamese_query(query)
         resp = requests.get(
             "https://serpapi.com/search.json",
             params={
                 "engine": "google",
                 "q": query,
-                "hl": "vi",
-                "gl": "vn",
+                "hl": "vi" if is_vn else "en",
+                "gl": "vn" if is_vn else "us",
                 "num": max_results + 2,
                 "api_key": api_key,
             },
@@ -178,6 +365,8 @@ def _serpapi_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
                 "title": str(entry.get("title") or "").strip(),
                 "href": str(entry.get("link") or "").strip(),
                 "body": str(entry.get("snippet") or "").strip(),
+                "published_date": str(entry.get("date") or "").strip(),
+                "source": "Google/SerpAPI",
             }
             if (item["title"] or item["body"]) and _filter_irrelevant([item], query):
                 items.append(item)
@@ -192,7 +381,9 @@ def _google_news_rss(query: str, max_results: int = 4) -> list[dict[str, Any]]:
     """Lấy tin tức & bài viết qua Google News RSS."""
     try:
         encoded = urllib.parse.quote(query)
-        url = f"https://news.google.com/rss/search?q={encoded}&hl=vi&gl=VN&ceid=VN:vi"
+        is_vn = is_vietnamese_query(query)
+        lang_params = "hl=vi&gl=VN&ceid=VN:vi" if is_vn else "hl=en-US&gl=US&ceid=US:en"
+        url = f"https://news.google.com/rss/search?q={encoded}&{lang_params}"
         resp = requests.get(url, headers=HEADERS, timeout=6)
         resp.raise_for_status()
         root = ET.fromstring(resp.text)
@@ -202,8 +393,14 @@ def _google_news_rss(query: str, max_results: int = 4) -> list[dict[str, Any]]:
             link = (elem.findtext("link") or "").strip()
             pub_date = (elem.findtext("pubDate") or "").strip()
             desc = BeautifulSoup(elem.findtext("description") or "", "html.parser").get_text(" ", strip=True)
-            body = " | ".join(p for p in (desc, f"Ngày đăng: {pub_date}" if pub_date else "") if p) or title
-            candidate = {"title": title, "href": link, "body": body}
+            body = desc or title
+            candidate = {
+                "title": title,
+                "href": link,
+                "body": body,
+                "published_date": pub_date,
+                "source": "Google News",
+            }
             if _filter_irrelevant([candidate], query):
                 items.append(candidate)
             if len(items) >= max_results:
@@ -213,11 +410,11 @@ def _google_news_rss(query: str, max_results: int = 4) -> list[dict[str, Any]]:
         return []
 
 
-def _wikipedia_search(query: str, max_results: int = 3) -> list[dict[str, Any]]:
-    """Nguồn dự phòng qua Wikipedia tiếng Việt."""
+def _wikipedia_search(query: str, max_results: int = 3, lang: str = "vi") -> list[dict[str, Any]]:
+    """Tìm kiếm qua Wikipedia (vi hoặc en)."""
     try:
         resp = requests.get(
-            "https://vi.wikipedia.org/w/api.php",
+            f"https://{lang}.wikipedia.org/w/api.php",
             params={
                 "action": "query",
                 "list": "search",
@@ -238,8 +435,14 @@ def _wikipedia_search(query: str, max_results: int = 3) -> list[dict[str, Any]]:
                 continue
             title = str(item.get("title") or "").strip()
             snippet = BeautifulSoup(str(item.get("snippet") or ""), "html.parser").get_text(" ", strip=True)
-            href = f"https://vi.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}" if title else ""
-            candidate = {"title": title, "href": href, "body": snippet}
+            href = f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}" if title else ""
+            candidate = {
+                "title": title,
+                "href": href,
+                "body": snippet,
+                "published_date": "",
+                "source": f"Wikipedia ({lang})",
+            }
             if (title or snippet) and _filter_irrelevant([candidate], query):
                 out.append(candidate)
             if len(out) >= max_results:
@@ -250,66 +453,247 @@ def _wikipedia_search(query: str, max_results: int = 3) -> list[dict[str, Any]]:
 
 
 def _ddgs_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
-    """Dự phòng qua DuckDuckGo khi các nguồn khác chưa đủ."""
-    for attempt in (1, 2):
+    """Tìm kiếm qua DuckDuckGo."""
+    regions = ("vn-vi", "wt-wt") if is_vietnamese_query(query) else ("wt-wt", "vn-vi")
+    for attempt, region in enumerate(regions, start=1):
         try:
             with DDGS(timeout=6) as ddgs:
-                region = "vn-vi" if attempt == 1 else "wt-wt"
                 items = list(ddgs.text(query, region=region, max_results=max_results + 2))
                 clean_items = _filter_irrelevant(items, query)
                 if clean_items:
+                    for it in clean_items:
+                        it.setdefault("source", "DuckDuckGo")
                     return clean_items[:max_results]
         except Exception:
             if attempt == 1:
-                time.sleep(0.3)
+                time.sleep(0.25)
     return []
 
 
-def search_web(query: str, max_results: int = 4, deep_read: bool = False) -> dict:
-    """Tìm kiếm thông tin trên Internet và trả về cấu trúc dữ liệu sạch."""
+def _score_result(item: dict[str, Any], query: str) -> float:
+    title = (item.get("title") or "").lower()
+    body = (item.get("body") or item.get("snippet") or "").lower()
+    url = (item.get("href") or item.get("url") or "").lower()
+    tokens = [t for t in re.findall(r"[\wà-ỹ]+", query.lower()) if len(t) >= 2]
+    score = 0.0
+    for tok in tokens:
+        if tok in title:
+            score += 2.2
+        if tok in body:
+            score += 1.0
+    if any(hint in url for hint in _CREDIBLE_DOMAIN_HINTS):
+        score += 2.0
+    if item.get("published_date"):
+        score += 0.6
+    if len(body) > 150:
+        score += 0.5
+    if item.get("source") == "Tavily":
+        score += 1.2
+    elif item.get("source") == "Google/SerpAPI":
+        score += 1.0
+    return score
+
+
+def _search_single_query(
+    query: str,
+    max_results: int = 4,
+    deep_mode: bool = False,
+) -> tuple[list[dict[str, Any]], str]:
     refined = _refine_query(query)
     if not refined:
+        return [], ""
+
+    search_depth = "advanced" if deep_mode else "basic"
+    collected: list[dict[str, Any]] = []
+    tavily_answer = ""
+
+    # 1) Thử Tavily & SerpAPI trước
+    tavily_items, tavily_answer = _tavily_search(refined, max_results=max_results, search_depth=search_depth)
+    collected.extend(tavily_items)
+
+    if len(collected) < max_results:
+        serp_items = _serpapi_search(refined, max_results=max_results)
+        collected.extend(serp_items)
+
+    # 2) Nếu chưa đủ hoặc đang ở chế độ nghiên cứu sâu -> gọi song song nguồn miễn phí bổ sung
+    if deep_mode or len(collected) < 2:
+        wiki_lang = "vi" if is_vietnamese_query(refined) else "en"
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [
+                pool.submit(_ddgs_search, refined, max_results),
+                pool.submit(_google_news_rss, refined, min(max_results, 3)),
+                pool.submit(_wikipedia_search, refined, 2, wiki_lang),
+            ]
+            for fut in as_completed(futs):
+                try:
+                    collected.extend(fut.result() or [])
+                except Exception:
+                    continue
+
+    return collected, tavily_answer
+
+
+def search_web(
+    query: str,
+    max_results: int = 5,
+    deep_read: bool = False,
+    queries: list[str] | None = None,
+) -> dict[str, Any]:
+    """Tìm kiếm thông tin đa nguồn trên Internet và trả về cấu trúc dữ liệu sạch."""
+    raw_queries = [q.strip() for q in (queries or [query]) if q and q.strip()]
+    if not raw_queries:
         return {
             "ok": False,
             "results": [],
             "context_text": "",
+            "queries_used": [],
+            "sources_count": 0,
             "error": "Từ khóa tìm kiếm trống.",
         }
 
-    results_raw = _tavily_search(refined, max_results=max_results)
-    if not results_raw:
-        results_raw = _serpapi_search(refined, max_results=max_results)
-    if not results_raw:
-        results_raw = _google_news_rss(refined, max_results=max_results)
-    if not results_raw:
-        results_raw = _wikipedia_search(refined, max_results=min(max_results, 3))
-    if not results_raw:
-        results_raw = _ddgs_search(refined, max_results=max_results)
+    # Hỗ trợ đọc trực tiếp nếu người dùng dán URL vào câu hỏi
+    direct_urls = extract_urls(" ".join(raw_queries), limit=3)
+    direct_results: list[dict[str, Any]] = []
+    if direct_urls:
+        with ThreadPoolExecutor(max_workers=min(3, len(direct_urls))) as pool:
+            for page in pool.map(lambda u: fetch_url_content(u, timeout=6, max_chars=2600), direct_urls):
+                if page.get("content"):
+                    direct_results.append({
+                        "title": page.get("title") or page["url"],
+                        "href": page["url"],
+                        "body": page["content"],
+                        "published_date": "",
+                        "source": "Đọc trực tiếp URL",
+                    })
 
-    if not results_raw:
+    all_raw: list[dict[str, Any]] = list(direct_results)
+    tavily_answers: list[str] = []
+
+    # Bỏ URL thuần khỏi danh sách tìm kiếm từ khóa nếu câu hỏi chỉ gồm link
+    search_queries = []
+    for q in raw_queries[:3]:
+        stripped = _URL_RE.sub("", q).strip()
+        if stripped:
+            search_queries.append(stripped)
+    if not search_queries and not direct_results:
+        search_queries = raw_queries[:1]
+
+    if search_queries:
+        if len(search_queries) == 1:
+            items, ans = _search_single_query(search_queries[0], max_results=max_results, deep_mode=deep_read)
+            all_raw.extend(items)
+            if ans:
+                tavily_answers.append(ans)
+        else:
+            with ThreadPoolExecutor(max_workers=min(3, len(search_queries))) as pool:
+                futs = [
+                    pool.submit(_search_single_query, sq, max_results, deep_read)
+                    for sq in search_queries
+                ]
+                for fut in as_completed(futs):
+                    try:
+                        items, ans = fut.result()
+                        all_raw.extend(items)
+                        if ans:
+                            tavily_answers.append(ans)
+                    except Exception:
+                        continue
+
+    if not all_raw:
         return {
             "ok": False,
             "results": [],
             "context_text": "",
+            "queries_used": search_queries or raw_queries,
+            "sources_count": 0,
             "error": "Không tìm thấy kết quả phù hợp trên Internet.",
         }
 
-    cleaned_results = []
-    context_blocks = []
-
-    for idx, item in enumerate(results_raw, start=1):
-        title = clean_text(item.get("title", "Nguồn tham khảo"), max_chars=150)
+    # Khử trùng lặp URL & xếp hạng theo độ liên quan
+    combined_q = " ".join(search_queries or raw_queries)
+    deduped: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    seen_titles: set[str] = set()
+    for item in all_raw:
         url = str(item.get("href") or item.get("url") or "").strip()
-        snippet = clean_text(item.get("body") or item.get("snippet") or "", max_chars=450)
+        norm_url = _normalize_url(url)
+        norm_title = clean_text(str(item.get("title") or ""), 120).lower()
+        if norm_url and norm_url in seen_urls:
+            continue
+        if not norm_url and norm_title and norm_title in seen_titles:
+            continue
+        if norm_url:
+            seen_urls.add(norm_url)
+        if norm_title:
+            seen_titles.add(norm_title)
+        deduped.append(item)
 
-        if deep_read and idx <= 2 and url:
-            extra = fetch_page_snippet(url, max_chars=700)
-            if len(extra) > len(snippet):
-                snippet = extra
+    # Giữ direct URLs ở đầu, các kết quả khác xếp hạng theo điểm
+    ranked = sorted(
+        deduped,
+        key=lambda it: (100.0 if it.get("source") == "Đọc trực tiếp URL" else _score_result(it, combined_q)),
+        reverse=True,
+    )[:max_results]
 
-        cleaned_results.append({"title": title, "url": url, "snippet": snippet})
+    # Ở chế độ deep_read, đọc sâu song song top 3 trang chưa đủ nội dung
+    if deep_read:
+        to_fetch = [
+            (idx, it)
+            for idx, it in enumerate(ranked[:3])
+            if it.get("source") != "Đọc trực tiếp URL"
+            and (it.get("href") or it.get("url"))
+            and len(str(it.get("body") or it.get("snippet") or "")) < 900
+        ]
+        if to_fetch:
+            with ThreadPoolExecutor(max_workers=len(to_fetch)) as pool:
+                future_map = {
+                    pool.submit(
+                        fetch_page_snippet,
+                        str(it.get("href") or it.get("url") or ""),
+                        5,
+                        1400,
+                    ): idx
+                    for idx, it in to_fetch
+                }
+                for fut in as_completed(future_map):
+                    idx = future_map[fut]
+                    try:
+                        extra = fut.result()
+                        if len(extra) > len(str(ranked[idx].get("body") or "")):
+                            ranked[idx]["body"] = extra
+                    except Exception:
+                        pass
+
+    cleaned_results: list[dict[str, str]] = []
+    context_blocks: list[str] = []
+
+    if tavily_answers:
+        context_blocks.append(f"[Tóm tắt nhanh từ công cụ tìm kiếm]\n{tavily_answers[0]}")
+
+    snippet_limit = 1350 if deep_read else 550
+    for idx, item in enumerate(ranked, start=1):
+        title = clean_text(item.get("title") or "Nguồn tham khảo", max_chars=150)
+        url = str(item.get("href") or item.get("url") or "").strip()
+        snippet = clean_text(item.get("body") or item.get("snippet") or "", max_chars=snippet_limit)
+        pub_date = str(item.get("published_date") or "").strip()
+        source_name = str(item.get("source") or "").strip()
+
+        cleaned_results.append({
+            "title": title,
+            "url": url,
+            "snippet": snippet,
+            "published_date": pub_date,
+            "source": source_name,
+        })
+        meta_parts = []
+        if source_name:
+            meta_parts.append(f"Kênh: {source_name}")
+        if pub_date:
+            meta_parts.append(f"Ngày: {pub_date}")
+        meta_line = (" | ".join(meta_parts) + "\n") if meta_parts else ""
         context_blocks.append(
             f"[Nguồn {idx}] {title}\n"
+            + meta_line
             + (f"URL: {url}\n" if url else "")
             + f"Nội dung: {snippet}"
         )
@@ -318,6 +702,8 @@ def search_web(query: str, max_results: int = 4, deep_read: bool = False) -> dic
         "ok": True,
         "results": cleaned_results,
         "context_text": "\n\n---\n\n".join(context_blocks),
+        "queries_used": search_queries or raw_queries,
+        "sources_count": len(cleaned_results),
         "error": None,
     }
 
