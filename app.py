@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import queue
 import random
+import re
 import threading
 import time
 from typing import Any
@@ -50,7 +51,14 @@ HISTORY_LIMIT = 8
 TIMER_TICK = 0.08
 RENDER_INTERVAL = 0.04
 CURSOR = ":primary[▍]"
-CHAT_BOX_HEIGHT = 560
+
+# Chiều cao CỐ ĐỊNH của hai khung (giống Claude: khung đứng yên, mỗi khung tự cuộn bên trong).
+# Khung Word cao hơn khung chat một đoạn bằng chiều cao ô nhập chat để hai khung thẳng hàng đáy.
+CHAT_PANE_HEIGHT = 600
+CHAT_INPUT_ALLOWANCE = 90
+WORD_PANE_HEIGHT = CHAT_PANE_HEIGHT + CHAT_INPUT_ALLOWANCE
+WORD_PREVIEW_HEIGHT = 440
+WORD_PREVIEW_HEIGHT_FS = 640
 
 ALL_SUGGESTIONS = [
     "Soạn file Word báo cáo tổng kết dự án chuyên nghiệp có bảng tiến độ",
@@ -286,7 +294,6 @@ def _load_doc_into_word(markdown_body: str, default_title: str = "Tài liệu VT
 
 
 def _toggle_word_pane() -> None:
-    # Chỉ bật/tắt khung Word, giữ nguyên chat và mọi trạng thái đang xem
     nxt = not bool(st.session_state.get("word_pane_open", False))
     st.session_state.word_pane_open = nxt
     if not nxt:
@@ -977,6 +984,7 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
     if file_status:
         st.session_state.flash_notes.append(f":material/attach_file: {file_status}")
 
+    # Truy xuất ngữ cảnh tài liệu đã tải lên trước đó trong phiên (nếu lượt này không gửi lại file)
     retrieved_doc_ctx = ""
     if not attached_docs:
         existing_chunks = st.session_state.session_doc_chunks.get(current_session["id"]) or []
@@ -1067,12 +1075,23 @@ def _render_chat_body() -> None:
                     st.rerun()
 
 
+def _render_chat_pane() -> None:
+    """Khung chat cố định chiều cao: lịch sử cuộn bên trong, ô nhập luôn nằm dưới khung."""
+    chat_box = st.container(height=CHAT_PANE_HEIGHT, border=True)
+    raw_chat_input = _render_chat_input_widget()
+    with chat_box:
+        _render_chat_body()
+        _process_chat_submission(raw_chat_input)
+
+
 def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
     is_fs = bool(fullscreen)
     doc_md = (st.session_state.get("word_doc_markdown") or "").strip()
     doc_title = (st.session_state.get("word_doc_title") or "").strip() or "Tài liệu VTUS AI"
 
-    with st.container(border=True):
+    # Khung Word có chiều cao cố định (tự cuộn bên trong) -> không đẩy/kéo bố cục trang.
+    with st.container(border=True, height=None if is_fs else WORD_PANE_HEIGHT):
+        # Header của khung Word
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
             st.subheader("Xem trước tài liệu Word", icon=":material/description:", anchor=False)
             with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
@@ -1148,6 +1167,7 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                     st.error(f"Không đọc được file Word: {exc}")
             return
 
+        # Thanh công cụ tài liệu Word
         ctrl_cols = st.columns([0.44, 0.34, 0.22], vertical_alignment="bottom", gap="small")
         with ctrl_cols[0]:
             new_title = st.text_input(
@@ -1220,7 +1240,7 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
         )
 
         active_view = st.session_state.word_view_mode
-        preview_height = 640 if is_fs else 500
+        preview_height = WORD_PREVIEW_HEIGHT_FS if is_fs else WORD_PREVIEW_HEIGHT
         preview_html = markdown_to_preview_html(
             doc_md,
             title=doc_title,
@@ -1263,7 +1283,7 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
 
 
 # ----------------------------------------------------------------------
-# Thanh tiêu đề Workspace & Bố cục cố định khung chat
+# Thanh tiêu đề Workspace & Bố cục 2 khung (Kéo giãn / Đóng-Mở / Toàn màn hình)
 # ----------------------------------------------------------------------
 word_open = bool(st.session_state.get("word_pane_open", False))
 word_fullscreen = bool(st.session_state.get("word_fullscreen", False)) and word_open
@@ -1306,35 +1326,31 @@ with st.container(horizontal=True, horizontal_alignment="distribute", vertical_a
 
 if word_fullscreen:
     _render_word_preview_panel(fullscreen=True)
-else:
-    left_pct = max(25, min(75, int(st.session_state.get("split_left_pct", 52)))) if word_open else 100
-    right_pct = max(15, 100 - left_pct) if word_open else 0
-
+elif word_open:
     with st.container(key="vtus_split_root"):
-        if word_open:
-            with st.container(key="vtus_split_cols"):
-                chat_col, word_col = st.columns([left_pct, right_pct], gap="small", wrap=False)
-            chat_target = chat_col
-        else:
-            chat_target = st.container()
-
-        # Luôn giữ chat trong cùng một container cuộn cố định chiều cao để không bị nhảy/đứng im khi mở Word
-        with chat_target:
-            chat_box = st.container(height=CHAT_BOX_HEIGHT, border=True, key="vtus_chat_scroll_box")
-            with chat_box:
-                _render_chat_body()
-            raw_chat_input = _render_chat_input_widget()
-            with chat_box:
-                _process_chat_submission(raw_chat_input)
-
-        if word_open:
-            with word_col:
-                _render_word_preview_panel(fullscreen=False)
-
-            render_splitter_controller(
-                left_pct=left_pct,
-                min_pct=25,
-                max_pct=75,
-                key="vtus_splitter",
-                on_left_pct_change=_sync_split_pct,
+        left_pct = max(25, min(75, int(st.session_state.get("split_left_pct", 52))))
+        with st.container(key="vtus_split_cols"):
+            chat_col, word_col = st.columns(
+                [left_pct, 100 - left_pct],
+                gap="small",
+                wrap=False,
             )
+
+        with chat_col:
+            _render_chat_pane()
+
+        with word_col:
+            _render_word_preview_panel(fullscreen=False)
+
+        render_splitter_controller(
+            left_pct=left_pct,
+            min_pct=25,
+            max_pct=75,
+            key="vtus_splitter",
+            on_left_pct_change=_sync_split_pct,
+        )
+else:
+    # Khi chưa mở Word vẫn dùng ĐÚNG khung chat cố định như lúc mở Word,
+    # nên bấm "Mở trong Word" / tạo bản Word không làm khung chat nhảy hay đổi vị trí.
+    with st.container():
+        _render_chat_pane()
