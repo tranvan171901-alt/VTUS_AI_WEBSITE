@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-import hashlib
 import json
-import os
 from pathlib import Path
 import queue
 import random
@@ -14,27 +12,19 @@ import uuid
 
 import streamlit as st
 
-# ----------------------------------------------------------------------
-# Kiểm tra & import các module nội bộ an toàn cho môi trường Web
-# ----------------------------------------------------------------------
-_IMPORT_ERROR: str | None = None
-
-try:
-    from modules import brain, personalization, reasoning, storage
-    from modules.split_pane import render_splitter_controller
-    from modules.word_exporter import (
-        WORD_STYLE_PRESETS,
-        count_document_stats,
-        docx_bytes_to_markdown,
-        extract_word_title_and_body,
-        markdown_to_docx_bytes,
-        markdown_to_preview_html,
-        suggest_word_filename,
-        wants_word_edit,
-        wants_word_file,
-    )
-except Exception as exc:  # noqa: BLE001
-    _IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
+from modules import brain, personalization, reasoning, storage
+from modules.split_pane import render_splitter_controller
+from modules.word_exporter import (
+    WORD_STYLE_PRESETS,
+    count_document_stats,
+    docx_bytes_to_markdown,
+    extract_word_title_and_body,
+    markdown_to_docx_bytes,
+    markdown_to_preview_html,
+    suggest_word_filename,
+    wants_word_edit,
+    wants_word_file,
+)
 
 try:
     from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
@@ -48,40 +38,10 @@ st.set_page_config(
     layout="wide",
 )
 
-if _IMPORT_ERROR:
-    st.error("Ứng dụng web chưa khởi động được do thiếu module hoặc thư viện phụ thuộc.")
-    st.code(_IMPORT_ERROR, language="text")
-    st.info(
-        "Nếu đang chạy trên Streamlit Cloud, hãy kiểm tra file `requirements.txt` "
-        "(ví dụ: `beautifulsoup4`, `python-docx`, `requests`, `pypdf`, `openpyxl`, `pillow`, v.v.) "
-        "và bấm **Reboot app** trong phần *Manage app*."
-    )
-    st.stop()
-
-
-def _resolve_sessions_dir() -> Path:
-    """Ưu tiên thư mục dự án, tự chuyển sang /tmp nếu môi trường web hạn chế ghi."""
-    base_dir = Path(__file__).resolve().parent
-    candidates = [
-        base_dir / "data" / "sessions",
-        Path(os.environ.get("TMPDIR", "/tmp")) / "vtus_ai_web" / "sessions",
-    ]
-    for candidate in candidates:
-        try:
-            candidate.mkdir(parents=True, exist_ok=True)
-            test_file = candidate / ".write_test"
-            test_file.write_text("ok", encoding="utf-8")
-            test_file.unlink(missing_ok=True)
-            return candidate
-        except OSError:
-            continue
-    fallback = Path.cwd() / ".vtus_sessions"
-    fallback.mkdir(parents=True, exist_ok=True)
-    return fallback
-
-
-SESSIONS_DIR = _resolve_sessions_dir()
-_FILE_LOCK = threading.Lock()
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+SESSIONS_DIR = DATA_DIR / "sessions"
+SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_UPLOAD_TYPES = [
     "pdf", "docx", "doc", "csv", "xlsx", "xls", "txt", "png", "jpg", "jpeg", "webp",
@@ -90,6 +50,7 @@ HISTORY_LIMIT = 8
 TIMER_TICK = 0.08
 RENDER_INTERVAL = 0.04
 CURSOR = ":primary[▍]"
+CHAT_BOX_HEIGHT = 560
 
 ALL_SUGGESTIONS = [
     "Soạn file Word báo cáo tổng kết dự án chuyên nghiệp có bảng tiến độ",
@@ -166,10 +127,6 @@ WORD_QUICK_TEMPLATES: dict[str, tuple[str, str]] = {
 # ----------------------------------------------------------------------
 # Tiện ích định dạng & tương thích phiên bản Streamlit
 # ----------------------------------------------------------------------
-def _stable_digest(text: str) -> str:
-    return hashlib.md5(text.encode("utf-8")).hexdigest()[:10]
-
-
 def _clean_model_label(label: str) -> str:
     cleaned = label.replace("|", " ").replace("·", " ")
     return " ".join(cleaned.split())
@@ -193,7 +150,7 @@ def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[
 
 
 # ----------------------------------------------------------------------
-# Quản lý phiên trò chuyện (An toàn trên Web / Cloud)
+# Quản lý phiên trò chuyện (JSON persistence)
 # ----------------------------------------------------------------------
 def _session_file(session_id: str) -> Path:
     safe_id = "".join(ch for ch in (session_id or "") if ch.isalnum() or ch in ("-", "_"))
@@ -219,23 +176,22 @@ def _create_new_session_record(title: str = "Cuộc trò chuyện mới") -> dic
 
 def _load_all_sessions() -> list[dict]:
     sessions: list[dict] = []
-    with _FILE_LOCK:
-        for path in SESSIONS_DIR.glob("*.json"):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("id"):
-                    msgs = data.get("messages") if isinstance(data.get("messages"), list) else []
-                    for idx, m in enumerate(msgs):
-                        if isinstance(m, dict) and not m.get("id"):
-                            m["id"] = f"{data['id']}_{idx}"
-                    sessions.append({
-                        "id": str(data["id"]),
-                        "title": str(data.get("title") or "Cuộc trò chuyện mới"),
-                        "updated_at": str(data.get("updated_at") or ""),
-                        "messages": msgs,
-                    })
-            except Exception:
-                continue
+    for path in SESSIONS_DIR.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("id"):
+                msgs = data.get("messages") if isinstance(data.get("messages"), list) else []
+                for idx, m in enumerate(msgs):
+                    if isinstance(m, dict) and not m.get("id"):
+                        m["id"] = f"{data['id']}_{idx}"
+                sessions.append({
+                    "id": str(data["id"]),
+                    "title": str(data.get("title") or "Cuộc trò chuyện mới"),
+                    "updated_at": str(data.get("updated_at") or ""),
+                    "messages": msgs,
+                })
+        except Exception:
+            continue
 
     sessions.sort(key=lambda s: s["updated_at"], reverse=True)
     if not sessions:
@@ -254,27 +210,19 @@ def _ensure_startup_empty_session(sessions: list[dict]) -> tuple[list[dict], str
 
 def _save_session_record(record: dict) -> None:
     path = _session_file(record["id"])
+    tmp_path = path.with_suffix(".json.tmp")
     payload = json.dumps(record, ensure_ascii=False, indent=2)
-    with _FILE_LOCK:
-        try:
-            tmp_path = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp_path.write_text(payload, encoding="utf-8")
-            tmp_path.replace(path)
-        except OSError:
-            try:
-                path.write_text(payload, encoding="utf-8")
-            except OSError:
-                pass
+    tmp_path.write_text(payload, encoding="utf-8")
+    tmp_path.replace(path)
 
 
 def _delete_session_record(session_id: str) -> None:
     path = _session_file(session_id)
-    with _FILE_LOCK:
-        try:
-            if path.parent.resolve() == SESSIONS_DIR.resolve() and path.exists():
-                path.unlink()
-        except OSError:
-            pass
+    try:
+        if path.parent.resolve() == SESSIONS_DIR.resolve() and path.exists():
+            path.unlink()
+    except OSError:
+        pass
 
 
 def _make_session_title(first_user_msg: str) -> str:
@@ -338,6 +286,7 @@ def _load_doc_into_word(markdown_body: str, default_title: str = "Tài liệu VT
 
 
 def _toggle_word_pane() -> None:
+    # Chỉ bật/tắt khung Word, giữ nguyên chat và mọi trạng thái đang xem
     nxt = not bool(st.session_state.get("word_pane_open", False))
     st.session_state.word_pane_open = nxt
     if not nxt:
@@ -411,7 +360,7 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
         st.markdown(content)
 
     if msg.get("role") == "assistant" and content.strip() and not _is_error_message(content):
-        uid = msg.get("id") or msg_key or _stable_digest(content)
+        uid = msg.get("id") or msg_key or str(abs(hash(content)))
         with st.container(horizontal=True, vertical_alignment="center"):
             st.button(
                 "Xem bản Word" if msg.get("is_word") else "Mở trong Word",
@@ -964,7 +913,7 @@ def _render_chat_input_widget() -> Any:
             return st.chat_input("Nhập câu hỏi cho VTUS AI...", key="vtus_chat_input")
 
 
-def _process_chat_submission(raw_chat_input: Any) -> bool:
+def _process_chat_submission(raw_chat_input: Any) -> None:
     typed_prompt = ""
     attached_docs: list = []
     if raw_chat_input is not None:
@@ -978,7 +927,7 @@ def _process_chat_submission(raw_chat_input: Any) -> bool:
     user_prompt = typed_prompt or popped_suggestion
 
     if not user_prompt and not attached_docs:
-        return False
+        return
 
     st.session_state.pending_prompt = None
     st.session_state.last_failed_prompt = None
@@ -1046,7 +995,7 @@ def _process_chat_submission(raw_chat_input: Any) -> bool:
         media_parts=media_parts,
         doc_context=retrieved_doc_ctx,
     )
-    return True
+    st.rerun()
 
 
 def _render_chat_body() -> None:
@@ -1110,7 +1059,7 @@ def _render_chat_body() -> None:
             with cols[idx % 2]:
                 if st.button(
                     suggestion,
-                    key=f"quick_{idx}_{_stable_digest(suggestion)}",
+                    key=f"quick_{idx}_{hash(suggestion)}",
                     width="stretch",
                     wrap=True,
                 ):
@@ -1156,7 +1105,7 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                     st.button(
                         tpl_label,
                         icon=":material/post_add:",
-                        key=f"tpl_{_stable_digest(tpl_label)}",
+                        key=f"tpl_{tpl_label}",
                         on_click=_load_doc_into_word,
                         args=(tpl_body, tpl_title, True),
                     )
@@ -1314,7 +1263,7 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
 
 
 # ----------------------------------------------------------------------
-# Thanh tiêu đề Workspace & Bố cục 2 khung (Kéo giãn / Đóng-Mở / Toàn màn hình)
+# Thanh tiêu đề Workspace & Bố cục cố định khung chat
 # ----------------------------------------------------------------------
 word_open = bool(st.session_state.get("word_pane_open", False))
 word_fullscreen = bool(st.session_state.get("word_fullscreen", False)) and word_open
@@ -1355,43 +1304,37 @@ with st.container(horizontal=True, horizontal_alignment="distribute", vertical_a
                 on_click=_toggle_word_fullscreen,
             )
 
-submitted = False
-
 if word_fullscreen:
     _render_word_preview_panel(fullscreen=True)
-elif word_open:
-    with st.container(key="vtus_split_root"):
-        left_pct = max(25, min(75, int(st.session_state.get("split_left_pct", 52))))
-        with st.container(key="vtus_split_cols"):
-            chat_col, word_col = st.columns(
-                [left_pct, 100 - left_pct],
-                gap="small",
-                wrap=False,
-            )
+else:
+    left_pct = max(25, min(75, int(st.session_state.get("split_left_pct", 52)))) if word_open else 100
+    right_pct = max(15, 100 - left_pct) if word_open else 0
 
-        with chat_col:
-            chat_box = st.container(height=560, border=True)
-            raw_chat_input = _render_chat_input_widget()
+    with st.container(key="vtus_split_root"):
+        if word_open:
+            with st.container(key="vtus_split_cols"):
+                chat_col, word_col = st.columns([left_pct, right_pct], gap="small", wrap=False)
+            chat_target = chat_col
+        else:
+            chat_target = st.container()
+
+        # Luôn giữ chat trong cùng một container cuộn cố định chiều cao để không bị nhảy/đứng im khi mở Word
+        with chat_target:
+            chat_box = st.container(height=CHAT_BOX_HEIGHT, border=True, key="vtus_chat_scroll_box")
             with chat_box:
                 _render_chat_body()
-                submitted = _process_chat_submission(raw_chat_input)
+            raw_chat_input = _render_chat_input_widget()
+            with chat_box:
+                _process_chat_submission(raw_chat_input)
 
-        with word_col:
-            _render_word_preview_panel(fullscreen=False)
+        if word_open:
+            with word_col:
+                _render_word_preview_panel(fullscreen=False)
 
-        render_splitter_controller(
-            left_pct=left_pct,
-            min_pct=25,
-            max_pct=75,
-            key="vtus_splitter",
-            on_left_pct_change=_sync_split_pct,
-        )
-else:
-    chat_main_slot = st.container()
-    raw_chat_input = _render_chat_input_widget()
-    with chat_main_slot:
-        _render_chat_body()
-        submitted = _process_chat_submission(raw_chat_input)
-
-if submitted:
-    st.rerun()
+            render_splitter_controller(
+                left_pct=left_pct,
+                min_pct=25,
+                max_pct=75,
+                key="vtus_splitter",
+                on_left_pct_change=_sync_split_pct,
+            )
