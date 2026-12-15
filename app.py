@@ -333,28 +333,14 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
     if msg.get("role") == "assistant":
         if msg.get("is_word") and content.strip():
             docx_bytes = markdown_to_docx_bytes(content)
-            word_col, preview_col = st.columns([0.55, 0.45], gap="small")
-            with word_col:
-                st.download_button(
-                    label="📥 Tải file Word (.docx)",
-                    data=docx_bytes,
-                    file_name="VTUS_AI_Document.docx",
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    key=f"dl_word_{msg_key or abs(hash(content))}",
-                    type="primary",
-                    use_container_width=True,
-                )
-            with preview_col:
-                if st.button(
-                    "👁️ Xem trước Word",
-                    key=f"preview_word_{msg_key or abs(hash(content))}",
-                    use_container_width=True,
-                ):
-                    st.session_state.word_preview = {
-                        "content": content,
-                        "title": "Bản xem trước Word",
-                        "file_name": "VTUS_AI_Document.docx",
-                    }
+            st.download_button(
+                label="📥 Tải file Word (.docx)",
+                data=docx_bytes,
+                file_name="VTUS_AI_Document.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                key=f"dl_word_{msg_key or abs(hash(content))}",
+                type="primary",
+            )
         total = msg.get("elapsed")
         first = msg.get("first_token")
         if isinstance(total, (int, float)):
@@ -545,11 +531,6 @@ def _run_assistant_turn(
             record["web_note"] = web_note_text
         if is_word_request:
             record["is_word"] = True
-            st.session_state.word_preview = {
-                "content": reply,
-                "title": "Bản xem trước Word",
-                "file_name": "VTUS_AI_Document.docx",
-            }
         session["messages"].append(record)
         session["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_session_record(session)
@@ -589,9 +570,6 @@ if "last_failed_prompt" not in st.session_state:
 
 if "last_error" not in st.session_state:
     st.session_state.last_error = None
-
-if "word_preview" not in st.session_state:
-    st.session_state.word_preview = None
 
 if "flash_notes" not in st.session_state:
     st.session_state.flash_notes = []
@@ -702,205 +680,135 @@ with st.sidebar:
 
 
 # ----------------------------------------------------------------------
-# Khu vực chat + khung xem trước Word bên phải
+# Khu vực chat
 # ----------------------------------------------------------------------
-_preview_data = st.session_state.get("word_preview")
-if _preview_data:
-    _chat_col, _preview_col = st.columns([0.64, 0.36], gap="large")
-else:
-    _chat_col = st.container()
-    _preview_col = None
+st.header(current_session["title"] if current_session["messages"] else "VTUS AI")
 
-with _chat_col:
-    st.header(current_session["title"] if current_session["messages"] else "VTUS AI")
+for idx_msg, msg in enumerate(current_session["messages"]):
+    with st.chat_message(msg["role"]):
+        _render_message_content(msg, msg_key=f"{current_session['id']}_{idx_msg}")
 
-    for idx_msg, msg in enumerate(current_session["messages"]):
-        with st.chat_message(msg["role"]):
-            _render_message_content(msg, msg_key=f"{current_session['id']}_{idx_msg}")
+if st.session_state.flash_notes:
+    for note in st.session_state.flash_notes:
+        st.caption(note)
+    st.session_state.flash_notes = []
 
-    if st.session_state.flash_notes:
-        for note in st.session_state.flash_notes:
-            st.caption(note)
-        st.session_state.flash_notes = []
-
-    msgs = current_session["messages"]
-    last_msg = msgs[-1] if msgs else None
-    has_unanswered_user_or_failed = bool(
-        last_msg
-        and (
-            last_msg.get("role") == "user"
-            or (last_msg.get("role") == "assistant" and _is_error_message(last_msg.get("content") or ""))
-        )
+msgs = current_session["messages"]
+last_msg = msgs[-1] if msgs else None
+has_unanswered_user_or_failed = bool(
+    last_msg
+    and (
+        last_msg.get("role") == "user"
+        or (last_msg.get("role") == "assistant" and _is_error_message(last_msg.get("content") or ""))
     )
-    if has_unanswered_user_or_failed:
-        if st.session_state.last_error:
-            st.error(st.session_state.last_error)
-        if st.button("🔁 Thử lại lượt cuối", key=f"retry_{current_session['id']}"):
-            retry_prompt = st.session_state.last_failed_prompt
-            if not retry_prompt:
-                for m in reversed(msgs):
-                    if m.get("role") == "user" and (m.get("content") or "").strip():
-                        retry_prompt = m["content"].strip()
-                        break
-            if retry_prompt:
-                st.session_state.last_failed_prompt = None
-                st.session_state.last_error = None
-                _run_assistant_turn(
-                    session=current_session,
-                    effective_prompt=retry_prompt,
-                    raw_user_query=retry_prompt,
-                    selected_model=selected_model,
-                    long_term_memory=st.session_state.long_term_memory,
-                    history_slice=_history_before_last_user(current_session["messages"]),
-                )
+)
+if has_unanswered_user_or_failed:
+    if st.session_state.last_error:
+        st.error(st.session_state.last_error)
+    if st.button("🔁 Thử lại lượt cuối", key=f"retry_{current_session['id']}"):
+        retry_prompt = st.session_state.last_failed_prompt
+        if not retry_prompt:
+            for m in reversed(msgs):
+                if m.get("role") == "user" and (m.get("content") or "").strip():
+                    retry_prompt = m["content"].strip()
+                    break
+        if retry_prompt:
+            st.session_state.last_failed_prompt = None
+            st.session_state.last_error = None
+            _run_assistant_turn(
+                session=current_session,
+                effective_prompt=retry_prompt,
+                raw_user_query=retry_prompt,
+                selected_model=selected_model,
+                long_term_memory=st.session_state.long_term_memory,
+                history_slice=_history_before_last_user(current_session["messages"]),
+            )
+            st.rerun()
+
+if not current_session["messages"]:
+    st.markdown('<div class="vtus-quick-wrap">', unsafe_allow_html=True)
+    head_col, refresh_col = st.columns([0.78, 0.22])
+    with head_col:
+        st.caption("Gợi ý thực tế:")
+    with refresh_col:
+        if _wide(st.button, "🔄 Đổi", key="refresh_suggestions"):
+            st.session_state.visible_suggestions = _pick_suggestions(
+                4, exclude=st.session_state.visible_suggestions
+            )
+            st.rerun()
+
+    cols = st.columns(2)
+    for idx, suggestion in enumerate(st.session_state.visible_suggestions):
+        with cols[idx % 2]:
+            if _wide(st.button, suggestion, key=f"quick_{idx}_{hash(suggestion)}"):
+                st.session_state.pending_prompt = suggestion
                 st.rerun()
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# --- Ô nhập chat -------------------------------------------------------
+try:
+    raw_chat_input = st.chat_input(
+        "Nhập câu hỏi hoặc đính kèm tài liệu/ảnh (PDF, Word, Excel, CSV, TXT, PNG, JPG) cho VTUS AI...",
+        accept_file="multiple",
+        file_type=ALLOWED_UPLOAD_TYPES,
+    )
+except TypeError:
+    raw_chat_input = st.chat_input("Nhập câu hỏi cho VTUS AI...")
+
+typed_prompt = ""
+attached_docs: list = []
+if raw_chat_input is not None:
+    if hasattr(raw_chat_input, "text"):
+        typed_prompt = (raw_chat_input.text or "").strip()
+        attached_docs = list(getattr(raw_chat_input, "files", None) or [])
+    else:
+        typed_prompt = str(raw_chat_input).strip()
+
+popped_suggestion = st.session_state.pop("pending_prompt", None) or ""
+user_prompt = typed_prompt or popped_suggestion
+
+if user_prompt or attached_docs:
+    st.session_state.pending_prompt = None
+    st.session_state.last_failed_prompt = None
+    st.session_state.last_error = None
+
+    base_query = user_prompt
+    if attached_docs and not user_prompt:
+        names = ", ".join(f"'{d.name}'" for d in attached_docs)
+        base_query = f"Hãy tóm tắt và phân tích nội dung tài liệu {names}."
+
+    display_text = base_query
+    missing_names = [d.name for d in attached_docs if d.name not in display_text]
+    if missing_names:
+        listed = ", ".join(f"`{n}`" for n in missing_names)
+        display_text = f"{display_text}\n\n📎 Tệp đính kèm: {listed}"
 
     if not current_session["messages"]:
-        st.markdown('<div class="vtus-quick-wrap">', unsafe_allow_html=True)
-        head_col, refresh_col = st.columns([0.78, 0.22])
-        with head_col:
-            st.caption("Gợi ý thực tế:")
-        with refresh_col:
-            if _wide(st.button, "🔄 Đổi", key="refresh_suggestions"):
-                st.session_state.visible_suggestions = _pick_suggestions(
-                    4, exclude=st.session_state.visible_suggestions
-                )
-                st.rerun()
+        current_session["title"] = _make_session_title(display_text)
 
-        cols = st.columns(2)
-        for idx, suggestion in enumerate(st.session_state.visible_suggestions):
-            with cols[idx % 2]:
-                if _wide(st.button, suggestion, key=f"quick_{idx}_{hash(suggestion)}"):
-                    st.session_state.pending_prompt = suggestion
-                    st.rerun()
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    # --- Ô nhập chat -------------------------------------------------------
-    try:
-        raw_chat_input = st.chat_input(
-            "Nhập câu hỏi hoặc đính kèm tài liệu/ảnh (PDF, Word, Excel, CSV, TXT, PNG, JPG) cho VTUS AI...",
-            accept_file="multiple",
-            file_type=ALLOWED_UPLOAD_TYPES,
-        )
-    except TypeError:
-        raw_chat_input = st.chat_input("Nhập câu hỏi cho VTUS AI...")
-
-    typed_prompt = ""
-    attached_docs: list = []
-    if raw_chat_input is not None:
-        if hasattr(raw_chat_input, "text"):
-            typed_prompt = (raw_chat_input.text or "").strip()
-            attached_docs = list(getattr(raw_chat_input, "files", None) or [])
-        else:
-            typed_prompt = str(raw_chat_input).strip()
-
-    popped_suggestion = st.session_state.pop("pending_prompt", None) or ""
-    user_prompt = typed_prompt or popped_suggestion
-
-    if user_prompt or attached_docs:
-        st.session_state.pending_prompt = None
-        st.session_state.last_failed_prompt = None
-        st.session_state.last_error = None
-
-        base_query = user_prompt
-        if attached_docs and not user_prompt:
-            names = ", ".join(f"'{d.name}'" for d in attached_docs)
-            base_query = f"Hãy tóm tắt và phân tích nội dung tài liệu {names}."
-
-        display_text = base_query
-        missing_names = [d.name for d in attached_docs if d.name not in display_text]
-        if missing_names:
-            listed = ", ".join(f"`{n}`" for n in missing_names)
-            display_text = f"{display_text}\n\n📎 Tệp đính kèm: {listed}"
-
-        if not current_session["messages"]:
-            current_session["title"] = _make_session_title(display_text)
-
-        user_msg_record: dict = {"role": "user", "content": display_text}
-        current_session["messages"].append(user_msg_record)
-        current_session["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        _save_session_record(current_session)
+    user_msg_record: dict = {"role": "user", "content": display_text}
+    current_session["messages"].append(user_msg_record)
+    current_session["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    _save_session_record(current_session)
     
-        with st.chat_message("user"):
-            _render_message_content(user_msg_record)
+    with st.chat_message("user"):
+        _render_message_content(user_msg_record)
 
-        if attached_docs:
-            with st.spinner("Đang đọc tài liệu/hình ảnh..."):
-                effective_prompt, file_status, media_parts = _prepare_prompt(base_query, attached_docs)
-        else:
-            effective_prompt, file_status, media_parts = _prepare_prompt(base_query, None)
-        if file_status:
-            st.session_state.flash_notes.append(f"📎 {file_status}")
+    if attached_docs:
+        with st.spinner("Đang đọc tài liệu/hình ảnh..."):
+            effective_prompt, file_status, media_parts = _prepare_prompt(base_query, attached_docs)
+    else:
+        effective_prompt, file_status, media_parts = _prepare_prompt(base_query, None)
+    if file_status:
+        st.session_state.flash_notes.append(f"📎 {file_status}")
 
-        _run_assistant_turn(
-            session=current_session,
-            effective_prompt=effective_prompt,
-            raw_user_query=user_prompt,
-            selected_model=selected_model,
-            long_term_memory=st.session_state.long_term_memory,
-            history_slice=_history_before_last_user(current_session["messages"]),
-            media_parts=media_parts,
-        )
-        st.rerun()
-
-
-if _preview_col is not None:
-    with _preview_col:
-        st.markdown("### 📄 Xem trước Word")
-        _close_col, _download_col = st.columns([0.42, 0.58], gap="small")
-        with _close_col:
-            if st.button("✕ Đóng", key="close_word_preview", use_container_width=True):
-                st.session_state.word_preview = None
-                st.rerun()
-        with _download_col:
-            _preview_bytes = markdown_to_docx_bytes(_preview_data.get("content", ""))
-            st.download_button(
-                "📥 Tải .docx",
-                data=_preview_bytes,
-                file_name=_preview_data.get("file_name", "VTUS_AI_Document.docx"),
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                key="preview_panel_download",
-                use_container_width=True,
-            )
-
-        st.caption("Bản xem trước nội dung theo khổ giấy A4. Bố cục trang có thể khác đôi chút so với Microsoft Word tùy font và phiên bản Word.")
-        st.markdown(
-            """
-            <style>
-            .st-key-vtus_word_paper {
-                background: #ffffff;
-                color: #202124;
-                border: 1px solid #d9dce1;
-                border-radius: 4px;
-                padding: 30px 25px;
-                min-height: 680px;
-                box-shadow: 0 2px 10px rgba(0,0,0,.08);
-            }
-            .st-key-vtus_word_paper h1,
-            .st-key-vtus_word_paper h2,
-            .st-key-vtus_word_paper h3 {
-                color: #202124;
-                line-height: 1.3;
-            }
-            .st-key-vtus_word_paper p,
-            .st-key-vtus_word_paper li {
-                color: #202124;
-                line-height: 1.65;
-                font-size: 0.94rem;
-            }
-            .st-key-vtus_word_paper table {
-                width: 100%;
-                border-collapse: collapse;
-            }
-            .st-key-vtus_word_paper th,
-            .st-key-vtus_word_paper td {
-                border: 1px solid #999;
-                padding: 6px;
-            }
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-        with st.container(border=True, key="vtus_word_paper"):
-            _preview_content = str(_preview_data.get("content", ""))
-            st.markdown(_preview_content if _preview_content else "_Chưa có nội dung xem trước._")
+    _run_assistant_turn(
+        session=current_session,
+        effective_prompt=effective_prompt,
+        raw_user_query=user_prompt,
+        selected_model=selected_model,
+        long_term_memory=st.session_state.long_term_memory,
+        history_slice=_history_before_last_user(current_session["messages"]),
+        media_parts=media_parts,
+    )
+    st.rerun()
