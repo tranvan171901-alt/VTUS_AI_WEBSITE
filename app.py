@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 from datetime import datetime
+import html
 import json
 from pathlib import Path
 import queue
@@ -12,9 +14,17 @@ from typing import Any
 import uuid
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from modules import brain, storage
-from modules.word_exporter import markdown_to_docx_bytes, wants_word_file
+from modules.word_exporter import (
+    docx_bytes_to_preview_html,
+    extract_doc_title,
+    is_word_edit_request,
+    make_docx_filename,
+    markdown_to_docx_bytes,
+    wants_word_file,
+)
 
 # --- Gắn ngữ cảnh Streamlit cho luồng nền (tùy phiên bản; thiếu thì bỏ qua) ---
 try:
@@ -85,6 +95,13 @@ st.markdown(
             padding-right: 0.16rem !important;
         }
     }
+    .vtus-doc-header {
+        background: #22252a;
+        border: 1px solid #383c42;
+        border-radius: 10px;
+        padding: 10px 14px;
+        margin-bottom: 8px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -131,30 +148,48 @@ def _get_clean_model_options() -> dict[str, str]:
 
 
 # ----------------------------------------------------------------------
-# Phiên trò chuyện & Cột xem trước Word bên phải
+# Đồng bộ Document Preview Sidebar (st.session_state)
 # ----------------------------------------------------------------------
-def _extract_doc_title(content: str) -> str:
-    for line in (content or "").splitlines():
-        cleaned = re.sub(r"^#+\s*", "", line).replace("**", "").strip()
-        if cleaned:
-            return cleaned[:75]
-    return "Tài liệu Word"
-
-
-def _make_docx_filename(title: str) -> str:
-    ascii_only = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_")
-    return f"{ascii_only[:40] or 'VTUS_AI_Document'}.docx"
-
-
-def _open_word_canvas(content: str) -> None:
-    title = _extract_doc_title(content)
-    st.session_state["word_canvas"] = {
+def _sync_word_document(markdown_content: str, version_num: int = 1) -> dict[str, Any]:
+    clean_md = (markdown_content or "").strip()
+    title = extract_doc_title(clean_md)
+    filename = make_docx_filename(title)
+    docx_bytes = markdown_to_docx_bytes(clean_md, doc_title=title)
+    preview_info = docx_bytes_to_preview_html(docx_bytes)
+    doc_state = {
+        "open": True,
+        "fullscreen": False,
         "title": title,
-        "filename": _make_docx_filename(title),
-        "content": content,
+        "filename": filename,
+        "markdown": clean_md,
+        "docx_bytes": docx_bytes,
+        "preview_html": preview_info["html"],
+        "engine": preview_info["engine"],
+        "version": version_num,
     }
+    st.session_state["doc_preview"] = doc_state
+    return doc_state
 
 
+def _open_existing_word_message(msg: dict) -> None:
+    content = (msg.get("content") or "").strip()
+    if not content:
+        return
+    prev = st.session_state.get("doc_preview") or {}
+    next_ver = int(prev.get("version") or 0) + 1
+    _sync_word_document(content, version_num=next_ver)
+
+
+def _get_latest_word_content_in_session(session: dict) -> str:
+    for m in reversed(session.get("messages") or []):
+        if m.get("role") == "assistant" and m.get("is_word") and (m.get("content") or "").strip():
+            return str(m["content"]).strip()
+    return ""
+
+
+# ----------------------------------------------------------------------
+# Phiên trò chuyện
+# ----------------------------------------------------------------------
 def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[str]:
     excluded_set = set(exclude or [])
     pool = [item for item in ALL_SUGGESTIONS if item not in excluded_set]
@@ -328,7 +363,7 @@ def _run_web_search(query: str) -> tuple[str, list[dict[str, str]], str]:
 
 
 # ----------------------------------------------------------------------
-# Chuẩn bị prompt & hiển thị nội dung
+# Chuẩn bị prompt & hiển thị tin nhắn
 # ----------------------------------------------------------------------
 def _prepare_prompt(user_prompt: str, doc_files: list | None = None) -> tuple[str, str | None]:
     clean_q = (user_prompt or "").strip() or "Hãy tóm tắt nội dung tệp được đính kèm."
@@ -348,10 +383,10 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
     is_word_msg = bool(msg.get("role") == "assistant" and msg.get("is_word") and content.strip())
 
     if is_word_msg:
-        doc_title = _extract_doc_title(content)
-        st.markdown(f"Đã tạo bản xem trước Word: **{doc_title}**.")
-        if st.button("📄 Xem trang Word", key=f"open_word_{msg_key or abs(hash(content))}"):
-            _open_word_canvas(content)
+        doc_title = extract_doc_title(content)
+        st.markdown(f"📄 Đã cập nhật tài liệu Word: **{doc_title}** (xem bản A4 tại Sidebar bên phải).")
+        if st.button("📖 Mở Document Preview", key=f"open_word_{msg_key or abs(hash(content))}"):
+            _open_existing_word_message(msg)
             st.rerun()
     elif content:
         st.markdown(content)
@@ -366,39 +401,423 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
                 st.caption(f"⏱️ Hoàn tất sau {total:.1f}s")
 
 
-def _render_right_word_column() -> None:
-    canvas = st.session_state.get("word_canvas")
-    if not isinstance(canvas, dict) or not (canvas.get("content") or "").strip():
+# ----------------------------------------------------------------------
+# Document Preview Sidebar (Khổ A4, chuyển trang, zoom, fullscreen, PDF/DOCX)
+# ----------------------------------------------------------------------
+def _build_a4_viewer_component_html(doc_state: dict[str, Any]) -> str:
+    body_html = str(doc_state.get("preview_html") or "<p>Không có nội dung.</p>")
+    title = html.escape(str(doc_state.get("title") or "Tài liệu Word"))
+    filename = html.escape(str(doc_state.get("filename") or "VTUS_AI_Document.docx"))
+    docx_bytes = doc_state.get("docx_bytes") or b""
+    b64_docx = base64.b64encode(docx_bytes).decode("ascii") if docx_bytes else ""
+    version_num = int(doc_state.get("version") or 1)
+
+    return f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 0;
+    background: #181a1f;
+    color: #e5e7eb;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }}
+  .doc-shell {{
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    background: #181a1f;
+  }}
+  .doc-toolbar {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: #252830;
+    border-bottom: 1px solid #383d48;
+  }}
+  .doc-meta {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }}
+  .doc-title {{
+    font-weight: 600;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 240px;
+  }}
+  .doc-badge {{
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: #334155;
+    color: #e2e8f0;
+  }}
+  .doc-controls {{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }}
+  .btn {{
+    background: #323640;
+    color: #f3f4f6;
+    border: 1px solid #474d59;
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    line-height: 1.2;
+  }}
+  .btn:hover {{ background: #3f4451; }}
+  .btn-primary {{
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+    font-weight: 600;
+  }}
+  .btn-primary:hover {{ background: #1d4ed8; }}
+  .page-nav {{
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: #cbd5e1;
+  }}
+  .page-nav select {{
+    background: #181a1f;
+    color: #f8fafc;
+    border: 1px solid #474d59;
+    border-radius: 5px;
+    padding: 2px 6px;
+    font-size: 12px;
+  }}
+  .desk-scroll {{
+    flex: 1;
+    overflow-y: auto;
+    overflow-x: auto;
+    padding: 18px 14px 32px 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 20px;
+  }}
+  .zoom-wrap {{
+    transform-origin: top center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 20px;
+  }}
+  /* Khổ giấy A4 chuẩn (210mm x 297mm) với căn lề giống Word */
+  .a4-page {{
+    position: relative;
+    width: 210mm;
+    min-height: 297mm;
+    background: #ffffff;
+    color: #111827;
+    padding: 25mm 20mm 25mm 30mm;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    border-radius: 2px;
+    font-family: "Times New Roman", Times, serif;
+    font-size: 12pt;
+    line-height: 1.5;
+  }}
+  .a4-page h1 {{
+    font-size: 16pt;
+    color: #0f172a;
+    text-align: center;
+    margin: 0 0 14pt 0;
+    border-bottom: 1px solid #cbd5e1;
+    padding-bottom: 6pt;
+  }}
+  .a4-page h2 {{
+    font-size: 13.5pt;
+    color: #1e3a8a;
+    margin: 14pt 0 6pt 0;
+  }}
+  .a4-page h3 {{
+    font-size: 12.5pt;
+    color: #1e293b;
+    margin: 10pt 0 4pt 0;
+  }}
+  .a4-page p, .a4-page li {{
+    margin: 0 0 6pt 0;
+    color: #111827;
+  }}
+  .a4-page ul, .a4-page ol {{
+    margin: 4pt 0 10pt 0;
+    padding-left: 22pt;
+  }}
+  .a4-page table {{
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10pt 0 14pt 0;
+    font-size: 10.5pt;
+  }}
+  .a4-page th, .a4-page td {{
+    border: 1px solid #64748b;
+    padding: 5pt 8pt;
+    text-align: left;
+    color: #111827;
+  }}
+  .a4-page th {{
+    background: #e2e8f0;
+    font-weight: 700;
+  }}
+  .a4-page img {{
+    max-width: 100%;
+    height: auto;
+    display: block;
+    margin: 8pt auto;
+  }}
+  .page-number-badge {{
+    position: absolute;
+    bottom: 10mm;
+    right: 20mm;
+    font-size: 9.5pt;
+    color: #64748b;
+    font-family: "Times New Roman", Times, serif;
+  }}
+  #source-buffer {{ display: none; }}
+
+  @media (max-width: 768px) {{
+    .doc-toolbar {{ padding: 6px 8px; }}
+    .doc-title {{ max-width: 150px; font-size: 12px; }}
+    .a4-page {{
+      width: 100%;
+      min-height: auto;
+      padding: 18px 16px 36px 16px;
+      font-size: 11pt;
+    }}
+  }}
+
+  @media print {{
+    body {{ background: #ffffff; }}
+    .doc-toolbar {{ display: none !important; }}
+    .desk-scroll {{ padding: 0; overflow: visible; gap: 0; }}
+    .zoom-wrap {{ transform: none !important; gap: 0; }}
+    .a4-page {{
+      box-shadow: none;
+      margin: 0;
+      page-break-after: always;
+    }}
+    .a4-page:last-child {{ page-break-after: auto; }}
+  }}
+</style>
+</head>
+<body>
+<div class="doc-shell" id="docShell">
+  <div class="doc-toolbar">
+    <div class="doc-meta">
+      <span>📄</span>
+      <span class="doc-title" title="{title}">{filename}</span>
+      <span class="doc-badge">v{version_num}</span>
+    </div>
+    <div class="doc-controls">
+      <div class="page-nav">
+        <button class="btn" type="button" onclick="prevPage()" title="Trang trước">◀</button>
+        <select id="pageSelect" onchange="goToPage(this.value)"></select>
+        <span id="pageCountLabel">/ 1</span>
+        <button class="btn" type="button" onclick="nextPage()" title="Trang sau">▶</button>
+      </div>
+      <button class="btn" type="button" onclick="changeZoom(-0.1)" title="Thu nhỏ">−</button>
+      <span id="zoomLabel" style="font-size:12px;min-width:38px;text-align:center;">85%</span>
+      <button class="btn" type="button" onclick="changeZoom(0.1)" title="Phóng to">+</button>
+      <button class="btn" type="button" onclick="toggleFullscreen()" title="Toàn màn hình">⛶</button>
+      <button class="btn" type="button" onclick="exportPdf()" title="Xuất / In PDF">🖨️ PDF</button>
+      <button class="btn btn-primary" type="button" onclick="downloadDocx()">📥 DOCX</button>
+    </div>
+  </div>
+  <div class="desk-scroll" id="deskScroll">
+    <div class="zoom-wrap" id="zoomWrap">
+      <div id="pagesContainer"></div>
+    </div>
+  </div>
+</div>
+
+<div id="source-buffer">{body_html}</div>
+
+<script>
+  const B64_DOCX = "{b64_docx}";
+  const DOWNLOAD_NAME = "{filename}";
+  let currentZoom = window.innerWidth <= 768 ? 1.0 : 0.85;
+  let totalPages = 1;
+
+  function downloadDocx() {{
+    if (!B64_DOCX) return;
+    const bin = atob(B64_DOCX);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], {{
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    }});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = DOWNLOAD_NAME;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }}
+
+  function exportPdf() {{
+    window.print();
+  }}
+
+  function toggleFullscreen() {{
+    const el = document.getElementById("docShell");
+    if (!document.fullscreenElement && el && el.requestFullscreen) {{
+      el.requestFullscreen().catch(() => {{}});
+    }} else if (document.exitFullscreen) {{
+      document.exitFullscreen().catch(() => {{}});
+    }}
+  }}
+
+  function applyZoom() {{
+    const wrap = document.getElementById("zoomWrap");
+    const lbl = document.getElementById("zoomLabel");
+    if (window.innerWidth <= 768) {{
+      wrap.style.transform = "none";
+      lbl.textContent = Math.round(currentZoom * 100) + "%";
+      return;
+    }}
+    wrap.style.transform = "scale(" + currentZoom.toFixed(2) + ")";
+    lbl.textContent = Math.round(currentZoom * 100) + "%";
+  }}
+
+  function changeZoom(delta) {{
+    currentZoom = Math.min(1.35, Math.max(0.65, currentZoom + delta));
+    applyZoom();
+  }}
+
+  function makePageElement(pageIdx) {{
+    const page = document.createElement("div");
+    page.className = "a4-page";
+    page.dataset.page = String(pageIdx);
+    const badge = document.createElement("div");
+    badge.className = "page-number-badge";
+    badge.textContent = "Trang " + pageIdx;
+    page.appendChild(badge);
+    return page;
+  }}
+
+  function paginateIntoA4() {{
+    const src = document.getElementById("source-buffer");
+    const container = document.getElementById("pagesContainer");
+    const select = document.getElementById("pageSelect");
+    const countLbl = document.getElementById("pageCountLabel");
+    container.innerHTML = "";
+    select.innerHTML = "";
+
+    const blocks = Array.from(src.children);
+    if (!blocks.length && (src.textContent || "").trim()) {{
+      const p = document.createElement("p");
+      p.textContent = src.textContent.trim();
+      blocks.push(p);
+    }}
+
+    const maxPageHeight = window.innerWidth <= 768 ? 999999 : 1040;
+    let pageNum = 1;
+    let currentPage = makePageElement(pageNum);
+    container.appendChild(currentPage);
+
+    for (const node of blocks) {{
+      const clone = node.cloneNode(true);
+      const badge = currentPage.querySelector(".page-number-badge");
+      currentPage.insertBefore(clone, badge);
+
+      if (window.innerWidth > 768 && currentPage.scrollHeight > maxPageHeight && currentPage.children.length > 2) {{
+        currentPage.removeChild(clone);
+        pageNum += 1;
+        currentPage = makePageElement(pageNum);
+        currentPage.insertBefore(clone, currentPage.querySelector(".page-number-badge"));
+        container.appendChild(currentPage);
+      }}
+    }}
+
+    totalPages = pageNum;
+    countLbl.textContent = "/ " + totalPages;
+    for (let i = 1; i <= totalPages; i++) {{
+      const opt = document.createElement("option");
+      opt.value = String(i);
+      opt.textContent = "Trang " + i;
+      select.appendChild(opt);
+    }}
+    applyZoom();
+  }}
+
+  function goToPage(pNum) {{
+    const target = document.querySelector('.a4-page[data-page="' + pNum + '"]');
+    if (target) {{
+      target.scrollIntoView({{ behavior: "smooth", block: "start" }});
+    }}
+  }}
+
+  function prevPage() {{
+    const sel = document.getElementById("pageSelect");
+    const cur = parseInt(sel.value || "1", 10);
+    if (cur > 1) {{
+      sel.value = String(cur - 1);
+      goToPage(cur - 1);
+    }}
+  }}
+
+  function nextPage() {{
+    const sel = document.getElementById("pageSelect");
+    const cur = parseInt(sel.value || "1", 10);
+    if (cur < totalPages) {{
+      sel.value = String(cur + 1);
+      goToPage(cur + 1);
+    }}
+  }}
+
+  window.addEventListener("load", paginateIntoA4);
+  window.addEventListener("resize", paginateIntoA4);
+</script>
+</body>
+</html>"""
+
+
+def _render_document_preview_sidebar() -> None:
+    doc_state = st.session_state.get("doc_preview")
+    if not isinstance(doc_state, dict) or not doc_state.get("open"):
+        return
+    if not (doc_state.get("markdown") or "").strip():
         return
 
-    doc_title = canvas.get("title") or "Tài liệu Word"
-    filename = canvas.get("filename") or _make_docx_filename(doc_title)
-    doc_content = canvas["content"]
-    docx_bytes = markdown_to_docx_bytes(doc_content)
-
+    is_fs = bool(doc_state.get("fullscreen"))
     with st.container(border=True):
-        top_left, top_right = st.columns([0.74, 0.26], vertical_alignment="center")
-        with top_left:
-            st.markdown(f"### 📄 {filename}")
-            st.caption("Bản xem trước tài liệu Word (chưa tải)")
-        with top_right:
-            if _wide(st.button, "✕ Đóng", key="canvas_word_close_btn"):
-                st.session_state["word_canvas"] = None
+        c_info, c_fs, c_close = st.columns([0.66, 0.18, 0.16], vertical_alignment="center")
+        with c_info:
+            st.markdown(f"**Document Preview** · `{doc_state.get('filename')}`")
+        with c_fs:
+            fs_label = "⤢ Thu nhỏ" if is_fs else "⛶ Toàn màn hình"
+            if _wide(st.button, fs_label, key="doc_sidebar_toggle_fs"):
+                doc_state["fullscreen"] = not is_fs
+                st.session_state["doc_preview"] = doc_state
+                st.rerun()
+        with c_close:
+            if _wide(st.button, "✕ Đóng", key="doc_sidebar_close_btn"):
+                doc_state["open"] = False
+                doc_state["fullscreen"] = False
+                st.session_state["doc_preview"] = doc_state
                 st.rerun()
 
-        _wide(
-            st.download_button,
-            label=f"📥 Tải file Word ({filename})",
-            data=docx_bytes,
-            file_name=filename,
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            key="canvas_word_download_btn",
-            type="primary",
-        )
-
-        st.divider()
-        with st.container(height=620):
-            st.markdown(doc_content)
+        viewer_html = _build_a4_viewer_component_html(doc_state)
+        height_px = 860 if is_fs else 740
+        components.html(viewer_html, height=height_px, scrolling=True)
 
 
 # ----------------------------------------------------------------------
@@ -440,13 +859,24 @@ def _run_assistant_turn(
 ) -> None:
     temperature = float(st.session_state.get("temperature", 0.7))
     will_search = bool(raw_user_query) and _should_auto_search_web(raw_user_query)
-    is_word_request = wants_word_file(raw_user_query)
+    existing_doc_md = _get_latest_word_content_in_session(session)
+    is_word_request = wants_word_file(raw_user_query, has_active_doc=bool(existing_doc_md))
+    is_edit_doc = bool(is_word_request and existing_doc_md and is_word_edit_request(raw_user_query))
 
     prompt_for_model = effective_prompt
-    if is_word_request:
+    if is_edit_doc:
+        prompt_for_model = (
+            f"{existing_doc_md}\n\n"
+            "---\n"
+            f"Yêu cầu chỉnh sửa tài liệu Word hiện tại: {raw_user_query}\n"
+            "[Hệ thống: Hãy xuất lại TOÀN BỘ tài liệu Word hoàn chỉnh sau khi đã áp dụng chỉnh sửa "
+            "bằng Markdown rõ ràng (# tiêu đề, ## mục lớn, gạch đầu dòng, bảng biểu). "
+            "KHÔNG giải thích lan man và KHÔNG viết code Python tạo file.]"
+        )
+    elif is_word_request:
         prompt_for_model += (
-            "\n\n[Hệ thống: Ứng dụng đã hỗ trợ xuất trực tiếp file .docx cho người dùng. "
-            "Hãy viết thẳng nội dung tài liệu hoàn chỉnh bằng Markdown rõ ràng (# tiêu đề, ## mục lớn, gạch đầu dòng), "
+            "\n\n[Hệ thống: Ứng dụng đã hỗ trợ xuất trực tiếp file .docx và xem trước trang A4 cho người dùng. "
+            "Hãy viết thẳng nội dung tài liệu hoàn chỉnh bằng Markdown rõ ràng (# tiêu đề, ## mục lớn, gạch đầu dòng, bảng biểu), "
             "KHÔNG từ chối và KHÔNG viết code Python tạo file trừ khi người dùng hỏi cách lập trình.]"
         )
 
@@ -557,9 +987,12 @@ def _run_assistant_turn(
                     text += "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(links_md)
             reply = text
             if is_word_request:
-                _open_word_canvas(reply)
+                prev_doc = st.session_state.get("doc_preview") or {}
+                next_ver = int(prev_doc.get("version") or 0) + 1
+                synced = _sync_word_document(reply, version_num=next_ver)
+                action_txt = "Đã cập nhật bản chỉnh sửa" if is_edit_doc else "Đã tạo tài liệu Word"
                 body_ph.markdown(
-                    f"Đã tạo bản xem trước Word: **{_extract_doc_title(reply)}** (xem ở cột bên phải)."
+                    f"📄 {action_txt}: **{synced['title']}** (đã mở **Document Preview Sidebar**)."
                 )
             else:
                 body_ph.markdown(reply)
@@ -619,8 +1052,18 @@ if "last_error" not in st.session_state:
 if "flash_notes" not in st.session_state:
     st.session_state.flash_notes = []
 
-if "word_canvas" not in st.session_state:
-    st.session_state.word_canvas = None
+if "doc_preview" not in st.session_state:
+    st.session_state.doc_preview = {
+        "open": False,
+        "fullscreen": False,
+        "title": "",
+        "filename": "VTUS_AI_Document.docx",
+        "markdown": "",
+        "docx_bytes": b"",
+        "preview_html": "",
+        "engine": "mammoth",
+        "version": 0,
+    }
 
 current_session = next(
     (s for s in st.session_state.sessions if s["id"] == st.session_state.active_session_id),
@@ -632,7 +1075,7 @@ if current_session is None:
 
 
 # ----------------------------------------------------------------------
-# Sidebar
+# Sidebar (Phiên trò chuyện & cấu hình)
 # ----------------------------------------------------------------------
 with st.sidebar:
     st.title("⚡ VTUS AI")
@@ -686,7 +1129,8 @@ with st.sidebar:
             new_sess = _create_new_session_record()
             st.session_state.sessions.insert(0, new_sess)
             st.session_state.active_session_id = new_sess["id"]
-        st.session_state.word_canvas = None
+        st.session_state.doc_preview["open"] = False
+        st.session_state.doc_preview["fullscreen"] = False
         st.session_state.last_failed_prompt = None
         st.session_state.last_error = None
         st.session_state.visible_suggestions = _pick_suggestions(
@@ -711,7 +1155,8 @@ with st.sidebar:
             ):
                 if not is_active:
                     st.session_state.active_session_id = sess_id
-                    st.session_state.word_canvas = None
+                    st.session_state.doc_preview["open"] = False
+                    st.session_state.doc_preview["fullscreen"] = False
                     st.session_state.last_failed_prompt = None
                     st.session_state.last_error = None
                     st.rerun()
@@ -724,22 +1169,64 @@ with st.sidebar:
                 st.session_state.sessions = remaining
                 if st.session_state.active_session_id == sess_id:
                     st.session_state.active_session_id = st.session_state.sessions[0]["id"]
-                    st.session_state.word_canvas = None
+                    st.session_state.doc_preview["open"] = False
+                    st.session_state.doc_preview["fullscreen"] = False
                     st.session_state.last_error = None
                     st.session_state.last_failed_prompt = None
                 st.rerun()
 
 
 # ----------------------------------------------------------------------
-# Khu vực chính: Cột chat (trái) + Cột xem trước Word (phải, khi có)
+# Khu vực chính: Chat (trái) + Document Preview Sidebar (phải)
 # ----------------------------------------------------------------------
-has_canvas = bool(
-    isinstance(st.session_state.get("word_canvas"), dict)
-    and (st.session_state["word_canvas"].get("content") or "").strip()
-)
+doc_state = st.session_state.get("doc_preview") or {}
+sidebar_open = bool(doc_state.get("open") and (doc_state.get("markdown") or "").strip())
+sidebar_fs = bool(sidebar_open and doc_state.get("fullscreen"))
 
-if has_canvas:
-    chat_col, doc_col = st.columns([0.48, 0.52], gap="large")
+if sidebar_fs:
+    st.markdown(
+        """
+        <style>
+        [data-testid="stHorizontalBlock"] > [data-testid="column"]:first-child {
+            display: none !important;
+        }
+        [data-testid="stHorizontalBlock"] > [data-testid="column"]:last-child {
+            flex: 1 1 100% !important;
+            width: 100% !important;
+            max-width: 100% !important;
+        }
+        @media (max-width: 768px) {
+            [data-testid="stHorizontalBlock"] {
+                flex-direction: column !important;
+            }
+            [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+                width: 100% !important;
+                flex: 1 1 100% !important;
+            }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    chat_col, doc_col = st.columns([0.01, 0.99], gap="small")
+elif sidebar_open:
+    st.markdown(
+        """
+        <style>
+        @media (max-width: 768px) {
+            [data-testid="stHorizontalBlock"] {
+                flex-direction: column-reverse !important;
+            }
+            [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+                width: 100% !important;
+                flex: 1 1 100% !important;
+            }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    chat_col, doc_col = st.columns([0.44, 0.56], gap="large")
 else:
     chat_col = st.container()
     doc_col = None
@@ -877,4 +1364,4 @@ with chat_col:
 
 if doc_col is not None:
     with doc_col:
-        _render_right_word_column()
+        _render_document_preview_sidebar()
