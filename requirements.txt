@@ -1,8 +1,8 @@
 streamlit
 requests
 pandas
-python-docx
 pypdf
 duckduckgo-search
 httpx
 python-docx
+mammoth
