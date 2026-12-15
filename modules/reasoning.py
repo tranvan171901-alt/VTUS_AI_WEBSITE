@@ -42,7 +42,8 @@ _EXTENDED_WEB_RE = re.compile(
     r"so sánh|khác nhau|đánh giá|review|top \d+|tốt nhất|nên mua|cấu hình|thông số"
     r"|chứng khoán|cổ phiếu|vn-?index|crypto|bitcoin|eth|vàng|bất động sản"
     r"|ai là|là ai|ở đâu|khi nào|bao nhiêu|lịch sử|tiểu sử|luật|thông tư|nghị định"
-    r"|lỗi|fix|docs|documentation|phiên bản|release|changelog|benchmark|bảng giá",
+    r"|lỗi|fix|docs|documentation|phiên bản|release|changelog|benchmark|bảng giá"
+    r"|tra cứu|tìm kiếm trên mạng|search web|trên internet",
     re.IGNORECASE,
 )
 
@@ -162,13 +163,15 @@ def rewrite_search_queries(
 
 
 def _pick_distinct_council_models(primary_target: str) -> List[str]:
-    """Chọn 2 model mạnh từ 2 nhà cung cấp khác nhau (ưu tiên Groq 120B + Gemini + OpenRouter)."""
+    """Chọn 2 model mạnh từ 2 nhà cung cấp khác nhau (ưu tiên Groq 120B + Gemini + NVIDIA + OpenRouter)."""
     pool: List[str] = []
     norm = brain._normalize_model_target(primary_target)
     candidates = [
         norm if norm != brain.AUTO_MODEL_ID else f"groq:{brain.GROQ_MODEL_1}",
         f"gemini:{brain.GEMINI_MODEL_1}",
         f"groq:{brain.GROQ_MODEL_1}",
+        f"nvidia:{brain.NVIDIA_MODEL_2}",
+        f"nvidia:{brain.NVIDIA_MODEL_3}",
         f"openrouter:{brain.OPENROUTER_FREE_AUTO}",
         f"groq:{brain.GROQ_MODEL_2}",
     ]
@@ -191,6 +194,7 @@ def _pick_verifier_model(draft_model: str) -> str | None:
     preferred = [
         f"gemini:{brain.GEMINI_MODEL_1}",
         f"groq:{brain.GROQ_MODEL_1}",
+        f"nvidia:{brain.NVIDIA_MODEL_2}",
         f"openrouter:{brain.OPENROUTER_FREE_AUTO}",
     ]
     for c in preferred:
@@ -214,6 +218,8 @@ def run_reasoning_pipeline(
     search_mode: str = "auto",
     cross_verify: bool = False,
     stop_event: threading.Event | None = None,
+    is_word_mode: bool = False,
+    active_word_context: str = "",
 ) -> Iterator[Tuple[str, Any]]:
     """
     Điều phối pipeline Tìm kiếm + Suy luận của VTUS AI.
@@ -309,7 +315,17 @@ def run_reasoning_pipeline(
         if _stopped():
             return
 
+    base_inst = ""
+    if active_word_context and active_word_context.strip():
+        base_inst = (
+            "Người dùng đang mở một bản thảo tài liệu Word ở khung bên phải:\n"
+            f"```markdown\n{active_word_context.strip()[:12000]}\n```\n"
+            "Nếu người dùng yêu cầu sửa, bổ sung, viết lại hoặc định dạng tài liệu này, "
+            "hãy trả về TOÀN BỘ nội dung tài liệu Word hoàn chỉnh sau khi chỉnh sửa bằng Markdown chuẩn."
+        )
+
     system_prompt = brain.build_system_instruction(
+        base_instruction=base_inst,
         long_term_memory=long_term_memory,
         search_context=search_context,
         persona_instruction=persona_instruction,
@@ -361,6 +377,11 @@ def run_reasoning_pipeline(
                     f"[Phương án từ {brain.format_target_label(m)}]\n{txt}"
                     for m, txt in drafts.items()
                 )
+                word_extra = (
+                    "\n4. Vì đây là tài liệu Word, hãy giữ cấu trúc Markdown chuẩn (# Tiêu đề, ## Mục lớn, bảng biểu, gạch đầu dòng) hoàn chỉnh để xuất thẳng sang .docx, không thêm lời chào thừa."
+                    if is_word_mode
+                    else ""
+                )
                 synth_prompt = (
                     f"Câu hỏi gốc của người dùng:\n{effective_prompt}\n\n"
                     f"Dưới đây là {len(drafts)} phân tích độc lập từ các mô hình AI khác nhau:\n\n"
@@ -369,6 +390,7 @@ def run_reasoning_pipeline(
                     "1. Đối chiếu các phương án trên, loại bỏ sai sót/ảo giác (nếu có).\n"
                     "2. Tổng hợp thành MỘT câu trả lời hoàn chỉnh, chính xác nhất, mạch lạc nhất.\n"
                     "3. Nếu có điểm nào các mô hình khác nhau đáng chú ý, nêu ngắn gọn ở cuối để người dùng lưu ý."
+                    f"{word_extra}"
                 )
                 used_synth = selected_model
                 for kind, payload in brain.stream_reply_events(
@@ -383,6 +405,7 @@ def run_reasoning_pipeline(
                         return
                     if kind == "model":
                         used_synth = str(payload)
+                        yield ("model", brain.format_target_label(used_synth))
                     elif kind == "thought":
                         yield ("thought", payload)
                     elif kind == "text":
@@ -434,6 +457,11 @@ def run_reasoning_pipeline(
                 f"Bản nháp trả lời:\n{draft_text}\n\n"
                 "Hãy kiểm tra kỹ bản nháp trên về: tính logic, phép tính/mã nguồn, độ bám sát dữ liệu nguồn (nếu có), và phần bị thiếu/mơ hồ. "
                 "Sau đó viết lại câu trả lời CUỐI CÙNG hoàn chỉnh, chuẩn xác và tự nhiên nhất cho người dùng (không cần nhắc lại quy trình kiểm tra)."
+                + (
+                    " Giữ nguyên cấu trúc Markdown tài liệu Word chuẩn (# tiêu đề, ## mục, bảng, danh sách) để xuất file .docx."
+                    if is_word_mode
+                    else ""
+                )
             )
             used_verifier = verifier
             for kind, payload in brain.stream_reply_events(
@@ -448,6 +476,7 @@ def run_reasoning_pipeline(
                     return
                 if kind == "model":
                     used_verifier = str(payload)
+                    yield ("model", brain.format_target_label(used_verifier))
                 elif kind == "thought":
                     yield ("thought", payload)
                 elif kind == "text":
@@ -485,6 +514,7 @@ def run_reasoning_pipeline(
             return
         if kind == "model":
             used_model = str(payload)
+            yield ("model", brain.format_target_label(used_model))
         elif kind == "thought":
             yield ("thought", payload)
         elif kind == "text":
