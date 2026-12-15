@@ -340,4 +340,3 @@ def docx_bytes_to_preview_html(docx_bytes: bytes) -> dict[str, Any]:
         parts.append(f"<table>{''.join(t_rows)}</table>")
 
     return {"html": "\n".join(parts) or "<p>Tài liệu trống.</p>", "engine": "docx-fallback"}
-def docx_bytes_to_preview_html(docx_bytes: bytes)
