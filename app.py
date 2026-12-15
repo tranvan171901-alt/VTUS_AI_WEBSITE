@@ -14,6 +14,7 @@ import uuid
 import streamlit as st
 
 from modules import brain, storage
+from modules.word_exporter import markdown_to_docx_bytes, wants_word_file
 
 # --- Gắn ngữ cảnh Streamlit cho luồng nền (tùy phiên bản; thiếu thì bỏ qua) ---
 try:
@@ -23,7 +24,7 @@ except Exception:  # noqa: BLE001
     get_script_run_ctx = None  # type: ignore[assignment]
 
 # --- Module tìm kiếm web (tùy chọn) ------------------------------------------
-web_search = None  # luôn được gán, tránh lỗi "possibly unbound"
+web_search = None
 try:
     from modules import web_search  # type: ignore[no-redef]
 except Exception:
@@ -40,8 +41,7 @@ DATA_DIR = BASE_DIR / "data"
 SESSIONS_DIR = DATA_DIR / "sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
-# Hỗ trợ cả tài liệu lẫn hình ảnh (khớp với media_parts trong brain.py)
-ALLOWED_UPLOAD_TYPES = ["pdf", "docx", "doc", "csv", "xlsx", "xls", "txt", "png", "jpg", "jpeg", "webp"]
+ALLOWED_UPLOAD_TYPES = ["pdf", "docx", "doc", "csv", "xlsx", "xls", "txt"]
 HISTORY_LIMIT = 6          # số tin nhắn lịch sử gửi kèm mỗi lượt
 TIMER_TICK = 0.1           # giây: tần suất cập nhật đồng hồ khi AI đang suy nghĩ
 RENDER_INTERVAL = 0.05     # giây: tần suất vẽ lại chữ khi đang stream
@@ -68,7 +68,6 @@ ALL_SUGGESTIONS = [
     "Cập nhật thông tin mới nhất về chủ đề mình đang quan tâm",
 ]
 
-# Thu nhỏ nút gợi ý trên điện thoại để đỡ chiếm diện tích màn hình
 st.markdown(
     """
     <style>
@@ -92,9 +91,6 @@ st.markdown(
 )
 
 
-# ----------------------------------------------------------------------
-# Tương thích nhiều phiên bản Streamlit (use_container_width đã bị loại bỏ)
-# ----------------------------------------------------------------------
 def _st_version() -> tuple:
     parts = []
     for piece in str(getattr(st, "__version__", "0")).split(".")[:3]:
@@ -107,7 +103,6 @@ _NEW_WIDTH_API = _st_version() >= (1, 50, 0)
 
 
 def _wide(fn, *args, **kwargs):
-    """Gọi widget ở chế độ rộng hết cỡ, tự chọn tham số đúng theo phiên bản."""
     options = (
         ({"width": "stretch"}, {"use_container_width": True})
         if _NEW_WIDTH_API
@@ -122,7 +117,6 @@ def _wide(fn, *args, **kwargs):
 
 
 def _clean_model_label(label: str) -> str:
-    """Làm gọn tên model, bỏ dấu thanh dọc hoặc ký tự ngăn cách dư thừa."""
     cleaned = label.replace("|", " ").replace("·", " ")
     return " ".join(cleaned.split())
 
@@ -131,7 +125,7 @@ def _get_clean_model_options() -> dict[str, str]:
     raw_options = getattr(
         brain,
         "MODEL_OPTIONS",
-        {"Gemini 2.5 Flash": "gemini:gemini-2.5-flash"},
+        {"Groq 20B (Fast)": "groq:openai/gpt-oss-20b"},
     )
     return {_clean_model_label(k): v for k, v in raw_options.items()}
 
@@ -191,7 +185,6 @@ def _load_all_sessions() -> list[dict]:
 
 
 def _ensure_startup_empty_session(sessions: list[dict]) -> tuple[list[dict], str]:
-    """Khi mở tab mới: dùng lại phiên trống sẵn có (không tạo trùng), hoặc tạo mới nếu chưa có."""
     for s in sessions:
         if not s.get("messages"):
             return sessions, s["id"]
@@ -225,7 +218,6 @@ def _make_session_title(first_user_msg: str) -> str:
 
 
 def _history_before_last_user(messages: list[dict]) -> list[dict]:
-    """Lịch sử gửi cho model = các tin nhắn đứng trước tin nhắn user cuối cùng."""
     for i in range(len(messages) - 1, -1, -1):
         if messages[i].get("role") == "user":
             return messages[:i][-HISTORY_LIMIT:]
@@ -279,7 +271,6 @@ def _should_auto_search_web(query: str) -> bool:
 
 
 def _run_web_search(query: str) -> tuple[str, list[dict[str, str]], str]:
-    """Trả về (context_text, danh_sách_nguồn, ghi_chú_trạng_thái)."""
     try:
         if web_search is not None:
             fn = getattr(web_search, "search_web", None) or getattr(web_search, "search", None)
@@ -303,7 +294,10 @@ def _run_web_search(query: str) -> tuple[str, list[dict[str, str]], str]:
 
         brain_fn = getattr(brain, "web_search", None)
         if callable(brain_fn):
-            raw = str(brain_fn(query) or "").strip()
+            raw_res = brain_fn(query)
+            if isinstance(raw_res, tuple):
+                raw_res = raw_res[0]
+            raw = str(raw_res or "").strip()
             if raw:
                 return raw, [], "Đã lấy dữ liệu từ Internet"
         return "", [], "Chưa bật module tìm kiếm Internet"
@@ -312,31 +306,36 @@ def _run_web_search(query: str) -> tuple[str, list[dict[str, str]], str]:
 
 
 # ----------------------------------------------------------------------
-# Chuẩn bị prompt (hỗ trợ cả bản build_enriched_prompt trả 2 hoặc 3 giá trị)
+# Chuẩn bị prompt
 # ----------------------------------------------------------------------
-def _prepare_prompt(
-    user_prompt: str, doc_files: list | None = None
-) -> tuple[str, str | None, list[dict[str, Any]]]:
-    clean_q = (user_prompt or "").strip() or "Hãy phân tích nội dung tệp/ảnh được đính kèm."
+def _prepare_prompt(user_prompt: str, doc_files: list | None = None) -> tuple[str, str | None]:
+    clean_q = (user_prompt or "").strip() or "Hãy tóm tắt nội dung tệp được đính kèm."
     docs = [f for f in (doc_files or []) if f is not None]
     if not docs:
-        return clean_q, None, []
+        return clean_q, None
     res = brain.build_enriched_prompt(clean_q, docs)
     if isinstance(res, tuple):
-        if len(res) == 3:
-            return res[0], res[1], list(res[2] or [])
-        if len(res) == 2:
-            return res[0], res[1], []
-    return str(res), None, []
+        return str(res[0] or clean_q), (str(res[1]) if res[1] else None)
+    return str(res or clean_q), None
 
 
-def _render_message_content(msg: dict) -> None:
+def _render_message_content(msg: dict, msg_key: str = "") -> None:
     if msg.get("web_note"):
         st.caption(f"🌐 {msg['web_note']}")
     content = msg.get("content") or ""
     if content:
         st.markdown(content)
     if msg.get("role") == "assistant":
+        if msg.get("is_word") and content.strip():
+            docx_bytes = markdown_to_docx_bytes(content)
+            st.download_button(
+                label="📥 Tải file Word (.docx)",
+                data=docx_bytes,
+                file_name="VTUS_AI_Document.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                key=f"dl_word_{msg_key or abs(hash(content))}",
+                type="primary",
+            )
         total = msg.get("elapsed")
         first = msg.get("first_token")
         if isinstance(total, (int, float)):
@@ -382,10 +381,18 @@ def _run_assistant_turn(
     selected_model: str,
     long_term_memory: str,
     history_slice: list[dict],
-    media_parts: list[dict[str, Any]] | None = None,
 ) -> None:
     temperature = float(st.session_state.get("temperature", 0.7))
     will_search = bool(raw_user_query) and _should_auto_search_web(raw_user_query)
+    is_word_request = wants_word_file(raw_user_query)
+
+    prompt_for_model = effective_prompt
+    if is_word_request:
+        prompt_for_model += (
+            "\n\n[Hệ thống: Ứng dụng đã hỗ trợ xuất trực tiếp file .docx cho người dùng. "
+            "Hãy viết thẳng nội dung tài liệu hoàn chỉnh bằng Markdown rõ ràng (# tiêu đề, ## mục lớn, gạch đầu dòng), "
+            "KHÔNG từ chối và KHÔNG viết code Python tạo file trừ khi người dùng hỏi cách lập trình.]"
+        )
 
     def _work(q: queue.Queue, stop: threading.Event) -> None:
         search_context = ""
@@ -402,24 +409,13 @@ def _run_assistant_turn(
             long_term_memory=long_term_memory,
             search_context=search_context,
         )
-        try:
-            stream = brain.stream_reply(
-                prompt=effective_prompt,
-                history=history_slice,
-                model_name=selected_model,
-                system_instruction=system_prompt,
-                temperature=temperature,
-                media_parts=media_parts or None,
-                use_grounding=will_search,
-            )
-        except TypeError:
-            stream = brain.stream_reply(
-                prompt=effective_prompt,
-                history=history_slice,
-                model_name=selected_model,
-                system_instruction=system_prompt,
-                temperature=temperature,
-            )
+        stream = brain.stream_reply(
+            prompt=prompt_for_model,
+            history=history_slice,
+            model_name=selected_model,
+            system_instruction=system_prompt,
+            temperature=temperature,
+        )
         try:
             for chunk in stream:
                 if stop.is_set():
@@ -439,9 +435,9 @@ def _run_assistant_turn(
     web_note_text = ""
 
     with st.chat_message("assistant"):
-        note_ph = st.empty()     # hiện ngay trạng thái tìm kiếm Internet
-        status_ph = st.empty()   # dòng "⏳ Đang suy nghĩ... 3.2s"
-        body_ph = st.empty()     # nội dung trả lời
+        note_ph = st.empty()
+        status_ph = st.empty()
+        body_ph = st.empty()
         stage = "Đang tra cứu Internet" if will_search else "Đang suy nghĩ"
         started = time.monotonic()
         status_ph.markdown(_thinking_label(stage, 0.0))
@@ -460,7 +456,7 @@ def _run_assistant_turn(
                 if kind == "chunk":
                     if first_token is None:
                         first_token = time.monotonic() - started
-                        status_ph.empty()  # có câu trả lời -> dừng đếm
+                        status_ph.empty()
                     text += value
                     now = time.monotonic()
                     if now - last_draw >= RENDER_INTERVAL:
@@ -481,7 +477,7 @@ def _run_assistant_turn(
                 elif kind == "end":
                     break
         finally:
-            stop.set()  # nếu trang bị rerun giữa chừng, luồng nền tự dừng
+            stop.set()
 
         elapsed = time.monotonic() - started
         status_ph.empty()
@@ -505,7 +501,7 @@ def _run_assistant_turn(
                     text += "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(links_md)
             reply = text
             body_ph.markdown(reply)
-            if worker_error is not None:  # giữ lại phần đã nhận được thay vì mất sạch
+            if worker_error is not None:
                 note = f"Phản hồi bị ngắt giữa chừng: {worker_error}"
                 st.warning(note)
                 st.session_state.flash_notes.append(f"⚠️ {note}")
@@ -516,6 +512,8 @@ def _run_assistant_turn(
             record["first_token"] = round(first_token, 1)
         if web_note_text:
             record["web_note"] = web_note_text
+        if is_word_request:
+            record["is_word"] = True
         session["messages"].append(record)
         session["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_session_record(session)
@@ -669,11 +667,10 @@ with st.sidebar:
 # ----------------------------------------------------------------------
 st.header(current_session["title"] if current_session["messages"] else "VTUS AI")
 
-for msg in current_session["messages"]:
+for idx_msg, msg in enumerate(current_session["messages"]):
     with st.chat_message(msg["role"]):
-        _render_message_content(msg)
+        _render_message_content(msg, msg_key=f"{current_session['id']}_{idx_msg}")
 
-# ghi chú của lượt trước (đã đọc tệp, cảnh báo...)
 if st.session_state.flash_notes:
     for note in st.session_state.flash_notes:
         st.caption(note)
@@ -734,7 +731,7 @@ if not current_session["messages"]:
 # --- Ô nhập chat -------------------------------------------------------
 try:
     raw_chat_input = st.chat_input(
-        "Nhập câu hỏi hoặc đính kèm tài liệu/ảnh (PDF, Word, Excel, CSV, TXT, PNG, JPG) cho VTUS AI...",
+        "Nhập câu hỏi hoặc đính kèm tài liệu (PDF, Word, Excel, CSV, TXT) cho VTUS AI...",
         accept_file="multiple",
         file_type=ALLOWED_UPLOAD_TYPES,
     )
@@ -753,7 +750,6 @@ if raw_chat_input is not None:
 popped_suggestion = st.session_state.pop("pending_prompt", None) or ""
 user_prompt = typed_prompt or popped_suggestion
 
-# CHỈ gửi khi người dùng thật sự gửi (nhập chữ / chọn gợi ý / đính kèm tài liệu).
 if user_prompt or attached_docs:
     st.session_state.pending_prompt = None
     st.session_state.last_failed_prompt = None
@@ -778,15 +774,14 @@ if user_prompt or attached_docs:
     current_session["updated_at"] = datetime.now().isoformat(timespec="seconds")
     _save_session_record(current_session)
 
-    # hiện tin nhắn của người dùng NGAY, rồi mới đọc tài liệu / gọi model
     with st.chat_message("user"):
         _render_message_content(user_msg_record)
 
     if attached_docs:
-        with st.spinner("Đang đọc tài liệu/hình ảnh..."):
-            effective_prompt, file_status, media_parts = _prepare_prompt(base_query, attached_docs)
+        with st.spinner("Đang đọc tài liệu..."):
+            effective_prompt, file_status = _prepare_prompt(base_query, attached_docs)
     else:
-        effective_prompt, file_status, media_parts = _prepare_prompt(base_query, None)
+        effective_prompt, file_status = _prepare_prompt(base_query, None)
     if file_status:
         st.session_state.flash_notes.append(f"📎 {file_status}")
 
@@ -797,6 +792,5 @@ if user_prompt or attached_docs:
         selected_model=selected_model,
         long_term_memory=st.session_state.long_term_memory,
         history_slice=_history_before_last_user(current_session["messages"]),
-        media_parts=media_parts,
     )
-    st.rerun()  # cập nhật tiêu đề/số tin nhắn ở sidebar và hiện lỗi (nếu có) cùng nút "Thử lại"
+    st.rerun()
