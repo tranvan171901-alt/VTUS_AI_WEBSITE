@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-import html
 import json
 from pathlib import Path
 import queue
@@ -86,94 +85,6 @@ st.markdown(
             padding-right: 0.16rem !important;
         }
     }
-    .vtus-doc-toolbar {
-        background: #2b2d31;
-        border: 1px solid #3f4248;
-        border-radius: 10px 10px 0 0;
-        padding: 10px 16px;
-        color: #f3f4f6;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        font-size: 0.92rem;
-    }
-    .vtus-doc-subbar {
-        background: #232529;
-        border-left: 1px solid #3f4248;
-        border-right: 1px solid #3f4248;
-        padding: 6px 16px;
-        color: #cbd5e1;
-        font-size: 0.82rem;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-    }
-    .vtus-doc-desk {
-        background: #1c1e22;
-        border: 1px solid #3f4248;
-        border-top: none;
-        border-radius: 0 0 10px 10px;
-        padding: 20px;
-        max-height: 76vh;
-        overflow-y: auto;
-    }
-    .vtus-doc-page {
-        background: #ffffff;
-        color: #1f2937;
-        border-radius: 4px;
-        padding: 36px 40px;
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
-        font-family: "Times New Roman", Georgia, serif;
-        font-size: 15px;
-        line-height: 1.65;
-    }
-    .vtus-doc-page h1 {
-        color: #0f172a;
-        font-size: 1.45rem;
-        margin: 0 0 12px 0;
-        border-bottom: 1.5px solid #cbd5e1;
-        padding-bottom: 6px;
-    }
-    .vtus-doc-page h2 {
-        color: #1e3a8a;
-        font-size: 1.18rem;
-        margin: 20px 0 8px 0;
-    }
-    .vtus-doc-page h3 {
-        color: #1e293b;
-        font-size: 1.04rem;
-        margin: 14px 0 6px 0;
-    }
-    .vtus-doc-page p, .vtus-doc-page li {
-        color: #1f2937;
-        margin: 4px 0;
-    }
-    .vtus-doc-page ul, .vtus-doc-page ol {
-        padding-left: 22px;
-        margin: 6px 0 12px 0;
-    }
-    .vtus-doc-page table {
-        width: 100%;
-        border-collapse: collapse;
-        margin: 12px 0 16px 0;
-        font-size: 0.92rem;
-    }
-    .vtus-doc-page th, .vtus-doc-page td {
-        border: 1px solid #94a3b8;
-        padding: 7px 10px;
-        text-align: left;
-        color: #111827;
-    }
-    .vtus-doc-page th {
-        background: #f1f5f9;
-        font-weight: 700;
-    }
-    .vtus-doc-page mark.vtus-hl {
-        background: #fef08a;
-        color: #111827;
-        padding: 1px 4px;
-        border-radius: 2px;
-    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -220,14 +131,14 @@ def _get_clean_model_options() -> dict[str, str]:
 
 
 # ----------------------------------------------------------------------
-# Phiên trò chuyện & Trang tài liệu Word bên phải
+# Phiên trò chuyện & Cột xem trước Word bên phải
 # ----------------------------------------------------------------------
 def _extract_doc_title(content: str) -> str:
     for line in (content or "").splitlines():
         cleaned = re.sub(r"^#+\s*", "", line).replace("**", "").strip()
         if cleaned:
             return cleaned[:75]
-    return "Tai_lieu_VTUS_AI.docx"
+    return "Tài liệu Word"
 
 
 def _make_docx_filename(title: str) -> str:
@@ -242,99 +153,6 @@ def _open_word_canvas(content: str) -> None:
         "filename": _make_docx_filename(title),
         "content": content,
     }
-
-
-def _format_inline_html(raw_text: str) -> str:
-    escaped = html.escape(raw_text or "")
-    escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
-    escaped = re.sub(r"\*(.+?)\*", r"<em>\1</em>", escaped)
-    escaped = re.sub(r"\[([^\]]{1,60})\]", r'<mark class="vtus-hl">[\1]</mark>', escaped)
-    return escaped
-
-
-def _markdown_to_word_page_html(md_text: str) -> str:
-    lines = (md_text or "").splitlines()
-    out: list[str] = []
-    in_ul = False
-    in_ol = False
-    table_rows: list[list[str]] = []
-
-    def _flush_lists() -> None:
-        nonlocal in_ul, in_ol
-        if in_ul:
-            out.append("</ul>")
-            in_ul = False
-        if in_ol:
-            out.append("</ol>")
-            in_ol = False
-
-    def _flush_table() -> None:
-        nonlocal table_rows
-        if not table_rows:
-            return
-        _flush_lists()
-        out.append("<table>")
-        for idx, cells in enumerate(table_rows):
-            tag = "th" if idx == 0 else "td"
-            row_html = "".join(f"<{tag}>{_format_inline_html(c)}</{tag}>" for c in cells)
-            out.append(f"<tr>{row_html}</tr>")
-        out.append("</table>")
-        table_rows = []
-
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            _flush_table()
-            _flush_lists()
-            continue
-
-        if line.startswith("|") and line.endswith("|"):
-            inner = line[1:-1].strip()
-            cells = [c.strip() for c in inner.split("|")]
-            if all(re.fullmatch(r"[:\-\s]+", c or "") for c in cells):
-                continue
-            table_rows.append(cells)
-            continue
-
-        _flush_table()
-
-        if line.startswith("### "):
-            _flush_lists()
-            out.append(f"<h3>{_format_inline_html(line[4:])}</h3>")
-        elif line.startswith("## "):
-            _flush_lists()
-            out.append(f"<h2>{_format_inline_html(line[3:])}</h2>")
-        elif line.startswith("# "):
-            _flush_lists()
-            out.append(f"<h1>{_format_inline_html(line[2:])}</h1>")
-        elif re.match(r"^[-*•]\s+", line):
-            if in_ol:
-                out.append("</ol>")
-                in_ol = False
-            if not in_ul:
-                out.append("<ul>")
-                in_ul = True
-            item_text = re.sub(r"^[-*•]\s+", "", line)
-            out.append(f"<li>{_format_inline_html(item_text)}</li>")
-        elif re.match(r"^\d+\.\s+", line):
-            if in_ul:
-                out.append("</ul>")
-                in_ul = False
-            if not in_ol:
-                out.append("<ol>")
-                in_ol = True
-            item_text = re.sub(r"^\d+\.\s+", "", line)
-            out.append(f"<li>{_format_inline_html(item_text)}</li>")
-        elif line == "---":
-            _flush_lists()
-            out.append("<hr style='border:none;border-top:1px solid #cbd5e1;margin:14px 0;'>")
-        else:
-            _flush_lists()
-            out.append(f"<p>{_format_inline_html(line)}</p>")
-
-    _flush_table()
-    _flush_lists()
-    return "\n".join(out) if out else "<p>Nội dung tài liệu trống.</p>"
 
 
 def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[str]:
@@ -531,7 +349,7 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
 
     if is_word_msg:
         doc_title = _extract_doc_title(content)
-        st.markdown(f"Tôi đã soạn xong bản tài liệu Word: **{doc_title}**.")
+        st.markdown(f"Đã tạo bản xem trước Word: **{doc_title}**.")
         if st.button("📄 Xem trang Word", key=f"open_word_{msg_key or abs(hash(content))}"):
             _open_word_canvas(content)
             st.rerun()
@@ -557,48 +375,30 @@ def _render_right_word_column() -> None:
     filename = canvas.get("filename") or _make_docx_filename(doc_title)
     doc_content = canvas["content"]
     docx_bytes = markdown_to_docx_bytes(doc_content)
-    page_html = _markdown_to_word_page_html(doc_content)
 
-    st.markdown(
-        f"""
-        <div class="vtus-doc-toolbar">
-            <span>📄 <strong>{html.escape(filename)}</strong></span>
-            <span style="color:#9ca3af;font-size:0.8rem;">Bản xem trước (chưa tải)</span>
-        </div>
-        <div class="vtus-doc-subbar">
-            <span><strong>Word</strong> · Chế độ xem trang tài liệu</span>
-            <span>{html.escape(doc_title[:48])}</span>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    with st.container(border=True):
+        top_left, top_right = st.columns([0.74, 0.26], vertical_alignment="center")
+        with top_left:
+            st.markdown(f"### 📄 {filename}")
+            st.caption("Bản xem trước tài liệu Word (chưa tải)")
+        with top_right:
+            if _wide(st.button, "✕ Đóng", key="canvas_word_close_btn"):
+                st.session_state["word_canvas"] = None
+                st.rerun()
 
-    act_dl, act_close = st.columns([0.78, 0.22])
-    with act_dl:
         _wide(
             st.download_button,
-            label=f"📥 Tải xuống {filename}",
+            label=f"📥 Tải file Word ({filename})",
             data=docx_bytes,
             file_name=filename,
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             key="canvas_word_download_btn",
             type="primary",
         )
-    with act_close:
-        if _wide(st.button, "✕ Đóng", key="canvas_word_close_btn"):
-            st.session_state["word_canvas"] = None
-            st.rerun()
 
-    st.markdown(
-        f"""
-        <div class="vtus-doc-desk">
-            <div class="vtus-doc-page">
-                {page_html}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+        st.divider()
+        with st.container(height=620):
+            st.markdown(doc_content)
 
 
 # ----------------------------------------------------------------------
@@ -759,7 +559,7 @@ def _run_assistant_turn(
             if is_word_request:
                 _open_word_canvas(reply)
                 body_ph.markdown(
-                    f"Tôi đã soạn xong bản tài liệu Word: **{_extract_doc_title(reply)}** (mở ở trang bên phải)."
+                    f"Đã tạo bản xem trước Word: **{_extract_doc_title(reply)}** (xem ở cột bên phải)."
                 )
             else:
                 body_ph.markdown(reply)
@@ -931,7 +731,7 @@ with st.sidebar:
 
 
 # ----------------------------------------------------------------------
-# Khu vực chính: Cột chat (trái) + Trang tài liệu Word nền trắng (phải)
+# Khu vực chính: Cột chat (trái) + Cột xem trước Word (phải, khi có)
 # ----------------------------------------------------------------------
 has_canvas = bool(
     isinstance(st.session_state.get("word_canvas"), dict)
@@ -939,7 +739,7 @@ has_canvas = bool(
 )
 
 if has_canvas:
-    chat_col, doc_col = st.columns([0.42, 0.58], gap="large")
+    chat_col, doc_col = st.columns([0.48, 0.52], gap="large")
 else:
     chat_col = st.container()
     doc_col = None
