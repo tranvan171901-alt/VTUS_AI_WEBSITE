@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# modules/brain.py (Bản web - Gemini Google Search Grounding + Tavily VN tối ưu)
+# modules/brain.py - Bản web đa nhà cung cấp (Groq, NVIDIA NIM, Gemini, OpenRouter)
 import base64
 from datetime import datetime
 import json
@@ -30,12 +30,36 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("brain")
 
+_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 try:
     from dotenv import load_dotenv
-    _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
     load_dotenv(dotenv_path=_ENV_PATH, override=False)
 except ImportError:
     pass
+
+
+def _parse_dotenv_file(env_path: Path) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    if not env_path.is_file():
+        return parsed
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            k = key.strip()
+            v = val.strip()
+            if len(v) >= 2 and ((v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'"))):
+                v = v[1:-1]
+            if k:
+                parsed[k] = v
+    except Exception:
+        pass
+    return parsed
+
+
+_LOCAL_ENV: Dict[str, str] = _parse_dotenv_file(_ENV_PATH)
 
 try:
     from modules.doc_reader import extract_text_from_uploaded_file
@@ -54,6 +78,8 @@ def _get_secret(key: str, default: str = "") -> str:
             return str(st.secrets[key]).strip()
     except Exception:
         pass
+    if key in _LOCAL_ENV and _LOCAL_ENV[key].strip():
+        return _LOCAL_ENV[key].strip()
     return default
 
 
@@ -91,12 +117,12 @@ def _get_gemini_keys() -> List[str]:
 
 
 # ----------------------------------------------------------------------
-# Cấu hình API Keys & Model mặc định hợp lệ trên gói miễn phí
+# Cấu hình API Keys & Model miễn phí (Groq, NVIDIA NIM, Gemini, OpenRouter)
 # ----------------------------------------------------------------------
 GROQ_API_KEY = _get_secret("GROQ_API_KEY")
+NVIDIA_API_KEY = _get_secret("NVIDIA_API_KEY")
 GEMINI_API_KEYS: List[str] = _get_gemini_keys()
 GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
-NVIDIA_API_KEY = _get_secret("NVIDIA_API_KEY")
 OPENROUTER_API_KEY = _get_secret("OPENROUTER_API_KEY")
 TAVILY_API_KEY = _get_secret("TAVILY_API_KEY")
 SEARCH_API_KEY = TAVILY_API_KEY or _get_secret("SERPAPI_KEY")
@@ -113,32 +139,35 @@ OPENROUTER_GEMMA_FREE = _get_secret("OPENROUTER_GEMMA_FREE") or _get_secret(
 )
 
 MAX_HISTORY_TURNS = _num("MAX_HISTORY_TURNS", 16)
-MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 6000)
-MAX_OUTPUT_TOKENS = _num("MAX_OUTPUT_TOKENS", 4096)
-REQUEST_TIMEOUT = _num("LLM_TIMEOUT_SECONDS", 45.0, float)
-SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 8.0, float)
+MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 12000)
+MAX_OUTPUT_TOKENS = _num("MAX_OUTPUT_TOKENS", 8192)
+REQUEST_TIMEOUT = _num("LLM_TIMEOUT_SECONDS", 60.0, float)
+SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 10.0, float)
 MAX_DOC_CHARS = _num("MAX_DOC_CHARS", 60000)
 WEB_SEARCH_MODE = _get_secret("WEB_SEARCH_MODE", "auto").lower()
 ALLOW_CROSS_PROVIDER_FALLBACK = _bool("ALLOW_CROSS_PROVIDER_FALLBACK", True)
 PREFER_GEMINI_GOOGLE_SEARCH = _bool("PREFER_GEMINI_GOOGLE_SEARCH", True)
-GROQ_REASONING_EFFORT = _get_secret("GROQ_REASONING_EFFORT", "").lower()
+GROQ_REASONING_EFFORT = _get_secret("GROQ_REASONING_EFFORT", "medium").lower()
+
+AUTO_MODEL_ID = "auto:smart"
 
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 _DOC_BLOCK_HEADER = "Dựa vào nội dung tệp dưới đây để trả lời:\n\n"
 _DOC_QUESTION_SEP = "\n\n=== CÂU HỎI ===\n"
 
 MODEL_OPTIONS: Dict[str, str] = {
-    "Groq 20B (Fast)": f"groq:{GROQ_MODEL_2}",
-    "NV Nemotron 30B (Fast)": f"nvidia:{NVIDIA_MODEL_1}",
-    "Gemini 2.5 Flash (Google Search)": f"gemini:{GEMINI_MODEL_1}",
-    "Groq 120B (Pro)": f"groq:{GROQ_MODEL_1}",
+    "Auto (Thông minh)": AUTO_MODEL_ID,
+    "Groq 20B (Nhanh)": f"groq:{GROQ_MODEL_2}",
+    "NV Nemotron 30B (Nhanh)": f"nvidia:{NVIDIA_MODEL_1}",
+    "Gemini 2.5 Flash (Search & Ảnh)": f"gemini:{GEMINI_MODEL_1}",
+    "Groq 120B (Suy luận mạnh)": f"groq:{GROQ_MODEL_1}",
     "NV Llama 3.3 70B": f"nvidia:{NVIDIA_MODEL_2}",
     "NV DeepSeek Distill 32B": f"nvidia:{NVIDIA_MODEL_3}",
     "OR Auto Free": f"openrouter:{OPENROUTER_FREE_AUTO}",
-    "OR Gemma Free": f"openrouter:{OPENROUTER_GEMMA_FREE}",
+    "OR Gemma 27B Free": f"openrouter:{OPENROUTER_GEMMA_FREE}",
 }
 
-DEFAULT_MODEL = next(iter(MODEL_OPTIONS.values()))
+DEFAULT_MODEL = AUTO_MODEL_ID
 
 _PRIORITY_ORDER: tuple[str, ...] = (
     f"groq:{GROQ_MODEL_2}",
@@ -153,8 +182,9 @@ _PRIORITY_ORDER: tuple[str, ...] = (
 
 FALLBACK_ORDER: Dict[str, tuple[str, ...]] = {
     target: tuple(m for m in _PRIORITY_ORDER if m != target)
-    for target in MODEL_OPTIONS.values()
+    for target in _PRIORITY_ORDER
 }
+FALLBACK_ORDER[AUTO_MODEL_ID] = _PRIORITY_ORDER
 
 _HTTP: Any = None
 
@@ -294,27 +324,49 @@ def build_system_instruction(
     base_instruction: str = "",
     long_term_memory: str = "",
     search_context: str = "",
+    persona_instruction: str = "",
+    reasoning_mode: str = "balanced",
+    doc_context: str = "",
 ) -> str:
-    parts: List[str] = []
+    parts: List[str] = [
+        "Bạn là VTUS AI — trợ lý AI cá nhân thông minh, trung thực, sắc bén trong suy luận và tra cứu thông tin."
+    ]
     if base_instruction.strip():
         parts.append(base_instruction.strip())
+    if persona_instruction.strip():
+        parts.append(f"Vai trò & phong cách ưu tiên:\n{persona_instruction.strip()}")
     if long_term_memory and long_term_memory.strip():
         parts.append(
-            "Quy tắc & sở thích dài hạn của người dùng (luôn ưu tiên tuân thủ):\n"
+            "Hồ sơ & trí nhớ dài hạn của người dùng (luôn ưu tiên tuân thủ):\n"
             f"{long_term_memory.strip()}"
+        )
+    if doc_context and doc_context.strip():
+        parts.append(
+            "Ngữ cảnh trích xuất từ tài liệu trong phiên trò chuyện:\n"
+            f"{doc_context.strip()}\n"
+            "Nguyên tắc tài liệu: Chỉ khẳng định thông tin có thật trong tài liệu; nếu thiếu dữ liệu, nói rõ phần nào không có."
         )
     if search_context and search_context.strip():
         parts.append(
             f"{_SEARCH_HEADER}\n"
             f"{search_context.strip()}\n"
-            "Nguyên tắc: Trình bày trực tiếp số liệu và thông tin tìm được từ dữ liệu ở trên kèm ngày/nguồn "
-            "của bài viết nếu có, ghi kèm đúng URL nếu có trong kết quả, tuyệt đối không tự bịa URL."
+            "Nguyên tắc tra cứu: Ưu tiên tổng hợp chính xác số liệu, mốc thời gian và dẫn chứng từ các nguồn ở trên "
+            "(trích dẫn dạng [1], [2] tương ứng [Nguồn 1], [Nguồn 2] nếu hữu ích). "
+            "Tuyệt đối không tự bịa URL, số liệu hoặc sự kiện ngoài nguồn khi chưa xác minh."
         )
+    if reasoning_mode == "deep":
+        parts.append(
+            "Chế độ Suy luận sâu: Phân tích bản chất vấn đề, tách các khía cạnh/ràng buộc, "
+            "tự kiểm tra các giả định và trường hợp biên trước khi kết luận. Trình bày cấu trúc rõ ràng, đi thẳng vào trọng tâm."
+        )
+    elif reasoning_mode == "fast":
+        parts.append("Chế độ Nhanh: Trả lời ngắn gọn, súc tích, đi thẳng vào kết quả chính.")
+
     if _STYLE_MARK not in base_instruction:
         parts.append(
-            f"{_STYLE_MARK} Tự nhiên, mạch lạc, đúng trọng tâm bằng tiếng Việt (trừ khi được yêu cầu khác). "
+            f"{_STYLE_MARK} Tự nhiên, mạch lạc, logic bằng tiếng Việt (trừ khi được yêu cầu ngôn ngữ khác). "
             "Khi viết mã nguồn luôn đặt trong code block có tên ngôn ngữ. "
-            "Nếu không chắc chắn số liệu hoặc đường dẫn, hãy nói rõ giới hạn thay vì đoán."
+            "Nếu thông tin chưa chắc chắn hoặc thiếu dữ kiện, hãy nêu rõ giới hạn thay vì suy đoán."
         )
         parts.append(f"Ngày hiện tại: {datetime.now():%d/%m/%Y}.")
     return "\n\n".join(parts)
@@ -322,45 +374,11 @@ def build_system_instruction(
 
 _WEB_RE = re.compile(
     r"hôm nay|hiện (?:nay|tại|giờ)|mới nhất|gần đây|tin tức|tỷ giá|tỉ giá|giá bao nhiêu"
-    r"|giá vàng|giá xăng|thời tiết|năm nay|tuần này|tháng này|cập nhật|thông tư|nghị định"
-    r"|\b20\d{2}\b|latest|today|news|price|current|https?://",
+    r"|giá vàng|giá xăng|giá bitcoin|giá cổ phiếu|thời tiết|năm nay|tuần này|tháng này"
+    r"|cập nhật|thông tư|nghị định|luật|phiên bản mới|ra mắt|bảng xếp hạng|kết quả|lịch thi đấu"
+    r"|\b20\d{2}\b|latest|today|news|price|current|release|version|https?://",
     re.IGNORECASE,
 )
-
-_VI_DIACRITICS_RE = re.compile(
-    r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
-    re.IGNORECASE,
-)
-
-_VN_TRUSTED_DOMAINS: List[str] = [
-    "vnexpress.net",
-    "tuoitre.vn",
-    "thanhnien.vn",
-    "dantri.com.vn",
-    "vietnamnet.vn",
-    "laodong.vn",
-    "nld.com.vn",
-    "baochinhphu.vn",
-    "vtv.vn",
-    "vov.vn",
-    "cafef.vn",
-    "vneconomy.vn",
-    "petrolimex.com.vn",
-    "pvoil.com.vn",
-    "sjc.com.vn",
-    "thuvienphapluat.vn",
-    "vi.wikipedia.org",
-]
-
-_EXCLUDED_SOCIAL_DOMAINS: List[str] = [
-    "instagram.com",
-    "facebook.com",
-    "tiktok.com",
-    "threads.net",
-    "youtube.com",
-    "x.com",
-    "twitter.com",
-]
 
 
 def needs_web(prompt: str) -> bool:
@@ -369,124 +387,27 @@ def needs_web(prompt: str) -> bool:
         return False
     if mode == "always":
         return True
-    return len(prompt or "") <= 500 and bool(_WEB_RE.search(prompt or ""))
+    return len(prompt or "") <= 600 and bool(_WEB_RE.search(prompt or ""))
 
 
 _needs_web = needs_web
 
 
-def _is_vietnamese_query(query: str) -> bool:
-    lower = (query or "").lower()
-    return bool(_VI_DIACRITICS_RE.search(lower)) or any(
-        w in lower for w in ("viet nam", "vietnam", "gia xang", "gia vang", "ty gia", "hom nay")
-    )
-
-
-def _prepare_search_query(query: str) -> str:
-    q = re.sub(r"\s+", " ", (query or "")).strip(" \t\r\n?!.")
-    lower = q.lower()
-    has_vn_hint = any(
-        k in lower for k in ("việt nam", "viet nam", "vietnam", "tp.hcm", "hà nội", "sjc", "pvoil", "petrolimex")
-    )
-    if _is_vietnamese_query(q) and not has_vn_hint and len(q) <= 120:
-        q = f"{q} Việt Nam"
-    return q
-
-
-def _call_tavily_once(api_key: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    resp = _post_json(
-        "https://api.tavily.com/search",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        payload=payload,
-        stream=False,
-        timeout=SEARCH_TIMEOUT,
-    )
-    if resp.status_code >= 400:
-        log.warning("Tavily HTTP %s: %s", resp.status_code, resp.text[:200])
-        return {}
-    return resp.json() or {}
-
-
-def _tavily_search_direct(query: str, max_results: int = 4) -> Tuple[str, List[str]]:
-    api_key = _get_secret("TAVILY_API_KEY", TAVILY_API_KEY)
-    if not api_key:
-        return "", []
-    try:
-        search_q = _prepare_search_query(query)
-        is_vn = _is_vietnamese_query(query)
-
-        data: Dict[str, Any] = {}
-        if is_vn:
-            data = _call_tavily_once(
-                api_key,
-                {
-                    "query": search_q,
-                    "topic": "general",
-                    "max_results": max_results,
-                    "search_depth": "basic",
-                    "include_answer": True,
-                    "include_domains": _VN_TRUSTED_DOMAINS,
-                },
-            )
-
-        if not (data.get("results") or data.get("answer")):
-            data = _call_tavily_once(
-                api_key,
-                {
-                    "query": search_q,
-                    "topic": "general",
-                    "max_results": max_results,
-                    "search_depth": "basic",
-                    "include_answer": True,
-                    "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS,
-                },
-            )
-
-        blocks: List[str] = []
-        links: List[str] = []
-        answer = str(data.get("answer") or "").strip()
-        if answer:
-            blocks.append(f"[Tóm tắt nhanh] {answer}")
-        for idx, item in enumerate(data.get("results") or [], start=1):
-            if not isinstance(item, dict):
-                continue
-            title = str(item.get("title") or "Nguồn tham khảo").strip()
-            url = str(item.get("url") or "").strip()
-            content = str(item.get("content") or "").strip()[:500]
-            pub_date = str(item.get("published_date") or "").strip()
-            if not (title or content):
-                continue
-            blocks.append(
-                f"[Nguồn {idx}] {title}\n"
-                + (f"Ngày đăng: {pub_date}\n" if pub_date else "")
-                + (f"URL: {url}\n" if url else "")
-                + f"Nội dung: {content}"
-            )
-            if url:
-                links.append(f"- [{title}]({url})")
-        return "\n\n---\n\n".join(blocks), links
-    except Exception as exc:
-        log.warning("Tavily search lỗi: %s", exc)
-        return "", []
-
-
-def web_search(query: str, max_results: int = 4) -> Tuple[str, List[str]]:
+def web_search(query: str, max_results: int = 4, deep_read: bool = False) -> Tuple[str, List[str]]:
+    """Tìm kiếm Internet thống nhất qua modules.web_search."""
     q = (query or "").strip()
     if not q:
         return "", []
-
-    ctx, links = _tavily_search_direct(q, max_results=max_results)
-    if ctx:
-        return ctx, links
-
     try:
         from modules import web_search as ws_mod  # type: ignore
+
         fn = getattr(ws_mod, "search_web", None) or getattr(ws_mod, "search", None)
         if callable(fn):
-            res = fn(q, max_results=max_results)
+            try:
+                res = fn(q, max_results=max_results, deep_read=deep_read)
+            except TypeError:
+                res = fn(q, max_results=max_results)
+            links: List[str] = []
             if isinstance(res, dict) and res.get("ok"):
                 ctx = str(res.get("context_text") or "").strip()
                 for item in res.get("results") or []:
@@ -498,8 +419,7 @@ def web_search(query: str, max_results: int = 4) -> Tuple[str, List[str]]:
             elif isinstance(res, str) and res.strip():
                 return res.strip(), []
     except Exception as exc:
-        log.warning("Fallback modules.web_search lỗi: %s", exc)
-
+        log.warning("modules.web_search lỗi: %s", exc)
     return "", []
 
 
@@ -568,15 +488,71 @@ def build_prompt(
     return messages
 
 
+class _ThinkTagSplitter:
+    """Tách thẻ <think>...</think> khi model trả reasoning lẫn trong content stream."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_think = False
+
+    def feed(self, text: str) -> Iterator[Tuple[str, str]]:
+        if not text:
+            return
+        self._buf += text
+        while self._buf:
+            if self._in_think:
+                end_idx = self._buf.find("</think>")
+                if end_idx != -1:
+                    chunk = self._buf[:end_idx]
+                    self._buf = self._buf[end_idx + len("</think>"):]
+                    self._in_think = False
+                    if chunk:
+                        yield ("thought", chunk)
+                    continue
+                if len(self._buf) > 10:
+                    emit = self._buf[:-10]
+                    self._buf = self._buf[-10:]
+                    yield ("thought", emit)
+                break
+            else:
+                start_idx = self._buf.find("<think>")
+                if start_idx != -1:
+                    before = self._buf[:start_idx]
+                    self._buf = self._buf[start_idx + len("<think>"):]
+                    self._in_think = True
+                    if before:
+                        yield ("text", before)
+                    continue
+                if len(self._buf) > 8:
+                    emit = self._buf[:-8]
+                    self._buf = self._buf[-8:]
+                    yield ("text", emit)
+                break
+
+    def flush(self) -> Iterator[Tuple[str, str]]:
+        if self._buf:
+            yield ("thought" if self._in_think else "text", self._buf)
+            self._buf = ""
+
+
 class BaseModelClient:
     provider = "base"
     LABEL = "Base"
     DEFAULT_MODEL = ""
 
-    def __init__(self, model: str | None = None, temperature: float = 0.7, api_key: str | None = None):
+    def __init__(
+        self,
+        model: str | None = None,
+        temperature: float = 0.7,
+        api_key: str | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ):
         self.model = model or self.DEFAULT_MODEL
         self.temperature = temperature
         self._override_key = (api_key or "").strip() if api_key is not None else None
+        self.max_tokens = max_tokens or MAX_OUTPUT_TOKENS
+        self.reasoning_effort = (reasoning_effort or "").strip().lower()
 
     def _api_key(self) -> str:
         raise NotImplementedError
@@ -587,8 +563,17 @@ class BaseModelClient:
             raise LLMError(f"{self.provider.upper()}_API_KEY chưa được thiết lập.")
         return key
 
-    def stream(self, messages: List[Dict[str, Any]], use_grounding: bool = False) -> Iterator[str]:
+    def stream_events(
+        self,
+        messages: List[Dict[str, Any]],
+        use_grounding: bool = False,
+    ) -> Iterator[Tuple[str, str]]:
         raise NotImplementedError
+
+    def stream(self, messages: List[Dict[str, Any]], use_grounding: bool = False) -> Iterator[str]:
+        for kind, text in self.stream_events(messages, use_grounding=use_grounding):
+            if kind == "text" and text:
+                yield text
 
     def generate(self, messages: List[Dict[str, Any]], use_grounding: bool = False) -> str:
         return "".join(self.stream(messages, use_grounding=use_grounding))
@@ -600,10 +585,15 @@ class _OpenAICompatClient(BaseModelClient):
     def _headers(self) -> Dict[str, str]:
         return {"Authorization": f"Bearer {self._require_key()}", "Content-Type": "application/json"}
 
-    def _extra_payload(self) -> Dict[str, Any]:
+    def _extra_payload(self, include_reasoning: bool = True) -> Dict[str, Any]:
         return {}
 
-    def _build_payload(self, messages: List[Dict[str, Any]], stream: bool) -> Dict[str, Any]:
+    def _build_payload(
+        self,
+        messages: List[Dict[str, Any]],
+        stream: bool,
+        include_reasoning: bool = True,
+    ) -> Dict[str, Any]:
         normalized: List[Dict[str, Any]] = []
         for m in messages:
             c = m.get("content")
@@ -614,22 +604,39 @@ class _OpenAICompatClient(BaseModelClient):
             "model": self.model,
             "messages": normalized,
             "temperature": self.temperature,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": self.max_tokens,
             "stream": stream,
         }
-        payload.update(self._extra_payload())
+        payload.update(self._extra_payload(include_reasoning=include_reasoning))
         return payload
 
-    def stream(self, messages: List[Dict[str, Any]], use_grounding: bool = False) -> Iterator[str]:
-        payload = self._build_payload(messages, stream=True)
-        with _post_json(self.ENDPOINT, headers=self._headers(), payload=payload, stream=True) as resp:
-            _check(resp, self.LABEL)
-            for chunk in _sse_json(resp):
-                choices = chunk.get("choices") or []
-                first = choices[0] if choices and isinstance(choices[0], dict) else {}
-                text = (first.get("delta") or {}).get("content")
-                if isinstance(text, str) and text:
-                    yield text
+    def stream_events(
+        self,
+        messages: List[Dict[str, Any]],
+        use_grounding: bool = False,
+    ) -> Iterator[Tuple[str, str]]:
+        attempts = [True, False] if self._extra_payload(include_reasoning=True) else [False]
+        for idx, include_reasoning in enumerate(attempts):
+            payload = self._build_payload(messages, stream=True, include_reasoning=include_reasoning)
+            splitter = _ThinkTagSplitter()
+            with _post_json(self.ENDPOINT, headers=self._headers(), payload=payload, stream=True) as resp:
+                if resp.status_code == 400 and include_reasoning and idx + 1 < len(attempts):
+                    if hasattr(resp, "read"):
+                        resp.read()
+                    continue
+                _check(resp, self.LABEL)
+                for chunk in _sse_json(resp):
+                    choices = chunk.get("choices") or []
+                    first = choices[0] if choices and isinstance(choices[0], dict) else {}
+                    delta = first.get("delta") or {}
+                    reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                    if isinstance(reasoning, str) and reasoning:
+                        yield ("thought", reasoning)
+                    text = delta.get("content")
+                    if isinstance(text, str) and text:
+                        yield from splitter.feed(text)
+                yield from splitter.flush()
+                return
 
 
 class GroqClient(_OpenAICompatClient):
@@ -639,9 +646,13 @@ class GroqClient(_OpenAICompatClient):
     def _api_key(self) -> str:
         return _get_secret("GROQ_API_KEY", GROQ_API_KEY)
 
-    def _extra_payload(self) -> Dict[str, Any]:
-        effort = _get_secret("GROQ_REASONING_EFFORT", GROQ_REASONING_EFFORT).lower()
-        if effort in ("low", "medium", "high") and "gpt-oss" in self.model.lower():
+    def _extra_payload(self, include_reasoning: bool = True) -> Dict[str, Any]:
+        if not include_reasoning:
+            return {}
+        effort = self.reasoning_effort or _get_secret("GROQ_REASONING_EFFORT", GROQ_REASONING_EFFORT).lower()
+        if effort in ("low", "medium", "high") and any(
+            k in self.model.lower() for k in ("gpt-oss", "qwen", "deepseek")
+        ):
             return {"reasoning_effort": effort}
         return {}
 
@@ -660,6 +671,11 @@ class OpenRouterClient(_OpenAICompatClient):
 
     def _api_key(self) -> str:
         return _get_secret("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
+
+    def _headers(self) -> Dict[str, str]:
+        headers = super()._headers()
+        headers["X-Title"] = "VTUS AI"
+        return headers
 
 
 class GeminiClient(BaseModelClient):
@@ -695,7 +711,24 @@ class GeminiClient(BaseModelClient):
             return parts
         return []
 
-    def _build_payload(self, messages: List[Dict[str, Any]], use_grounding: bool) -> Dict[str, Any]:
+    def _thinking_config(self) -> Dict[str, Any] | None:
+        effort = self.reasoning_effort
+        if "2.5" not in self.model and "3" not in self.model:
+            return None
+        if effort == "low":
+            return {"thinkingBudget": 512, "includeThoughts": False}
+        if effort == "high":
+            return {"thinkingBudget": 8192, "includeThoughts": True}
+        if effort == "medium":
+            return {"thinkingBudget": 2048, "includeThoughts": True}
+        return {"includeThoughts": True}
+
+    def _build_payload(
+        self,
+        messages: List[Dict[str, Any]],
+        use_grounding: bool,
+        include_thinking: bool = True,
+    ) -> Dict[str, Any]:
         system_parts: List[Dict[str, str]] = []
         contents: List[Dict[str, Any]] = []
         for m in messages:
@@ -711,12 +744,17 @@ class GeminiClient(BaseModelClient):
                     "role": "model" if role in ("assistant", "model") else "user",
                     "parts": parts,
                 })
+        gen_cfg: Dict[str, Any] = {
+            "temperature": self.temperature,
+            "maxOutputTokens": self.max_tokens,
+        }
+        if include_thinking:
+            t_cfg = self._thinking_config()
+            if t_cfg:
+                gen_cfg["thinkingConfig"] = t_cfg
         payload: Dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {
-                "temperature": self.temperature,
-                "maxOutputTokens": MAX_OUTPUT_TOKENS,
-            },
+            "generationConfig": gen_cfg,
         }
         if system_parts:
             payload["systemInstruction"] = {"parts": system_parts}
@@ -724,14 +762,23 @@ class GeminiClient(BaseModelClient):
             payload["tools"] = [{"google_search": {}}]
         return payload
 
-    def stream(self, messages: List[Dict[str, Any]], use_grounding: bool = False) -> Iterator[str]:
+    def stream_events(
+        self,
+        messages: List[Dict[str, Any]],
+        use_grounding: bool = False,
+    ) -> Iterator[Tuple[str, str]]:
         url = self.STREAM_ENDPOINT.format(model=self.model)
-        for ground_flag in ([True, False] if use_grounding else [False]):
-            payload = self._build_payload(messages, ground_flag)
+        configs = (
+            [(True, True), (False, True), (False, False)]
+            if use_grounding
+            else [(False, True), (False, False)]
+        )
+        for ground_flag, thinking_flag in configs:
+            payload = self._build_payload(messages, ground_flag, include_thinking=thinking_flag)
             collected_links: List[str] = []
             emitted_any = False
             with _post_json(url, headers=self._headers(), payload=payload, params={"alt": "sse"}, stream=True) as resp:
-                if resp.status_code == 400 and ground_flag:
+                if resp.status_code == 400 and (ground_flag or thinking_flag):
                     if hasattr(resp, "read"):
                         resp.read()
                     continue
@@ -742,18 +789,27 @@ class GeminiClient(BaseModelClient):
                         continue
                     parts = (cands[0].get("content") or {}).get("parts") or []
                     for p in parts:
-                        if isinstance(p, dict) and not p.get("thought") and p.get("text"):
+                        if not isinstance(p, dict):
+                            continue
+                        txt = p.get("text")
+                        if not txt:
+                            continue
+                        if p.get("thought"):
+                            yield ("thought", txt)
+                        else:
                             emitted_any = True
-                            yield p["text"]
+                            yield ("text", txt)
                     gc = (cands[0].get("groundingMetadata") or {}).get("groundingChunks") or []
                     for item in gc:
                         web = item.get("web") or {}
                         uri = web.get("uri")
                         title = web.get("title") or uri
-                        if uri and uri not in collected_links:
-                            collected_links.append(f"- [{title}]({uri})")
+                        if uri:
+                            entry = f"- [{title}]({uri})"
+                            if entry not in collected_links:
+                                collected_links.append(entry)
             if collected_links:
-                yield "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(collected_links[:5])
+                yield ("text", "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(collected_links[:6]))
             if emitted_any or not ground_flag:
                 return
 
@@ -777,6 +833,8 @@ def _normalize_model_target(model_name: str | None) -> str:
     raw = (model_name or "").strip()
     if not raw:
         return DEFAULT_MODEL
+    if raw == AUTO_MODEL_ID or raw.lower() == "auto":
+        return AUTO_MODEL_ID
     if raw in MODEL_OPTIONS:
         return MODEL_OPTIONS[raw]
     if ":" in raw and raw.split(":", 1)[0] in _PROVIDERS:
@@ -793,7 +851,10 @@ def _normalize_model_target(model_name: str | None) -> str:
 
 
 def model_has_key(model_name: str | None) -> bool:
-    return bool(_KEYS.get(_normalize_model_target(model_name).split(":", 1)[0], lambda: False)())
+    target = _normalize_model_target(model_name)
+    if target == AUTO_MODEL_ID:
+        return any(fn() for fn in _KEYS.values())
+    return bool(_KEYS.get(target.split(":", 1)[0], lambda: False)())
 
 
 def _file_to_media_part(f: Any) -> tuple[Dict[str, Any] | None, str | None]:
@@ -820,10 +881,33 @@ def _file_to_media_part(f: Any) -> tuple[Dict[str, Any] | None, str | None]:
     return None, None
 
 
+def _safe_extract_doc(f: Any, max_chars: int) -> Dict[str, Any]:
+    if extract_text_from_uploaded_file is None:
+        return {"ok": False, "error": "Chưa nạp được modules.doc_reader"}
+    try:
+        try:
+            raw_res = extract_text_from_uploaded_file(f, max_chars=max_chars)
+        except TypeError:
+            raw_res = extract_text_from_uploaded_file(f)
+        if isinstance(raw_res, dict):
+            res = dict(raw_res)
+            if res.get("ok") and isinstance(res.get("text"), str) and max_chars > 0:
+                res["text"] = res["text"][:max_chars]
+            return res
+        if isinstance(raw_res, str):
+            txt = raw_res[:max_chars] if max_chars > 0 else raw_res
+            return {"ok": bool(txt.strip()), "text": txt}
+        return {"ok": False, "error": "Định dạng trả về từ doc_reader không hợp lệ"}
+    except Exception as exc:
+        log.warning("Lỗi khi đọc tệp đính kèm (%s): %s", getattr(f, "name", "file"), exc)
+        return {"ok": False, "error": f"Lỗi đọc tệp ({type(exc).__name__}): {exc}"}
+
+
 def build_enriched_prompt(
     user_prompt: str,
     uploaded_file=None,
 ) -> tuple[str, str | None, List[Dict[str, Any]]]:
+    """Trả về (prompt_đã_ghép, ghi_chú_trạng_thái, danh_sách_media_parts_cho_Gemini)."""
     q = (user_prompt or "").strip() or "Hãy phân tích nội dung tệp/hình ảnh được đính kèm."
     if uploaded_file is None:
         return q, None, []
@@ -848,7 +932,7 @@ def build_enriched_prompt(
             continue
 
         if extract_text_from_uploaded_file is not None:
-            res = extract_text_from_uploaded_file(f, max_chars=budget)
+            res = _safe_extract_doc(f, max_chars=budget)
             if isinstance(res, dict) and res.get("ok"):
                 text = str(res.get("text") or "")
                 budget = max(0, budget - len(text))
@@ -874,6 +958,217 @@ def build_enriched_prompt(
 _COOLDOWN: Dict[str, float] = {}
 
 
+def get_provider_status() -> List[Dict[str, Any]]:
+    """Trả về trạng thái sẵn sàng & cooldown của 4 nhà AI miễn phí + Search API."""
+    now = time.monotonic()
+    items: List[Dict[str, Any]] = []
+    specs = [
+        ("Groq", f"groq:{GROQ_MODEL_2}", "groq", f"{GROQ_MODEL_2} / {GROQ_MODEL_1}"),
+        ("NVIDIA NIM", f"nvidia:{NVIDIA_MODEL_1}", "nvidia", f"{NVIDIA_MODEL_1} / {NVIDIA_MODEL_2}"),
+        ("Gemini", f"gemini:{GEMINI_MODEL_1}", "gemini", GEMINI_MODEL_1),
+        ("OpenRouter", f"openrouter:{OPENROUTER_FREE_AUTO}", "openrouter", OPENROUTER_FREE_AUTO),
+    ]
+    for label, target, prov, models_desc in specs:
+        has_k = bool(_KEYS[prov]())
+        wait_sec = max(0, int(_COOLDOWN.get(target, 0.0) - now))
+        items.append({
+            "name": label,
+            "provider": prov,
+            "configured": has_k,
+            "cooldown_s": wait_sec,
+            "models": models_desc,
+        })
+    items.append({
+        "name": "Web Search",
+        "provider": "search",
+        "configured": True,
+        "cooldown_s": 0,
+        "models": (
+            "Tavily + SerpAPI + News + Wiki + DDG"
+            if _get_secret("TAVILY_API_KEY", TAVILY_API_KEY)
+            else "Google News + Wiki + DuckDuckGo"
+        ),
+    })
+    return items
+
+
+def format_target_label(target: str) -> str:
+    if not target:
+        return "VTUS AI"
+    for label, val in MODEL_OPTIONS.items():
+        if val == target:
+            return label
+    prov, _, mod = target.partition(":")
+    return f"{prov.capitalize()}: {mod}" if mod else target
+
+
+def _resolve_candidates(
+    primary: str,
+    want_web: bool = False,
+    media_parts: List[Dict[str, Any]] | None = None,
+    reasoning_mode: str = "balanced",
+    has_preloaded_search: bool = False,
+) -> List[str]:
+    if primary == AUTO_MODEL_ID:
+        if media_parts:
+            ordered = [f"gemini:{GEMINI_MODEL_1}"]
+        elif want_web and not has_preloaded_search and PREFER_GEMINI_GOOGLE_SEARCH and _KEYS["gemini"]():
+            ordered = [
+                f"gemini:{GEMINI_MODEL_1}",
+                f"groq:{GROQ_MODEL_2}",
+                f"nvidia:{NVIDIA_MODEL_1}",
+                f"groq:{GROQ_MODEL_1}",
+                f"openrouter:{OPENROUTER_FREE_AUTO}",
+            ]
+        elif reasoning_mode == "fast":
+            ordered = [
+                f"groq:{GROQ_MODEL_2}",
+                f"nvidia:{NVIDIA_MODEL_1}",
+                f"gemini:{GEMINI_MODEL_1}",
+                f"openrouter:{OPENROUTER_FREE_AUTO}",
+            ]
+        else:
+            ordered = [
+                f"groq:{GROQ_MODEL_2}",
+                f"nvidia:{NVIDIA_MODEL_1}",
+                f"gemini:{GEMINI_MODEL_1}",
+                f"groq:{GROQ_MODEL_1}",
+                f"nvidia:{NVIDIA_MODEL_2}",
+                f"nvidia:{NVIDIA_MODEL_3}",
+                f"openrouter:{OPENROUTER_FREE_AUTO}",
+                f"openrouter:{OPENROUTER_GEMMA_FREE}",
+            ]
+        candidates = ordered
+    else:
+        candidates = [primary, *FALLBACK_ORDER.get(primary, _PRIORITY_ORDER)]
+        gemini_target = f"gemini:{GEMINI_MODEL_1}"
+        if (
+            want_web
+            and not has_preloaded_search
+            and PREFER_GEMINI_GOOGLE_SEARCH
+            and _KEYS["gemini"]()
+            and (primary.startswith("gemini:") or ALLOW_CROSS_PROVIDER_FALLBACK)
+        ):
+            g_first = primary if primary.startswith("gemini:") else gemini_target
+            candidates = [g_first, *[c for c in candidates if c != g_first]]
+
+    if media_parts:
+        candidates = [c for c in candidates if c.startswith("gemini:")] or [f"gemini:{GEMINI_MODEL_1}"]
+    elif primary != AUTO_MODEL_ID and not ALLOW_CROSS_PROVIDER_FALLBACK:
+        primary_provider = primary.split(":", 1)[0]
+        candidates = [c for c in candidates if c.startswith(f"{primary_provider}:")] or [primary]
+
+    now = time.monotonic()
+    deduped: List[str] = []
+    for c in candidates:
+        if c not in deduped:
+            deduped.append(c)
+    return [c for c in deduped if _COOLDOWN.get(c, 0.0) <= now] + [
+        c for c in deduped if _COOLDOWN.get(c, 0.0) > now
+    ]
+
+
+def stream_reply_events(
+    prompt: str,
+    history: List[Dict[str, Any]] | None = None,
+    model_name: str = DEFAULT_MODEL,
+    system_instruction: str = "",
+    temperature: float = 0.7,
+    media_parts: List[Dict[str, Any]] | None = None,
+    use_grounding: bool = False,
+    reasoning_effort: str = "medium",
+    max_tokens: int | None = None,
+) -> Iterator[Tuple[str, Any]]:
+    cleaned = (prompt or "").strip()
+    if not cleaned and not media_parts:
+        yield ("text", "Bạn chưa nhập nội dung câu hỏi.")
+        return
+
+    clean_q, _ = _split_attached_docs(cleaned)
+    has_preloaded_search = _SEARCH_HEADER in (system_instruction or "")
+    want_web = bool(use_grounding or (not media_parts and not has_preloaded_search and needs_web(clean_q)))
+    extra_links: List[str] = []
+    effective_sys = system_instruction
+
+    primary = _normalize_model_target(model_name)
+    reasoning_mode = "fast" if reasoning_effort == "low" else ("deep" if reasoning_effort == "high" else "balanced")
+    candidates = _resolve_candidates(
+        primary=primary,
+        want_web=want_web,
+        media_parts=media_parts,
+        reasoning_mode=reasoning_mode,
+        has_preloaded_search=has_preloaded_search,
+    )
+
+    tavily_loaded = has_preloaded_search
+    last_exc: Exception | None = None
+
+    for target in candidates:
+        provider, _, mod_id = target.partition(":")
+        if not _KEYS.get(provider, lambda: False)():
+            continue
+
+        use_gemini_google = bool(want_web and provider == "gemini" and not has_preloaded_search)
+        if use_gemini_google:
+            run_sys = _strip_search_block(effective_sys)
+        else:
+            if want_web and not tavily_loaded:
+                search_ctx, extra_links = web_search(clean_q, max_results=4)
+                tavily_loaded = True
+                if search_ctx:
+                    effective_sys = build_system_instruction(
+                        base_instruction=effective_sys,
+                        search_context=search_ctx,
+                    )
+            run_sys = effective_sys
+
+        messages = build_prompt(
+            user_prompt=cleaned or "Hãy phân tích nội dung đính kèm.",
+            history=history or [],
+            system_instruction=run_sys,
+            media_parts=media_parts,
+        )
+
+        cls, default_m = _PROVIDERS[provider]
+        keys = (_get_gemini_keys() or [GEMINI_API_KEY]) if provider == "gemini" else [None]
+        for k in keys:
+            client = cls(
+                model=mod_id or default_m,
+                temperature=temperature,
+                api_key=k,
+                max_tokens=max_tokens or MAX_OUTPUT_TOKENS,
+                reasoning_effort=reasoning_effort,
+            )
+            emitted_text = False
+            tail_buf = ""
+            try:
+                yield ("model", target)
+                for kind, chunk in client.stream_events(messages, use_grounding=use_gemini_google):
+                    if not chunk:
+                        continue
+                    if kind == "thought":
+                        yield ("thought", chunk)
+                    elif kind == "text":
+                        emitted_text = True
+                        tail_buf += chunk
+                        yield ("text", chunk)
+                if emitted_text:
+                    if not use_gemini_google and extra_links and "**Nguồn tham khảo:**" not in tail_buf:
+                        yield ("text", "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4]))
+                    return
+            except Exception as exc:
+                if emitted_text:
+                    raise LLMError(f"[Bị ngắt giữa chừng] {exc}") from exc
+                last_exc = exc
+                status = getattr(exc, "status", None)
+                if status == 429:
+                    _COOLDOWN[target] = time.monotonic() + (getattr(exc, "retry_after", None) or 60.0)
+                elif status in (401, 403, 404, 410):
+                    _COOLDOWN[target] = time.monotonic() + 180.0
+
+    raise RuntimeError(f"Không gọi được model nào: {last_exc or 'Thiếu API key'}")
+
+
 def stream_reply(
     prompt: str,
     history: List[Dict[str, Any]] | None = None,
@@ -882,73 +1177,107 @@ def stream_reply(
     temperature: float = 0.7,
     media_parts: List[Dict[str, Any]] | None = None,
     use_grounding: bool = False,
+    reasoning_effort: str = "medium",
 ) -> Iterator[str]:
-    cleaned = (prompt or "").strip()
-    if not cleaned and not media_parts:
-        yield "Bạn chưa nhập nội dung câu hỏi."
-        return
+    for kind, payload in stream_reply_events(
+        prompt=prompt,
+        history=history,
+        model_name=model_name,
+        system_instruction=system_instruction,
+        temperature=temperature,
+        media_parts=media_parts,
+        use_grounding=use_grounding,
+        reasoning_effort=reasoning_effort,
+    ):
+        if kind == "text":
+            yield str(payload)
 
-    clean_q, _ = _split_attached_docs(cleaned)
-    want_web = bool(use_grounding or (not media_parts and needs_web(clean_q)))
-    extra_links: List[str] = []
-    effective_sys = system_instruction
 
-    primary = _normalize_model_target(model_name)
-    candidates: List[str] = [primary]
-    if _bool("ALLOW_CROSS_PROVIDER_FALLBACK", ALLOW_CROSS_PROVIDER_FALLBACK):
-        for fb in FALLBACK_ORDER.get(primary, ()):
-            if fb not in candidates:
-                candidates.append(fb)
+def generate_reply_with_meta(
+    prompt: str,
+    history: List[Dict[str, Any]] | None = None,
+    model_name: str = DEFAULT_MODEL,
+    system_instruction: str = "",
+    temperature: float = 0.7,
+    media_parts: List[Dict[str, Any]] | None = None,
+    reasoning_effort: str = "medium",
+    max_tokens: int | None = None,
+) -> Tuple[str, str]:
+    chunks: List[str] = []
+    used_model = model_name
+    for kind, payload in stream_reply_events(
+        prompt=prompt,
+        history=history,
+        model_name=model_name,
+        system_instruction=system_instruction,
+        temperature=temperature,
+        media_parts=media_parts,
+        reasoning_effort=reasoning_effort,
+        max_tokens=max_tokens,
+    ):
+        if kind == "model":
+            used_model = str(payload)
+        elif kind == "text":
+            chunks.append(str(payload))
+    return "".join(chunks), used_model
 
-    if want_web and _SEARCH_HEADER not in effective_sys and not primary.startswith("gemini:"):
-        ctx, links = web_search(clean_q)
-        if ctx:
-            effective_sys = build_system_instruction(
-                base_instruction=effective_sys,
-                search_context=ctx,
-            )
-            extra_links = links
 
-    errors: List[str] = []
+def generate_reply(
+    prompt: str,
+    history: List[Dict[str, Any]] | None = None,
+    model_name: str = DEFAULT_MODEL,
+    system_instruction: str = "",
+    temperature: float = 0.7,
+    media_parts: List[Dict[str, Any]] | None = None,
+    reasoning_effort: str = "medium",
+    max_tokens: int | None = None,
+) -> str:
+    text, _ = generate_reply_with_meta(
+        prompt=prompt,
+        history=history,
+        model_name=model_name,
+        system_instruction=system_instruction,
+        temperature=temperature,
+        media_parts=media_parts,
+        reasoning_effort=reasoning_effort,
+        max_tokens=max_tokens,
+    )
+    return text
+
+
+def call_fast_json_or_text(
+    prompt: str,
+    system_instruction: str = "",
+    temperature: float = 0.2,
+    max_tokens: int = 400,
+    preferred_models: Tuple[str, ...] | None = None,
+) -> str:
+    targets = preferred_models or (
+        f"groq:{GROQ_MODEL_2}",
+        f"nvidia:{NVIDIA_MODEL_1}",
+        f"gemini:{GEMINI_MODEL_1}",
+        f"openrouter:{OPENROUTER_FREE_AUTO}",
+    )
     now = time.monotonic()
-
-    for target in candidates:
-        provider, _, mdl = target.partition(":")
-        cls, default_mdl = _PROVIDERS.get(provider, (None, ""))
-        if cls is None:
-            continue
+    ordered = [t for t in targets if _COOLDOWN.get(t, 0.0) <= now]
+    for target in ordered:
+        provider, _, mod_id = target.partition(":")
         if not _KEYS.get(provider, lambda: False)():
             continue
-        cd_until = _COOLDOWN.get(target, 0.0)
-        if now < cd_until and len(candidates) > 1:
-            continue
-
-        client = cls(model=mdl or default_mdl, temperature=temperature)
-        msgs = build_prompt(cleaned, history, effective_sys, media_parts=media_parts)
-        use_g = bool(provider == "gemini" and want_web)
-        emitted = False
+        cls, default_m = _PROVIDERS[provider]
+        key = (_get_gemini_keys() or [GEMINI_API_KEY])[0] if provider == "gemini" else None
+        client = cls(
+            model=mod_id or default_m,
+            temperature=temperature,
+            api_key=key,
+            max_tokens=max_tokens,
+            reasoning_effort="low",
+        )
+        msgs = build_prompt(prompt, history=None, system_instruction=system_instruction)
         try:
-            for chunk in client.stream(msgs, use_grounding=use_g):
-                emitted = True
-                yield chunk
-            if emitted:
-                if extra_links and "**Nguồn tham khảo:**" not in effective_sys:
-                    yield "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4])
-                return
-        except LLMError as exc:
-            log.warning("Model %s lỗi: %s", target, exc)
-            errors.append(f"{target}: {exc}")
-            if exc.status in (429, 503):
-                _COOLDOWN[target] = time.monotonic() + (exc.retry_after or 30.0)
-            if emitted:
-                raise
-        except Exception as exc:
-            log.warning("Model %s lỗi không mong muốn: %s", target, exc)
-            errors.append(f"{target}: {type(exc).__name__}: {exc}")
-            if emitted:
-                raise
-
-    if errors:
-        yield "Tất cả model đã thử đều gặp lỗi:\n" + "\n".join(f"- {e}" for e in errors[-4:])
-    else:
-        yield "Chưa cấu hình API key hợp lệ cho mô hình AI."
+            out = client.generate(msgs, use_grounding=False).strip()
+            if out:
+                return out
+        except Exception:
+            continue
+    return ""
