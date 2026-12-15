@@ -1,0 +1,11 @@
+streamlit>=1.57
+requests
+beautifulsoup4
+pandas
+pypdf
+openpyxl
+duckduckgo-search
+httpx
+python-docx
+mammoth
+python-dotenv
