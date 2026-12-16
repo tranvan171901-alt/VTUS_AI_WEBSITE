@@ -7,5 +7,6 @@ openpyxl
 duckduckgo-search
 httpx
 python-docx
+python-pptx
 mammoth
 python-dotenv
