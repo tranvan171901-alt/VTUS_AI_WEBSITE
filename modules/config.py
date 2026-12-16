@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-# config.py
-# ------------------------------------------------------------
-# Cấu hình tập trung cho VTUS AI
-# - KHÔNG lưu API key cứng trong code (chỉ đọc từ env / .env / st.secrets)
-# - Đồng bộ tham số với app.py và modules/brain.py
-# ------------------------------------------------------------
+"""
+modules/config.py
+Cấu hình tập trung duy nhất cho VTUS AI.
+- KHÔNG lưu API key cứng trong code (chỉ đọc từ env / .env / st.secrets).
+- Đồng bộ tham số giữa app.py, brain.py, model_router.py và các engine.
+"""
 
 import os
 from pathlib import Path
-from typing import Dict
+import re
+from typing import Dict, List
 
 try:
     from dotenv import load_dotenv
@@ -17,7 +18,34 @@ try:
     _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
     load_dotenv(dotenv_path=_ENV_PATH, override=False)
 except ImportError:
-    pass
+    _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+
+
+def _parse_dotenv_file(env_path: Path) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    if not env_path.is_file():
+        return parsed
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            k = key.strip()
+            v = val.strip()
+            if len(v) >= 2 and (
+                (v.startswith('"') and v.endswith('"'))
+                or (v.startswith("'") and v.endswith("'"))
+            ):
+                v = v[1:-1]
+            if k:
+                parsed[k] = v
+    except Exception:
+        pass
+    return parsed
+
+
+_LOCAL_ENV: Dict[str, str] = _parse_dotenv_file(_ENV_PATH)
 
 
 def _get_secret(key: str, default: str = "") -> str:
@@ -31,6 +59,8 @@ def _get_secret(key: str, default: str = "") -> str:
             return str(st.secrets[key]).strip()
     except Exception:
         pass
+    if key in _LOCAL_ENV and _LOCAL_ENV[key].strip():
+        return _LOCAL_ENV[key].strip()
     return default
 
 
@@ -39,6 +69,32 @@ def _num(key: str, default, cast=int):
         return cast(_get_secret(key, str(default)) or default)
     except (TypeError, ValueError):
         return default
+
+
+def _bool(key: str, default: bool = True) -> bool:
+    raw = _get_secret(key, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _split_keys(raw: str) -> List[str]:
+    if not raw:
+        return []
+    return [p.strip() for p in re.split(r"[\s,;]+", raw.strip()) if p and p.strip()]
+
+
+def _get_gemini_keys() -> List[str]:
+    keys: List[str] = []
+    for name in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEYS"):
+        for k in _split_keys(_get_secret(name)):
+            if k not in keys:
+                keys.append(k)
+    return keys
 
 
 # --- Đường dẫn thư mục dữ liệu ---
@@ -51,39 +107,90 @@ SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 # --- API Keys (đọc từ biến môi trường / Streamlit Secrets) ---
 GROQ_API_KEY = _get_secret("GROQ_API_KEY")
 NVIDIA_API_KEY = _get_secret("NVIDIA_API_KEY")
-GEMINI_API_KEY = _get_secret("GEMINI_API_KEY")
+GEMINI_API_KEYS: List[str] = _get_gemini_keys()
+GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
 OPENROUTER_API_KEY = _get_secret("OPENROUTER_API_KEY")
-SEARCH_API_KEY = _get_secret("SERPAPI_KEY")
+TAVILY_API_KEY = _get_secret("TAVILY_API_KEY")
+SERPAPI_KEY = _get_secret("SERPAPI_KEY")
+SEARCH_API_KEY = TAVILY_API_KEY or SERPAPI_KEY
 
-# --- Tên các mô hình AI ---
-GROQ_FAST_MODEL = _get_secret("GROQ_MODEL_2", "openai/gpt-oss-20b")
-GROQ_PRO_MODEL = _get_secret("GROQ_MODEL_1", "openai/gpt-oss-120b")
-NVIDIA_FAST_MODEL = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3-nano-30b-a3b")
-NVIDIA_GEMMA_MODEL = _get_secret("NVIDIA_MODEL_2", "meta/llama-3.3-70b-instruct")
-NVIDIA_DEEPSEEK_MODEL = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-r1-distill-qwen-32b")
-GEMINI_DEFAULT_MODEL = _get_secret("GEMINI_MODEL_1", "gemini-2.5-flash")
-OPENROUTER_AUTO_MODEL = _get_secret("OPENROUTER_FREE_AUTO", "openrouter/free")
+# --- Tên các mô hình AI mặc định ---
+GEMINI_MODEL_1 = _get_secret("GEMINI_MODEL_1", "gemini-2.5-flash")
+GEMINI_DEFAULT_MODEL = GEMINI_MODEL_1
+GROQ_MODEL_1 = _get_secret("GROQ_MODEL_1", "openai/gpt-oss-120b")
+GROQ_MODEL_2 = _get_secret("GROQ_MODEL_2", "openai/gpt-oss-20b")
+GROQ_FAST_MODEL = GROQ_MODEL_2
+GROQ_PRO_MODEL = GROQ_MODEL_1
+
+NVIDIA_MODEL_1 = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3-nano-30b-a3b")
+NVIDIA_MODEL_2 = _get_secret("NVIDIA_MODEL_2", "meta/llama-3.3-70b-instruct")
+NVIDIA_MODEL_3 = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-r1-distill-qwen-32b")
+NVIDIA_FAST_MODEL = NVIDIA_MODEL_1
+NVIDIA_LLAMA_MODEL = NVIDIA_MODEL_2
+NVIDIA_DEEPSEEK_MODEL = NVIDIA_MODEL_3
+
+OPENROUTER_FREE_AUTO = _get_secret("OPENROUTER_FREE_AUTO", "openrouter/free")
+OPENROUTER_AUTO_MODEL = OPENROUTER_FREE_AUTO
+OPENROUTER_GEMMA_FREE = _get_secret("OPENROUTER_GEMMA_FREE") or _get_secret(
+    "OPENROUTER_VISION_FREE", "google/gemma-3-27b-it:free"
+)
+
+AUTO_MODEL_ID = "auto:smart"
 
 MODEL_OPTIONS: Dict[str, str] = {
-    "Groq · 20B (Fast)": f"groq:{GROQ_FAST_MODEL}",
-    "NV · Nemotron 30B (Fast)": f"nvidia:{NVIDIA_FAST_MODEL}",
-    "Gemini · Flash": f"gemini:{GEMINI_DEFAULT_MODEL}",
-    "Groq · 120B (Pro)": f"groq:{GROQ_PRO_MODEL}",
-    "NV · Gemma 4 31B": f"nvidia:{NVIDIA_GEMMA_MODEL}",
-    "NV · DeepSeek V4.1": f"nvidia:{NVIDIA_DEEPSEEK_MODEL}",
-    "OR · Auto Free": f"openrouter:{OPENROUTER_AUTO_MODEL}",
+    "Auto (Thông minh)": AUTO_MODEL_ID,
+    "Groq 20B (Nhanh)": f"groq:{GROQ_MODEL_2}",
+    "NV Nemotron 30B (Nhanh)": f"nvidia:{NVIDIA_MODEL_1}",
+    "Gemini 2.5 Flash (Search & Ảnh)": f"gemini:{GEMINI_MODEL_1}",
+    "Groq 120B (Suy luận mạnh)": f"groq:{GROQ_MODEL_1}",
+    "NV Llama 3.3 70B": f"nvidia:{NVIDIA_MODEL_2}",
+    "NV DeepSeek Distill 32B": f"nvidia:{NVIDIA_MODEL_3}",
+    "OR Auto Free": f"openrouter:{OPENROUTER_FREE_AUTO}",
+    "OR Gemma 27B Free": f"openrouter:{OPENROUTER_GEMMA_FREE}",
 }
 
-DEFAULT_MODEL = next(iter(MODEL_OPTIONS.values()))
+DEFAULT_MODEL = AUTO_MODEL_ID
 
 # --- Giới hạn ngữ cảnh, tài liệu & thời gian chờ ---
-MAX_HISTORY_TURNS = _num("MAX_HISTORY_TURNS", 12)
-MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 4000)
-MAX_OUTPUT_TOKENS = _num("MAX_OUTPUT_TOKENS", 4096)
+MAX_HISTORY_TURNS = _num("MAX_HISTORY_TURNS", 16)
+MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 12000)
+MAX_OUTPUT_TOKENS = _num("MAX_OUTPUT_TOKENS", 8192)
 MAX_DOC_CHARS = _num("MAX_DOC_CHARS", 60000)
 
-REQUEST_TIMEOUT = _num("LLM_TIMEOUT_SECONDS", 45.0, float)
-SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 6.0, float)
+REQUEST_TIMEOUT = _num("LLM_TIMEOUT_SECONDS", 60.0, float)
+SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 10.0, float)
 WEB_SEARCH_MODE = _get_secret("WEB_SEARCH_MODE", "auto").lower()
+ALLOW_CROSS_PROVIDER_FALLBACK = _bool("ALLOW_CROSS_PROVIDER_FALLBACK", True)
+PREFER_GEMINI_GOOGLE_SEARCH = _bool("PREFER_GEMINI_GOOGLE_SEARCH", True)
+GROQ_REASONING_EFFORT = _get_secret("GROQ_REASONING_EFFORT", "medium").lower()
 
-ALLOWED_UPLOAD_TYPES = ["pdf", "docx", "csv", "xlsx", "txt"]
+ALLOWED_UPLOAD_TYPES = [
+    "pdf",
+    "docx",
+    "doc",
+    "csv",
+    "xlsx",
+    "xls",
+    "pptx",
+    "txt",
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+]
+
+
+def all_configured_secrets() -> List[str]:
+    """Trả về danh sách các secret đã cấu hình (chỉ dùng nội bộ để che log)."""
+    vals: List[str] = []
+    for candidate in (
+        GROQ_API_KEY,
+        NVIDIA_API_KEY,
+        OPENROUTER_API_KEY,
+        TAVILY_API_KEY,
+        SERPAPI_KEY,
+        *GEMINI_API_KEYS,
+    ):
+        if candidate and candidate not in vals:
+            vals.append(candidate)
+    return vals
