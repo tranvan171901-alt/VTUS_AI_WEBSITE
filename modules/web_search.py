@@ -40,6 +40,11 @@ _CURRENCY_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FRESH_HINT_RE = re.compile(
+    r"hôm nay|hiện nay|hiện tại|mới nhất|gần đây|tin tức|tuần này|tháng này|latest|today|news|current",
+    re.IGNORECASE,
+)
+
 _VI_DIACRITICS_RE = re.compile(
     r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
     re.IGNORECASE,
@@ -117,6 +122,10 @@ def _get_tavily_key() -> str:
 
 def _get_serpapi_key() -> str:
     return _get_secret("SERPAPI_KEY")
+
+
+def _get_langsearch_key() -> str:
+    return _get_secret("LANGSEARCH_API_KEY")
 
 
 def clean_text(text: str, max_chars: int = 1200) -> str:
@@ -232,7 +241,6 @@ def fetch_url_content(url: str, timeout: int = 6, max_chars: int = 2400) -> dict
     """Đọc nội dung sạch từ một URL cụ thể (có kiểm tra chống SSRF)."""
     if not url or not url.startswith(("http://", "https://")):
         return {"url": url, "title": "", "content": ""}
-    # Bỏ qua link redirect mã hóa của Google News RSS (không phải bài gốc trực tiếp)
     if "news.google.com/rss/articles/" in url:
         return {"url": url, "title": "", "content": ""}
     try:
@@ -271,7 +279,6 @@ def _refine_query(query: str) -> str:
         k in lower for k in ("việt nam", "viet nam", "vietnam", "tp.hcm", "hà nội", "sjc", "pvoil", "petrolimex")
     )
     if is_vietnamese_query(q) and not has_vn_hint and len(q) <= 100:
-        # Chỉ thêm gợi ý Việt Nam cho câu hỏi thời sự/giá/chính sách nếu chưa có địa danh
         if any(k in lower for k in ("giá ", "tỷ giá", "thông tư", "nghị định", "luật", "thời tiết", "tin tức")):
             q = f"{q} Việt Nam"
     return q
@@ -286,6 +293,55 @@ def _filter_irrelevant(items: list[dict[str, Any]], query: str) -> list[dict[str
         if not _CURRENCY_NOISE_RE.search(combined):
             out.append(item)
     return out
+
+
+def _langsearch_search(query: str, max_results: int = 4, deep_mode: bool = False) -> list[dict[str, Any]]:
+    """Tìm kiếm qua LangSearch API nếu có cấu hình LANGSEARCH_API_KEY."""
+    api_key = _get_langsearch_key()
+    if not api_key:
+        return []
+    try:
+        payload: dict[str, Any] = {
+            "query": query,
+            "count": max(1, min(max_results + 2, 10)),
+            "summary": True,
+            "contents": {"text": bool(deep_mode)},
+        }
+        if _FRESH_HINT_RE.search(query):
+            payload["freshness"] = "oneWeek"
+
+        resp = requests.post(
+            "https://api.langsearch.com/v1/web-search",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=10,
+        )
+        resp.raise_for_status()
+        data = resp.json() or {}
+        web_pages = ((data.get("data") or {}).get("webPages") or {})
+        raw_items = web_pages.get("value") or []
+        items: list[dict[str, Any]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            body_text = str(entry.get("summary") or entry.get("text") or entry.get("snippet") or "").strip()
+            candidate = {
+                "title": str(entry.get("name") or entry.get("title") or "").strip(),
+                "href": str(entry.get("url") or "").strip(),
+                "body": body_text,
+                "published_date": str(entry.get("datePublished") or entry.get("dateLastCrawled") or "").strip(),
+                "source": "LangSearch",
+            }
+            if (candidate["title"] or candidate["body"]) and _filter_irrelevant([candidate], query):
+                items.append(candidate)
+            if len(items) >= max_results:
+                break
+        return items
+    except Exception:
+        return []
 
 
 def _tavily_search(
@@ -511,8 +567,8 @@ def _score_result(item: dict[str, Any], query: str) -> float:
         score += 0.5
     if item.get("source") == "Tavily":
         score += 1.2
-    elif item.get("source") == "Google/SerpAPI":
-        score += 1.0
+    elif item.get("source") in ("LangSearch", "Google/SerpAPI"):
+        score += 1.1
     return score
 
 
@@ -529,9 +585,13 @@ def _search_single_query(
     collected: list[dict[str, Any]] = []
     tavily_answer = ""
 
-    # 1) Thử Tavily & SerpAPI trước
+    # 1) Thử Tavily, LangSearch & SerpAPI trước
     tavily_items, tavily_answer = _tavily_search(refined, max_results=max_results, search_depth=search_depth)
     collected.extend(tavily_items)
+
+    if len(collected) < max_results:
+        langsearch_items = _langsearch_search(refined, max_results=max_results, deep_mode=deep_mode)
+        collected.extend(langsearch_items)
 
     if len(collected) < max_results:
         serp_items = _serpapi_search(refined, max_results=max_results)
@@ -573,7 +633,6 @@ def search_web(
             "error": "Từ khóa tìm kiếm trống.",
         }
 
-    # Hỗ trợ đọc trực tiếp nếu người dùng dán URL vào câu hỏi
     direct_urls = extract_urls(" ".join(raw_queries), limit=3)
     direct_results: list[dict[str, Any]] = []
     if direct_urls:
@@ -591,7 +650,6 @@ def search_web(
     all_raw: list[dict[str, Any]] = list(direct_results)
     tavily_answers: list[str] = []
 
-    # Bỏ URL thuần khỏi danh sách tìm kiếm từ khóa nếu câu hỏi chỉ gồm link
     search_queries = []
     for q in raw_queries[:3]:
         stripped = _URL_RE.sub("", q).strip()
@@ -631,7 +689,6 @@ def search_web(
             "error": "Không tìm thấy kết quả phù hợp trên Internet.",
         }
 
-    # Khử trùng lặp URL & xếp hạng theo độ liên quan
     combined_q = " ".join(search_queries or raw_queries)
     deduped: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
@@ -650,14 +707,12 @@ def search_web(
             seen_titles.add(norm_title)
         deduped.append(item)
 
-    # Giữ direct URLs ở đầu, các kết quả khác xếp hạng theo điểm
     ranked = sorted(
         deduped,
         key=lambda it: (100.0 if it.get("source") == "Đọc trực tiếp URL" else _score_result(it, combined_q)),
         reverse=True,
     )[:max_results]
 
-    # Ở chế độ deep_read, đọc sâu song song top 3 trang chưa đủ nội dung
     if deep_read:
         to_fetch = [
             (idx, it)
