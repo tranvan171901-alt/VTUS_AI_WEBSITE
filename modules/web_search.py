@@ -24,6 +24,8 @@ try:
 except ImportError:
     pass
 
+CURRENT_YEAR = "2026"
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -44,6 +46,48 @@ _VI_DIACRITICS_RE = re.compile(
 )
 
 _URL_RE = re.compile(r"https?://[^\s<>\]\)\"']+", re.IGNORECASE)
+
+_SOCIAL_INTENT_RE = re.compile(
+    r"\b(mạng xã hội|facebook|fb|tiktok|tik tok|threads|reddit|cộng đồng|bàn luận|ý kiến dư luận|review thực tế)\b",
+    re.IGNORECASE,
+)
+
+_FRESH_INTENT_RE = re.compile(
+    r"\b(mới nhất|hôm nay|gần đây|hiện nay|hiện tại|thời sự|cập nhật|tuần này|tháng này|năm nay|latest|today|recent|current)\b",
+    re.IGNORECASE,
+)
+
+_TODAY_INTENT_RE = re.compile(
+    r"\b(hôm nay|trong ngày|24h|vừa qua|mới công bố|today|breaking)\b",
+    re.IGNORECASE,
+)
+
+_WEEK_INTENT_RE = re.compile(
+    r"\b(tuần này|7 ngày|mấy ngày qua|gần đây|this week)\b",
+    re.IGNORECASE,
+)
+
+_BOILERPLATE_PREFIX_RE = re.compile(
+    r"^(hãy\s+|giúp\s+(mình|tôi)\s+|cho\s+(mình|tôi)\s+biết\s+|tìm\s+(kiếm\s+)?(giúp\s+(mình|tôi)\s+)?|tra\s+cứu\s+|thông\s+tin\s+cập\s+nhật\s+mới\s+nhất\s+(trên\s+(internet|web|mạng)\s*)?(về\s+)?|cập\s+nhật\s+(mới\s+nhất\s+)?(về\s+)?)",
+    re.IGNORECASE,
+)
+
+_STOP_TOKENS = {
+    "và", "hay", "hoặc", "của", "cho", "với", "từ", "trong", "trên", "về",
+    "là", "các", "những", "một", "này", "đó", "khi", "như", "để", "thì",
+    "mới", "nhất", "hôm", "nay", "gần", "đây", "thông", "tin", "cập", "nhật",
+    "the", "and", "for", "with", "from", "that", "this", "what", "when", "latest", "news",
+}
+
+_VI_TO_EN_TECH_HINTS: list[tuple[str, str]] = [
+    ("công nghệ ai", "latest AI technology developments"),
+    ("trí tuệ nhân tạo", "artificial intelligence news"),
+    ("mô hình ngôn ngữ", "large language models"),
+    ("học máy", "machine learning"),
+    ("bảo mật", "cybersecurity"),
+    ("chứng khoán", "stock market"),
+    ("kinh tế", "economy"),
+]
 
 _VN_TRUSTED_DOMAINS: list[str] = [
     "vnexpress.net",
@@ -174,6 +218,21 @@ def is_vietnamese_query(query: str) -> bool:
     )
 
 
+def _wants_social_search(query: str) -> bool:
+    return bool(_SOCIAL_INTENT_RE.search(query or ""))
+
+
+def _infer_langsearch_freshness(query: str) -> str:
+    q = query or ""
+    if _TODAY_INTENT_RE.search(q):
+        return "oneDay"
+    if _WEEK_INTENT_RE.search(q):
+        return "oneWeek"
+    if _FRESH_INTENT_RE.search(q) or CURRENT_YEAR in q:
+        return "oneMonth"
+    return "noLimit"
+
+
 def _extract_readable_html(html_text: str, max_chars: int = 2400) -> tuple[str, str]:
     """Trích xuất tiêu đề + nội dung chính (headings, paragraphs, lists, tables) từ HTML."""
     soup = BeautifulSoup(html_text, "html.parser")
@@ -245,16 +304,59 @@ def fetch_page_snippet(url: str, timeout: int = 4, max_chars: int = 1000) -> str
 
 def _refine_query(query: str) -> str:
     q = re.sub(r"\s+", " ", (query or "")).strip(" \t\r\n?!.")
+    if not q:
+        return ""
+
+    q = _BOILERPLATE_PREFIX_RE.sub("", q).strip(" \t\r\n?!.:-") or q
+
     lower = q.lower()
     if ("tỷ lệ sinh" in lower or "ti le sinh" in lower or "mức sinh" in lower) and "dân số" not in lower:
         q = f"{q} dân số Việt Nam"
+
     has_vn_hint = any(
         k in lower for k in ("việt nam", "viet nam", "vietnam", "tp.hcm", "hà nội", "sjc", "pvoil", "petrolimex")
     )
     if is_vietnamese_query(q) and not has_vn_hint and len(q) <= 100:
         if any(k in lower for k in ("giá ", "tỷ giá", "thông tư", "nghị định", "luật", "thời tiết", "tin tức")):
             q = f"{q} Việt Nam"
-    return q
+
+    has_year = bool(re.search(r"\b20\d{2}\b", q))
+    if _FRESH_INTENT_RE.search(q) and not has_year and len(q) <= 90:
+        q = f"{q} {CURRENT_YEAR}"
+
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def _expand_search_queries(base_queries: list[str]) -> list[str]:
+    """Tạo tối đa 3 truy vấn thông minh (tiếng Việt/gốc + biến thể ngắn hoặc tiếng Anh khi cần)."""
+    expanded: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cand: str) -> None:
+        cleaned = re.sub(r"\s+", " ", (cand or "")).strip()
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            expanded.append(cleaned)
+
+    for q in base_queries[:2]:
+        refined = _refine_query(q)
+        _add(refined)
+
+        lower = refined.lower()
+        if is_vietnamese_query(refined) and not _wants_social_search(refined):
+            for vi_term, en_term in _VI_TO_EN_TECH_HINTS:
+                if vi_term in lower:
+                    en_q = f"{en_term} {CURRENT_YEAR}" if _FRESH_INTENT_RE.search(refined) else en_term
+                    _add(en_q)
+                    break
+
+        if len(expanded) >= 3:
+            break
+
+    return expanded[:3]
 
 
 def _filter_irrelevant(items: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
@@ -278,14 +380,15 @@ def _langsearch_search(
     if not api_key:
         return []
 
+    freshness = _infer_langsearch_freshness(query)
     payload: dict[str, Any] = {
         "query": query,
-        "count": max(1, min(max_results + 2, 20)),
-        "freshness": "noLimit",
+        "count": max(1, min(max_results + 2, 12)),
+        "freshness": freshness,
     }
     if deep_mode:
         payload["contents"] = {
-            "text": {"max_characters": 1800},
+            "text": {"max_characters": 1500},
             "highlights": True,
         }
     else:
@@ -338,10 +441,12 @@ def _tavily_search(
     search_depth: str = "basic",
     prefer_vn_domains: bool = True,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Ưu tiên tìm kiếm qua Tavily API nếu có cấu hình TAVILY_API_KEY."""
+    """Tìm kiếm qua Tavily API nếu có cấu hình TAVILY_API_KEY."""
     api_key = _get_tavily_key()
     if not api_key:
         return [], ""
+
+    allow_social = _wants_social_search(query)
 
     def _call(payload: dict[str, Any]) -> dict[str, Any]:
         resp = requests.post(
@@ -358,7 +463,7 @@ def _tavily_search(
 
     try:
         data: dict[str, Any] = {}
-        if prefer_vn_domains and is_vietnamese_query(query):
+        if prefer_vn_domains and is_vietnamese_query(query) and not allow_social:
             data = _call({
                 "query": query,
                 "topic": "general",
@@ -369,14 +474,16 @@ def _tavily_search(
             })
 
         if not (data.get("results") or data.get("answer")):
-            data = _call({
+            payload: dict[str, Any] = {
                 "query": query,
                 "topic": "general",
                 "max_results": max_results + 2,
                 "search_depth": search_depth,
                 "include_answer": True,
-                "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS,
-            })
+            }
+            if not allow_social:
+                payload["exclude_domains"] = _EXCLUDED_SOCIAL_DOMAINS
+            data = _call(payload)
 
         answer = str(data.get("answer") or "").strip()
         raw_items = data.get("results") or []
@@ -540,21 +647,52 @@ def _score_result(item: dict[str, Any], query: str) -> float:
     title = (item.get("title") or "").lower()
     body = (item.get("body") or item.get("snippet") or "").lower()
     url = (item.get("href") or item.get("url") or "").lower()
-    tokens = [t for t in re.findall(r"[\wà-ỹ]+", query.lower()) if len(t) >= 2]
+    pub_date = str(item.get("published_date") or "").lower()
+    combined_text = f"{title} {body}"
+
+    raw_tokens = [t for t in re.findall(r"[\wà-ỹ]+", (query or "").lower()) if len(t) >= 2]
+    key_tokens = [t for t in raw_tokens if t not in _STOP_TOKENS] or raw_tokens
+
     score = 0.0
-    for tok in tokens:
-        if tok in title:
-            score += 2.2
-        if tok in body:
-            score += 1.0
+    matched_keys = 0
+    for tok in key_tokens:
+        in_title = tok in title
+        in_body = tok in body
+        if in_title:
+            score += 2.6
+        if in_body:
+            score += 1.2
+        if in_title or in_body:
+            matched_keys += 1
+
+    if key_tokens:
+        coverage = matched_keys / len(key_tokens)
+        score += coverage * 2.5
+        if coverage < 0.4:
+            score -= 2.5
+
     if any(hint in url for hint in _CREDIBLE_DOMAIN_HINTS):
-        score += 2.0
-    if item.get("published_date"):
+        score += 2.2
+
+    if _wants_social_search(query) and any(
+        dom in url for dom in ("facebook.com", "tiktok.com", "threads.net", "reddit.com")
+    ):
+        score += 2.4
+
+    is_fresh_query = bool(_FRESH_INTENT_RE.search(query or "") or CURRENT_YEAR in (query or ""))
+    if CURRENT_YEAR in pub_date or f"/{CURRENT_YEAR}/" in url or f"-{CURRENT_YEAR}-" in url or CURRENT_YEAR in combined_text:
+        score += 1.8 if is_fresh_query else 0.7
+    elif is_fresh_query:
+        old_years = [y for y in re.findall(r"\b(202[0-5])\b", f"{pub_date} {url} {title}")]
+        if old_years:
+            score -= 2.0
+
+    if pub_date:
         score += 0.6
     if len(body) > 150:
         score += 0.5
     if item.get("source") == "LangSearch":
-        score += 1.3
+        score += 1.4
     elif item.get("source") == "Tavily":
         score += 1.2
     elif item.get("source") == "Google/SerpAPI":
@@ -640,13 +778,15 @@ def search_web(
     all_raw: list[dict[str, Any]] = list(direct_results)
     tavily_answers: list[str] = []
 
-    search_queries = []
+    stripped_queries = []
     for q in raw_queries[:3]:
         stripped = _URL_RE.sub("", q).strip()
         if stripped:
-            search_queries.append(stripped)
+            stripped_queries.append(stripped)
+
+    search_queries = _expand_search_queries(stripped_queries) if stripped_queries else []
     if not search_queries and not direct_results:
-        search_queries = raw_queries[:1]
+        search_queries = _expand_search_queries(raw_queries[:1]) or raw_queries[:1]
 
     if search_queries:
         if len(search_queries) == 1:
