@@ -1,0 +1,73 @@
+# VTUS AI — Dual Light/Dark Theme (supports Streamlit appearance toggle)
+[theme]
+font = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 14
+baseFontWeight = 400
+codeFontSize = "0.85rem"
+headingFontSizes = ["28px", "22px", "18px", "15px", "14px", "12px"]
+headingFontWeights = [700, 600, 600, 600, 500, 500]
+baseRadius = "0.65rem"
+buttonRadius = "0.55rem"
+showWidgetBorder = true
+showSidebarBorder = true
+linkUnderline = false
+paddingTop = "1rem"
+paddingBottom = "1.5rem"
+
+[theme.sidebar]
+paddingTop = "1rem"
+paddingBottom = "1.5rem"
+
+[theme.light]
+primaryColor = "#4F46E5"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F5F8"
+codeBackgroundColor = "#F1F3F7"
+textColor = "#111827"
+linkColor = "#4338CA"
+borderColor = "#E5E7EB"
+codeTextColor = "#1F2937"
+blueColor = "#2563EB"
+greenColor = "#16A34A"
+yellowColor = "#CA8A04"
+orangeColor = "#EA580C"
+redColor = "#DC2626"
+violetColor = "#7C3AED"
+grayColor = "#6B7280"
+
+[theme.dark]
+primaryColor = "#6366F1"
+backgroundColor = "#0B0D14"
+secondaryBackgroundColor = "#151823"
+codeBackgroundColor = "#1B1F2E"
+textColor = "#F3F4F6"
+linkColor = "#A5B4FC"
+borderColor = "#262B3D"
+codeTextColor = "#E5E7EB"
+blueColor = "#60A5FA"
+greenColor = "#34D399"
+yellowColor = "#FACC15"
+orangeColor = "#FB923C"
+redColor = "#F87171"
+violetColor = "#A78BFA"
+grayColor = "#9CA3AF"
+
+[theme.light.sidebar]
+backgroundColor = "#F8F9FC"
+secondaryBackgroundColor = "#EEF0F6"
+codeBackgroundColor = "#E5E7EB"
+textColor = "#111827"
+borderColor = "#E5E7EB"
+primaryColor = "#4F46E5"
+linkColor = "#4338CA"
+
+[theme.dark.sidebar]
+backgroundColor = "#0F121C"
+secondaryBackgroundColor = "#181C2A"
+codeBackgroundColor = "#23283B"
+textColor = "#F3F4F6"
+borderColor = "#262B3D"
+primaryColor = "#6366F1"
+linkColor = "#A5B4FC"

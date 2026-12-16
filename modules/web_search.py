@@ -14,6 +14,8 @@ from bs4 import BeautifulSoup
 from duckduckgo_search import DDGS
 import requests
 
+from modules.security import validate_outbound_url
+
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 try:
@@ -208,15 +210,35 @@ def _extract_readable_html(html_text: str, max_chars: int = 2400) -> tuple[str, 
     return page_title, body
 
 
+def _safe_http_get(url: str, timeout: int = 6, max_redirects: int = 3) -> requests.Response | None:
+    """Thực hiện GET có kiểm tra SSRF ở từng bước redirect."""
+    current_url = url
+    for _ in range(max_redirects + 1):
+        ok, _ = validate_outbound_url(current_url)
+        if not ok:
+            return None
+        resp = requests.get(current_url, headers=HEADERS, timeout=timeout, allow_redirects=False)
+        if resp.is_redirect or resp.is_permanent_redirect or resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("Location", "").strip()
+            if not loc:
+                return None
+            current_url = urllib.parse.urljoin(current_url, loc)
+            continue
+        return resp
+    return None
+
+
 def fetch_url_content(url: str, timeout: int = 6, max_chars: int = 2400) -> dict[str, str]:
-    """Đọc nội dung sạch từ một URL cụ thể."""
+    """Đọc nội dung sạch từ một URL cụ thể (có kiểm tra chống SSRF)."""
     if not url or not url.startswith(("http://", "https://")):
         return {"url": url, "title": "", "content": ""}
     # Bỏ qua link redirect mã hóa của Google News RSS (không phải bài gốc trực tiếp)
     if "news.google.com/rss/articles/" in url:
         return {"url": url, "title": "", "content": ""}
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
+        resp = _safe_http_get(url, timeout=timeout)
+        if resp is None:
+            return {"url": url, "title": "", "content": ""}
         resp.raise_for_status()
         ctype = resp.headers.get("Content-Type", "").lower()
         if "text/html" not in ctype and "application/xhtml" not in ctype:

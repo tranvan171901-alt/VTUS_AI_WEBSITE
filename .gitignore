@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Secrets & local env (KHÔNG đẩy lên GitHub)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local user data, archives & chat sessions
+data/
+modules.zip

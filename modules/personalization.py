@@ -54,7 +54,7 @@ DEFAULT_PROFILE: Dict[str, str] = {
 
 
 def load_profile() -> Dict[str, str]:
-    raw = storage._read_json(PROFILE_FILE, {})
+    raw = storage._read_json_safe(PROFILE_FILE, {})
     profile = dict(DEFAULT_PROFILE)
     if isinstance(raw, dict):
         for k in DEFAULT_PROFILE:
