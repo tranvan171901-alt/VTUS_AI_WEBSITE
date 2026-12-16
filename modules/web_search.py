@@ -52,7 +52,7 @@ _VN_TRUSTED_DOMAINS: list[str] = [
     "vietnamnet.vn", "laodong.vn", "nld.com.vn", "baochinhphu.vn",
     "vtv.vn", "vov.vn", "cafef.vn", "vneconomy.vn",
     "petrolimex.com.vn", "pvoil.com.vn", "sjc.com.vn",
-    "thuvienphapluat.vn", "vi.wikipedia.org",
+    "thuvienphapluat.vn", "vi.wikipedia.org","24h.com.vn"
 ]
 
 _EXCLUDED_SOCIAL_DOMAINS: list[str] = [
