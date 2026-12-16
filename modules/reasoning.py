@@ -43,7 +43,7 @@ ANTI_HALLUCINATION_LINK_RULE = """
 - Tuyệt đối KHÔNG tự bịa, suy đoán hoặc ghép đường dẫn URL, slug bài viết, đường dẫn trang chủ thành đường dẫn bài viết cụ thể, hay mã DOI (10.xxxx/...).
 - CHỈ được trích dẫn URL hoặc mã DOI xuất hiện nguyên văn trong dữ liệu tìm kiếm hoặc tài liệu được cung cấp ở lượt này.
 - Nếu không có link trực tiếp hoặc mã DOI được xác thực trong kết quả tra cứu, hãy nêu rõ tên nguồn/cơ quan/báo/tạp chí và ghi thẳng là chưa có liên kết trực tiếp hoặc mã DOI được xác minh — tuyệt đối không bịa link để "cho đầy đủ".
-- Với tin tức hoặc sự kiện cập nhật, ưu tiên thông tin có mốc thời gian rõ ràng (2026) và phân biệt rõ nguồn chính thức với ý kiến trên mạng xã hội/cộng đồng.
+- Với tin tức hoặc sự kiện cập nhật, ưu tiên thông tin có mốc thời gian rõ ràng và phân biệt rõ nguồn chính thức với ý kiến trên mạng xã hội/cộng đồng.
 """.strip()
 
 _EXTENDED_WEB_RE = re.compile(
@@ -241,6 +241,8 @@ def run_reasoning_pipeline(
     search_mode: str = "auto",
     cross_verify: bool = False,
     stop_event: threading.Event | None = None,
+    is_word_mode: bool = False,
+    active_word_context: str = "",
 ) -> Iterator[Tuple[str, Any]]:
     """
     Điều phối pipeline Tìm kiếm + Suy luận của VTUS AI.
@@ -273,7 +275,7 @@ def run_reasoning_pipeline(
         raw_user_query,
         history=history_slice,
         search_mode=s_mode,
-        has_docs=bool(doc_context or "=== " in effective_prompt),
+        has_docs=bool(doc_context or active_word_context or "=== " in effective_prompt),
     )
 
     direct_urls = web_search.extract_urls(raw_user_query)
@@ -290,7 +292,10 @@ def run_reasoning_pipeline(
         and mode not in ("council",)
         and not has_search_api
         and brain._KEYS["gemini"]()
-        and (norm_selected.startswith("gemini:") or (norm_selected == brain.AUTO_MODEL_ID and brain.PREFER_GEMINI_GOOGLE_SEARCH))
+        and (
+            norm_selected.startswith("gemini:")
+            or (norm_selected == brain.AUTO_MODEL_ID and brain.PREFER_GEMINI_GOOGLE_SEARCH)
+        )
     )
 
     if will_search and prefer_native_gemini_grounding:
@@ -317,7 +322,11 @@ def run_reasoning_pipeline(
         if res.get("ok"):
             search_context = str(res.get("context_text") or "").strip()
             search_sources = [s for s in (res.get("results") or []) if isinstance(s, dict)]
-            allowed_urls = [str(s.get("url") or "").strip() for s in search_sources if str(s.get("url") or "").strip()]
+            allowed_urls = [
+                str(s.get("url") or "").strip()
+                for s in search_sources
+                if str(s.get("url") or "").strip()
+            ]
             web_note = (
                 f"Đã tổng hợp {len(search_sources)} nguồn Internet"
                 + (f" ({len(queries_used)} truy vấn)" if len(queries_used) > 1 else "")
@@ -329,7 +338,12 @@ def run_reasoning_pipeline(
                 title = src.get("title") or "Nguồn"
                 url = src.get("url") or ""
                 detail_lines.append(f"{idx}. [{title}]({url})" if url else f"{idx}. {title}")
-            yield ("step_done", "search", f"Đã tra cứu {len(search_sources)} nguồn web", "\n\n".join(detail_lines))
+            yield (
+                "step_done",
+                "search",
+                f"Đã tra cứu {len(search_sources)} nguồn web",
+                "\n\n".join(detail_lines),
+            )
         else:
             err = str(res.get("error") or "Không có kết quả").strip()
             web_note = f"Tra cứu web chưa có kết quả ({err})"
@@ -342,13 +356,20 @@ def run_reasoning_pipeline(
         if _stopped():
             return
 
-    combined_persona = "\n\n".join(p for p in [persona_instruction, ANTI_HALLUCINATION_LINK_RULE] if p and p.strip())
+    merged_doc_context = (doc_context or "").strip()
+    if is_word_mode and (active_word_context or "").strip():
+        word_ctx_block = f"[Tài liệu Word đang mở]\n{(active_word_context or '').strip()[:5000]}"
+        merged_doc_context = f"{merged_doc_context}\n\n{word_ctx_block}".strip()
+
+    combined_persona = "\n\n".join(
+        p for p in [persona_instruction, ANTI_HALLUCINATION_LINK_RULE] if p and p.strip()
+    )
     system_prompt = brain.build_system_instruction(
         long_term_memory=long_term_memory,
         search_context=search_context,
         persona_instruction=combined_persona,
         reasoning_mode=mode,
-        doc_context=doc_context,
+        doc_context=merged_doc_context,
     )
 
     # 2) Điều phối suy luận theo chế độ
@@ -422,8 +443,20 @@ def run_reasoning_pipeline(
                         yield ("chunk", sanitize_unverified_links(str(payload), allowed_urls))
 
                 labels = " + ".join(brain.format_target_label(m) for m in drafts)
-                yield ("step_done", "synth", "Đã tổng hợp kết quả Hội đồng AI", f"Tổng hợp bởi {brain.format_target_label(used_synth)}")
-                yield ("meta", {"model_used": f"Hội đồng AI ({labels})", "mode": mode, "queries": queries_used})
+                yield (
+                    "step_done",
+                    "synth",
+                    "Đã tổng hợp kết quả Hội đồng AI",
+                    f"Tổng hợp bởi {brain.format_target_label(used_synth)}",
+                )
+                yield (
+                    "meta",
+                    {
+                        "model_used": f"Hội đồng AI ({labels})",
+                        "mode": mode,
+                        "queries": queries_used,
+                    },
+                )
                 return
             elif len(drafts) == 1:
                 only_m, only_txt = next(iter(drafts.items()))
@@ -432,7 +465,12 @@ def run_reasoning_pipeline(
                 yield ("meta", {"model_used": brain.format_target_label(only_m), "mode": mode, "queries": queries_used})
                 return
             else:
-                yield ("step_done", "council", "Chuyển về chế độ đơn model dự phòng", "Không đủ model phản hồi song song.")
+                yield (
+                    "step_done",
+                    "council",
+                    "Chuyển về chế độ đơn model dự phòng",
+                    "Không đủ model phản hồi song song.",
+                )
 
     # Chế độ Suy luận sâu + Tự kiểm chứng chéo (2 bước qua 2 nhà)
     if mode == "deep" and cross_verify and not has_media:
@@ -488,7 +526,12 @@ def run_reasoning_pipeline(
                 elif kind == "text":
                     yield ("chunk", sanitize_unverified_links(str(payload), allowed_urls))
 
-            yield ("step_done", "verify", "Đã kiểm chứng & hoàn thiện", f"Kiểm chứng bởi {brain.format_target_label(used_verifier)}")
+            yield (
+                "step_done",
+                "verify",
+                "Đã kiểm chứng & hoàn thiện",
+                f"Kiểm chứng bởi {brain.format_target_label(used_verifier)}",
+            )
             yield (
                 "meta",
                 {
@@ -499,7 +542,12 @@ def run_reasoning_pipeline(
             )
             return
         elif draft_text.strip():
-            yield ("step_done", "draft", f"Hoàn tất phân tích ({brain.format_target_label(draft_model)})", "Trả kết quả trực tiếp.")
+            yield (
+                "step_done",
+                "draft",
+                f"Hoàn tất phân tích ({brain.format_target_label(draft_model)})",
+                "Trả kết quả trực tiếp.",
+            )
             yield ("chunk", draft_text)
             yield ("meta", {"model_used": brain.format_target_label(draft_model), "mode": mode, "queries": queries_used})
             return
