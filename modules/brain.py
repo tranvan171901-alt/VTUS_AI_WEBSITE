@@ -1,15 +1,23 @@
 from __future__ import annotations
 
-# modules/brain.py - Bản web đa nhà cung cấp (Groq, NVIDIA NIM, Gemini, OpenRouter)
+"""
+modules/brain.py
+Tầng kết nối đa nhà cung cấp AI (Groq, NVIDIA NIM, Gemini, OpenRouter).
+- Tích hợp cấu hình thống nhất từ modules.config
+- Tích hợp modules.model_router (phân loại nhiệm vụ, chọn model, telemetry & cooldown)
+- Che giấu API key khỏi thông báo lỗi/log qua modules.security
+- Hỗ trợ streaming thinking + text, retry thông minh, timeout control và fallback an toàn.
+"""
+
 import base64
+from contextlib import contextmanager
 from datetime import datetime
 import json
 import logging
 import mimetypes
-import os
-from pathlib import Path
-import re
+import threading
 import time
+import re
 from typing import Any, Dict, Iterator, List, Tuple
 import urllib.error
 import urllib.parse
@@ -17,10 +25,14 @@ import urllib.request
 
 try:
     import httpx
+
     HAS_HTTPX = True
 except ImportError:
     httpx = None  # type: ignore
     HAS_HTTPX = False
+
+from modules import config, model_router
+from modules.security import redact_secrets
 
 logging.basicConfig(
     level=logging.INFO,
@@ -30,37 +42,6 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("brain")
 
-_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
-try:
-    from dotenv import load_dotenv
-    load_dotenv(dotenv_path=_ENV_PATH, override=False)
-except ImportError:
-    pass
-
-
-def _parse_dotenv_file(env_path: Path) -> Dict[str, str]:
-    parsed: Dict[str, str] = {}
-    if not env_path.is_file():
-        return parsed
-    try:
-        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            k = key.strip()
-            v = val.strip()
-            if len(v) >= 2 and ((v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'"))):
-                v = v[1:-1]
-            if k:
-                parsed[k] = v
-    except Exception:
-        pass
-    return parsed
-
-
-_LOCAL_ENV: Dict[str, str] = _parse_dotenv_file(_ENV_PATH)
-
 try:
     from modules.doc_reader import extract_text_from_uploaded_file
 except Exception as _exc:
@@ -68,106 +49,48 @@ except Exception as _exc:
     log.warning("Không nạp được modules.doc_reader (%s)", type(_exc).__name__)
 
 
-def _get_secret(key: str, default: str = "") -> str:
-    val = (os.getenv(key) or "").strip()
-    if val:
-        return val
-    try:
-        import streamlit as st  # type: ignore
-        if hasattr(st, "secrets") and key in st.secrets:
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    if key in _LOCAL_ENV and _LOCAL_ENV[key].strip():
-        return _LOCAL_ENV[key].strip()
-    return default
+# Re-export các helper & hằng số cấu hình để tương thích ngược tuyệt đối
+_get_secret = config._get_secret
+_num = config._num
+_bool = config._bool
+_split_keys = config._split_keys
+_get_gemini_keys = config._get_gemini_keys
 
+GROQ_API_KEY = config.GROQ_API_KEY
+NVIDIA_API_KEY = config.NVIDIA_API_KEY
+GEMINI_API_KEYS: List[str] = config.GEMINI_API_KEYS
+GEMINI_API_KEY = config.GEMINI_API_KEY
+OPENROUTER_API_KEY = config.OPENROUTER_API_KEY
+TAVILY_API_KEY = config.TAVILY_API_KEY
+SEARCH_API_KEY = config.SEARCH_API_KEY
 
-def _num(key: str, default, cast=int):
-    try:
-        return cast(_get_secret(key, str(default)) or default)
-    except (TypeError, ValueError):
-        return default
+GEMINI_MODEL_1 = config.GEMINI_MODEL_1
+GROQ_MODEL_1 = config.GROQ_MODEL_1
+GROQ_MODEL_2 = config.GROQ_MODEL_2
+NVIDIA_MODEL_1 = config.NVIDIA_MODEL_1
+NVIDIA_MODEL_2 = config.NVIDIA_MODEL_2
+NVIDIA_MODEL_3 = config.NVIDIA_MODEL_3
+OPENROUTER_FREE_AUTO = config.OPENROUTER_FREE_AUTO
+OPENROUTER_GEMMA_FREE = config.OPENROUTER_GEMMA_FREE
 
+MAX_HISTORY_TURNS = config.MAX_HISTORY_TURNS
+MAX_MESSAGE_CHARS = config.MAX_MESSAGE_CHARS
+MAX_OUTPUT_TOKENS = config.MAX_OUTPUT_TOKENS
+REQUEST_TIMEOUT = config.REQUEST_TIMEOUT
+SEARCH_TIMEOUT = config.SEARCH_TIMEOUT
+MAX_DOC_CHARS = config.MAX_DOC_CHARS
+WEB_SEARCH_MODE = config.WEB_SEARCH_MODE
+ALLOW_CROSS_PROVIDER_FALLBACK = config.ALLOW_CROSS_PROVIDER_FALLBACK
+PREFER_GEMINI_GOOGLE_SEARCH = config.PREFER_GEMINI_GOOGLE_SEARCH
+GROQ_REASONING_EFFORT = config.GROQ_REASONING_EFFORT
 
-def _bool(key: str, default: bool = True) -> bool:
-    raw = _get_secret(key, "").strip().lower()
-    if not raw:
-        return default
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    return default
-
-
-def _split_keys(raw: str) -> List[str]:
-    if not raw:
-        return []
-    return [p.strip() for p in re.split(r"[\s,;]+", raw.strip()) if p and p.strip()]
-
-
-def _get_gemini_keys() -> List[str]:
-    keys: List[str] = []
-    for name in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEYS"):
-        for k in _split_keys(_get_secret(name)):
-            if k not in keys:
-                keys.append(k)
-    return keys
-
-
-# ----------------------------------------------------------------------
-# Cấu hình API Keys & Model miễn phí (Groq, NVIDIA NIM, Gemini, OpenRouter)
-# ----------------------------------------------------------------------
-GROQ_API_KEY = _get_secret("GROQ_API_KEY")
-NVIDIA_API_KEY = _get_secret("NVIDIA_API_KEY")
-GEMINI_API_KEYS: List[str] = _get_gemini_keys()
-GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
-OPENROUTER_API_KEY = _get_secret("OPENROUTER_API_KEY")
-TAVILY_API_KEY = _get_secret("TAVILY_API_KEY")
-SEARCH_API_KEY = TAVILY_API_KEY or _get_secret("SERPAPI_KEY")
-
-GEMINI_MODEL_1 = _get_secret("GEMINI_MODEL_1", "gemini-2.5-flash")
-GROQ_MODEL_1 = _get_secret("GROQ_MODEL_1", "openai/gpt-oss-120b")
-GROQ_MODEL_2 = _get_secret("GROQ_MODEL_2", "openai/gpt-oss-20b")
-NVIDIA_MODEL_1 = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3-nano-30b-a3b")
-NVIDIA_MODEL_2 = _get_secret("NVIDIA_MODEL_2", "meta/llama-3.3-70b-instruct")
-NVIDIA_MODEL_3 = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-r1-distill-qwen-32b")
-OPENROUTER_FREE_AUTO = _get_secret("OPENROUTER_FREE_AUTO", "openrouter/free")
-OPENROUTER_GEMMA_FREE = _get_secret("OPENROUTER_GEMMA_FREE") or _get_secret(
-    "OPENROUTER_VISION_FREE", "google/gemma-3-27b-it:free"
-)
-
-MAX_HISTORY_TURNS = _num("MAX_HISTORY_TURNS", 16)
-MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 12000)
-MAX_OUTPUT_TOKENS = _num("MAX_OUTPUT_TOKENS", 8192)
-REQUEST_TIMEOUT = _num("LLM_TIMEOUT_SECONDS", 60.0, float)
-SEARCH_TIMEOUT = _num("SEARCH_TIMEOUT_SECONDS", 10.0, float)
-MAX_DOC_CHARS = _num("MAX_DOC_CHARS", 60000)
-WEB_SEARCH_MODE = _get_secret("WEB_SEARCH_MODE", "auto").lower()
-ALLOW_CROSS_PROVIDER_FALLBACK = _bool("ALLOW_CROSS_PROVIDER_FALLBACK", True)
-PREFER_GEMINI_GOOGLE_SEARCH = _bool("PREFER_GEMINI_GOOGLE_SEARCH", True)
-GROQ_REASONING_EFFORT = _get_secret("GROQ_REASONING_EFFORT", "medium").lower()
-
-AUTO_MODEL_ID = "auto:smart"
+AUTO_MODEL_ID = config.AUTO_MODEL_ID
+MODEL_OPTIONS: Dict[str, str] = config.MODEL_OPTIONS
+DEFAULT_MODEL = config.DEFAULT_MODEL
 
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 _DOC_BLOCK_HEADER = "Dựa vào nội dung tệp dưới đây để trả lời:\n\n"
 _DOC_QUESTION_SEP = "\n\n=== CÂU HỎI ===\n"
-
-MODEL_OPTIONS: Dict[str, str] = {
-    "Auto (Thông minh)": AUTO_MODEL_ID,
-    "Groq 20B (Nhanh)": f"groq:{GROQ_MODEL_2}",
-    "NV Nemotron 30B (Nhanh)": f"nvidia:{NVIDIA_MODEL_1}",
-    "Gemini 2.5 Flash (Search & Ảnh)": f"gemini:{GEMINI_MODEL_1}",
-    "Groq 120B (Suy luận mạnh)": f"groq:{GROQ_MODEL_1}",
-    "NV Llama 3.3 70B": f"nvidia:{NVIDIA_MODEL_2}",
-    "NV DeepSeek Distill 32B": f"nvidia:{NVIDIA_MODEL_3}",
-    "OR Auto Free": f"openrouter:{OPENROUTER_FREE_AUTO}",
-    "OR Gemma 27B Free": f"openrouter:{OPENROUTER_GEMMA_FREE}",
-}
-
-DEFAULT_MODEL = AUTO_MODEL_ID
 
 _PRIORITY_ORDER: tuple[str, ...] = (
     f"groq:{GROQ_MODEL_2}",
@@ -186,24 +109,33 @@ FALLBACK_ORDER: Dict[str, tuple[str, ...]] = {
 }
 FALLBACK_ORDER[AUTO_MODEL_ID] = _PRIORITY_ORDER
 
+_STATE_LOCK = threading.RLock()
+_COOLDOWN: Dict[str, float] = {}
+_KEY_COOLDOWN: Dict[str, float] = {}
 _HTTP: Any = None
+
+
+def _safe_error_text(text: str) -> str:
+    return redact_secrets(text, config.all_configured_secrets())
 
 
 def _http() -> Any:
     global _HTTP
     if not HAS_HTTPX:
         return None
-    if _HTTP is None or _HTTP.is_closed:
-        _HTTP = httpx.Client(
-            timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=10.0),
-            follow_redirects=True,
-        )
-    return _HTTP
+    with _STATE_LOCK:
+        if _HTTP is None or _HTTP.is_closed:
+            _HTTP = httpx.Client(
+                timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=10.0),
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                follow_redirects=True,
+            )
+        return _HTTP
 
 
 class LLMError(RuntimeError):
     def __init__(self, message: str, status: int | None = None, retry_after: float | None = None):
-        super().__init__(message)
+        super().__init__(_safe_error_text(message))
         self.status = status
         self.retry_after = retry_after
 
@@ -235,6 +167,7 @@ class _SimpleResponse:
         return None
 
 
+@contextmanager
 def _post_json(
     url: str,
     headers: Dict[str, str],
@@ -242,13 +175,24 @@ def _post_json(
     params: Dict[str, Any] | None = None,
     stream: bool = False,
     timeout: float | None = None,
-) -> Any:
+) -> Iterator[Any]:
     req_timeout = timeout or REQUEST_TIMEOUT
     client = _http()
     if client is not None and timeout is None:
-        if stream:
-            return client.stream("POST", url, params=params, headers=headers, json=payload)
-        return client.post(url, params=params, headers=headers, json=payload)
+        try:
+            if stream:
+                with client.stream("POST", url, params=params, headers=headers, json=payload) as resp:
+                    yield resp
+                return
+            resp = client.post(url, params=params, headers=headers, json=payload)
+            yield resp
+            return
+        except Exception as exc:
+            if HAS_HTTPX and isinstance(exc, httpx.TimeoutException):
+                raise LLMError(f"Hết thời gian chờ phản hồi từ nhà cung cấp ({req_timeout:.0f}s).", status=504) from exc
+            if HAS_HTTPX and isinstance(exc, httpx.RequestError):
+                raise LLMError(f"Lỗi kết nối tới nhà cung cấp: {exc}", status=503) from exc
+            raise
 
     full_url = url
     if params:
@@ -262,24 +206,33 @@ def _post_json(
     )
     try:
         with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-            return _SimpleResponse(resp.status, resp.read(), dict(resp.headers))
+            yield _SimpleResponse(resp.status, resp.read(), dict(resp.headers))
     except urllib.error.HTTPError as exc:
         raw = exc.read() if hasattr(exc, "read") else b""
-        return _SimpleResponse(exc.code, raw, dict(exc.headers or {}))
+        yield _SimpleResponse(exc.code, raw, dict(exc.headers or {}))
+    except TimeoutError as exc:
+        raise LLMError(f"Hết thời gian chờ phản hồi ({req_timeout:.0f}s).", status=504) from exc
     except urllib.error.URLError as exc:
-        raise LLMError(f"Lỗi kết nối mạng: {exc.reason}") from exc
+        raise LLMError(f"Lỗi kết nối mạng: {exc.reason}", status=503) from exc
 
 
 def _check(resp: Any, label: str) -> None:
     if resp.status_code < 400:
         return
     if hasattr(resp, "read"):
-        resp.read()
+        try:
+            resp.read()
+        except Exception:
+            pass
     try:
         retry_after = float((resp.headers or {}).get("retry-after", ""))
     except ValueError:
         retry_after = None
-    raise LLMError(f"{label} HTTP {resp.status_code}: {resp.text[:250]}", resp.status_code, retry_after)
+    raise LLMError(
+        _safe_error_text(f"{label} HTTP {resp.status_code}: {resp.text[:250]}"),
+        resp.status_code,
+        retry_after,
+    )
 
 
 def _sse_json(resp: Any) -> Iterator[Dict[str, Any]]:
@@ -301,7 +254,10 @@ def _sse_json(resp: Any) -> Iterator[Dict[str, Any]]:
         if err:
             code = err.get("code") if isinstance(err, dict) else None
             msg = err.get("message") if isinstance(err, dict) else err
-            raise LLMError(f"Lỗi luồng: {str(msg)[:250]}", code if isinstance(code, int) else None)
+            raise LLMError(
+                _safe_error_text(f"Lỗi luồng: {str(msg)[:250]}"),
+                code if isinstance(code, int) else None,
+            )
         yield obj
 
 
@@ -419,7 +375,7 @@ def web_search(query: str, max_results: int = 4, deep_read: bool = False) -> Tup
             elif isinstance(res, str) and res.strip():
                 return res.strip(), []
     except Exception as exc:
-        log.warning("modules.web_search lỗi: %s", exc)
+        log.warning("modules.web_search lỗi: %s", _safe_error_text(str(exc)))
     return "", []
 
 
@@ -553,6 +509,7 @@ class BaseModelClient:
         self._override_key = (api_key or "").strip() if api_key is not None else None
         self.max_tokens = max_tokens or MAX_OUTPUT_TOKENS
         self.reasoning_effort = (reasoning_effort or "").strip().lower()
+        self.last_usage: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
 
     def _api_key(self) -> str:
         raise NotImplementedError
@@ -593,6 +550,7 @@ class _OpenAICompatClient(BaseModelClient):
         messages: List[Dict[str, Any]],
         stream: bool,
         include_reasoning: bool = True,
+        include_usage: bool = True,
     ) -> Dict[str, Any]:
         normalized: List[Dict[str, Any]] = []
         for m in messages:
@@ -607,6 +565,8 @@ class _OpenAICompatClient(BaseModelClient):
             "max_tokens": self.max_tokens,
             "stream": stream,
         }
+        if stream and include_usage:
+            payload["stream_options"] = {"include_usage": True}
         payload.update(self._extra_payload(include_reasoning=include_reasoning))
         return payload
 
@@ -615,17 +575,36 @@ class _OpenAICompatClient(BaseModelClient):
         messages: List[Dict[str, Any]],
         use_grounding: bool = False,
     ) -> Iterator[Tuple[str, str]]:
-        attempts = [True, False] if self._extra_payload(include_reasoning=True) else [False]
-        for idx, include_reasoning in enumerate(attempts):
-            payload = self._build_payload(messages, stream=True, include_reasoning=include_reasoning)
+        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        has_extra = bool(self._extra_payload(include_reasoning=True))
+        attempts: List[Tuple[bool, bool]] = (
+            [(True, True), (False, True), (False, False)]
+            if has_extra
+            else [(False, True), (False, False)]
+        )
+        for idx, (include_reasoning, include_usage) in enumerate(attempts):
+            payload = self._build_payload(
+                messages,
+                stream=True,
+                include_reasoning=include_reasoning,
+                include_usage=include_usage,
+            )
             splitter = _ThinkTagSplitter()
             with _post_json(self.ENDPOINT, headers=self._headers(), payload=payload, stream=True) as resp:
-                if resp.status_code == 400 and include_reasoning and idx + 1 < len(attempts):
+                if resp.status_code == 400 and idx + 1 < len(attempts):
                     if hasattr(resp, "read"):
                         resp.read()
                     continue
                 _check(resp, self.LABEL)
                 for chunk in _sse_json(resp):
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        self.last_usage["prompt_tokens"] = int(
+                            usage.get("prompt_tokens") or self.last_usage["prompt_tokens"]
+                        )
+                        self.last_usage["completion_tokens"] = int(
+                            usage.get("completion_tokens") or self.last_usage["completion_tokens"]
+                        )
                     choices = chunk.get("choices") or []
                     first = choices[0] if choices and isinstance(choices[0], dict) else {}
                     delta = first.get("delta") or {}
@@ -682,6 +661,7 @@ class OpenRouterClient(_OpenAICompatClient):
         messages: List[Dict[str, Any]],
         stream: bool,
         include_reasoning: bool = True,
+        include_usage: bool = True,
     ) -> Dict[str, Any]:
         normalized: List[Dict[str, Any]] = []
         for m in messages:
@@ -708,6 +688,8 @@ class OpenRouterClient(_OpenAICompatClient):
             "max_tokens": self.max_tokens,
             "stream": stream,
         }
+        if stream and include_usage:
+            payload["stream_options"] = {"include_usage": True}
         payload.update(self._extra_payload(include_reasoning=include_reasoning))
         return payload
 
@@ -801,6 +783,7 @@ class GeminiClient(BaseModelClient):
         messages: List[Dict[str, Any]],
         use_grounding: bool = False,
     ) -> Iterator[Tuple[str, str]]:
+        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
         url = self.STREAM_ENDPOINT.format(model=self.model)
         configs = (
             [(True, True), (False, True), (False, False)]
@@ -818,6 +801,14 @@ class GeminiClient(BaseModelClient):
                     continue
                 _check(resp, self.LABEL)
                 for chunk in _sse_json(resp):
+                    um = chunk.get("usageMetadata")
+                    if isinstance(um, dict):
+                        self.last_usage["prompt_tokens"] = int(
+                            um.get("promptTokenCount") or self.last_usage["prompt_tokens"]
+                        )
+                        self.last_usage["completion_tokens"] = int(
+                            um.get("candidatesTokenCount") or self.last_usage["completion_tokens"]
+                        )
                     cands = chunk.get("candidates") or []
                     if not cands or not isinstance(cands[0], dict):
                         continue
@@ -863,12 +854,20 @@ _KEYS = {
 }
 
 
+def get_model_options() -> Dict[str, str]:
+    opts = model_router.get_model_options()
+    return opts or dict(MODEL_OPTIONS)
+
+
 def _normalize_model_target(model_name: str | None) -> str:
     raw = (model_name or "").strip()
     if not raw:
         return DEFAULT_MODEL
     if raw == AUTO_MODEL_ID or raw.lower() == "auto":
         return AUTO_MODEL_ID
+    opts = get_model_options()
+    if raw in opts:
+        return opts[raw]
     if raw in MODEL_OPTIONS:
         return MODEL_OPTIONS[raw]
     if ":" in raw and raw.split(":", 1)[0] in _PROVIDERS:
@@ -989,9 +988,6 @@ def build_enriched_prompt(
     return q, note_str, media_parts
 
 
-_COOLDOWN: Dict[str, float] = {}
-_KEY_COOLDOWN: Dict[str, float] = {}
-
 _COMPLEX_QUERY_RE = re.compile(
     r"```|def\s+\w+|class\s+\w+|SELECT\s+.+FROM|traceback|exception|debug|tối ưu|kiến trúc|phân tích"
     r"|chứng minh|giải thích chi tiết|so sánh|kế hoạch|báo cáo|tiểu luận|hợp đồng|lập luận|tại sao"
@@ -1007,6 +1003,8 @@ def _is_complex_query(text: str) -> bool:
 
 def get_provider_status() -> List[Dict[str, Any]]:
     """Trả về trạng thái sẵn sàng & cooldown của 4 nhà AI miễn phí + Search API."""
+    with _STATE_LOCK:
+        cd_snapshot = dict(_COOLDOWN)
     now = time.monotonic()
     items: List[Dict[str, Any]] = []
     gemini_keys = _get_gemini_keys() or ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
@@ -1019,7 +1017,7 @@ def get_provider_status() -> List[Dict[str, Any]]:
     ]
     for label, target, prov, models_desc in specs:
         has_k = bool(_KEYS[prov]())
-        wait_sec = max(0, int(_COOLDOWN.get(target, 0.0) - now))
+        wait_sec = max(0, int(cd_snapshot.get(target, 0.0) - now))
         items.append({
             "name": label,
             "provider": prov,
@@ -1044,6 +1042,9 @@ def get_provider_status() -> List[Dict[str, Any]]:
 def format_target_label(target: str) -> str:
     if not target:
         return "VTUS AI"
+    spec = model_router.get_model_spec(target)
+    if spec and spec.get("label"):
+        return str(spec["label"])
     for label, val in MODEL_OPTIONS.items():
         if val == target:
             return label
@@ -1064,82 +1065,47 @@ def _resolve_candidates(
     reasoning_mode: str = "balanced",
     has_preloaded_search: bool = False,
     is_complex: bool = False,
+    query_text: str = "",
 ) -> List[str]:
-    if primary == AUTO_MODEL_ID:
-        if media_parts:
-            ordered = [f"gemini:{GEMINI_MODEL_1}"]
-            if _has_only_image_media(media_parts):
-                ordered.append(f"openrouter:{OPENROUTER_GEMMA_FREE}")
-        elif want_web and not has_preloaded_search and PREFER_GEMINI_GOOGLE_SEARCH and _KEYS["gemini"]():
-            ordered = [
-                f"gemini:{GEMINI_MODEL_1}",
-                f"groq:{GROQ_MODEL_1}",
-                f"nvidia:{NVIDIA_MODEL_2}",
-                f"groq:{GROQ_MODEL_2}",
-                f"nvidia:{NVIDIA_MODEL_1}",
-                f"openrouter:{OPENROUTER_FREE_AUTO}",
-            ]
-        elif reasoning_mode == "fast":
-            ordered = [
-                f"groq:{GROQ_MODEL_2}",
-                f"nvidia:{NVIDIA_MODEL_1}",
-                f"gemini:{GEMINI_MODEL_1}",
-                f"openrouter:{OPENROUTER_FREE_AUTO}",
-            ]
-        elif reasoning_mode == "deep" or is_complex:
-            ordered = [
-                f"groq:{GROQ_MODEL_1}",
-                f"gemini:{GEMINI_MODEL_1}",
-                f"nvidia:{NVIDIA_MODEL_3}",
-                f"nvidia:{NVIDIA_MODEL_2}",
-                f"openrouter:{OPENROUTER_FREE_AUTO}",
-                f"groq:{GROQ_MODEL_2}",
-                f"nvidia:{NVIDIA_MODEL_1}",
-                f"openrouter:{OPENROUTER_GEMMA_FREE}",
-            ]
-        else:
-            ordered = [
-                f"gemini:{GEMINI_MODEL_1}",
-                f"groq:{GROQ_MODEL_2}",
-                f"nvidia:{NVIDIA_MODEL_1}",
-                f"groq:{GROQ_MODEL_1}",
-                f"nvidia:{NVIDIA_MODEL_2}",
-                f"nvidia:{NVIDIA_MODEL_3}",
-                f"openrouter:{OPENROUTER_FREE_AUTO}",
-                f"openrouter:{OPENROUTER_GEMMA_FREE}",
-            ]
-        candidates = ordered
-    else:
-        candidates = [primary, *FALLBACK_ORDER.get(primary, _PRIORITY_ORDER)]
-        gemini_target = f"gemini:{GEMINI_MODEL_1}"
-        if (
-            want_web
-            and not has_preloaded_search
-            and PREFER_GEMINI_GOOGLE_SEARCH
-            and _KEYS["gemini"]()
-            and (primary.startswith("gemini:") or ALLOW_CROSS_PROVIDER_FALLBACK)
-        ):
-            g_first = primary if primary.startswith("gemini:") else gemini_target
-            candidates = [g_first, *[c for c in candidates if c != g_first]]
+    has_img = bool(
+        media_parts and any(str(p.get("mime_type", "")).startswith("image/") for p in media_parts if isinstance(p, dict))
+    )
+    has_pdf = bool(
+        media_parts and any(str(p.get("mime_type", "")) == "application/pdf" for p in media_parts if isinstance(p, dict))
+    )
+    task = model_router.classify_task(
+        query_text or ("complex" if is_complex else ""),
+        has_media=bool(media_parts),
+        has_image=has_img,
+        has_pdf=has_pdf,
+    )
+    if is_complex and task.complexity_score < 0.7:
+        task.complexity_score = 0.75
 
-    if media_parts:
-        allowed = [f"gemini:{GEMINI_MODEL_1}"]
-        if _has_only_image_media(media_parts):
-            allowed.append(f"openrouter:{OPENROUTER_GEMMA_FREE}")
-        filtered = [c for c in candidates if c.startswith("gemini:") or (c in allowed)]
-        candidates = filtered or allowed
-    elif primary != AUTO_MODEL_ID and not ALLOW_CROSS_PROVIDER_FALLBACK:
-        primary_provider = primary.split(":", 1)[0]
-        candidates = [c for c in candidates if c.startswith(f"{primary_provider}:")] or [primary]
+    with _STATE_LOCK:
+        cd_snapshot = dict(_COOLDOWN)
 
-    now = time.monotonic()
-    deduped: List[str] = []
-    for c in candidates:
-        if c not in deduped:
-            deduped.append(c)
-    return [c for c in deduped if _COOLDOWN.get(c, 0.0) <= now] + [
-        c for c in deduped if _COOLDOWN.get(c, 0.0) > now
-    ]
+    return model_router.select_candidates(
+        primary=primary,
+        task=task,
+        reasoning_mode=reasoning_mode,
+        want_web=want_web,
+        has_preloaded_search=has_preloaded_search,
+        media_parts=media_parts,
+        key_checkers=_KEYS,
+        cooldowns=cd_snapshot,
+        allow_cross_provider=ALLOW_CROSS_PROVIDER_FALLBACK,
+        prefer_gemini_grounding=PREFER_GEMINI_GOOGLE_SEARCH,
+    )
+
+
+def _should_retry_transient(status: int | None, retry_after: float | None) -> float:
+    """Trả về số giây chờ retry nếu lỗi tạm thời đáng thử lại ngay, ngược lại 0."""
+    if status in (502, 503, 504):
+        return 0.6
+    if status == 429 and retry_after is not None and 0 < retry_after <= 2.0:
+        return retry_after
+    return 0.0
 
 
 def stream_reply_events(
@@ -1158,7 +1124,7 @@ def stream_reply_events(
         yield ("text", "Bạn chưa nhập nội dung câu hỏi.")
         return
 
-    clean_q, _ = _split_attached_docs(cleaned)
+    clean_q, doc_ctx = _split_attached_docs(cleaned)
     has_preloaded_search = _SEARCH_HEADER in (system_instruction or "")
     want_web = bool(use_grounding or (not media_parts and not has_preloaded_search and needs_web(clean_q)))
     extra_links: List[str] = []
@@ -1172,7 +1138,8 @@ def stream_reply_events(
         media_parts=media_parts,
         reasoning_mode=reasoning_mode,
         has_preloaded_search=has_preloaded_search,
-        is_complex=_is_complex_query(clean_q),
+        is_complex=_is_complex_query(clean_q) or bool(doc_ctx),
+        query_text=clean_q,
     )
 
     tavily_loaded = has_preloaded_search
@@ -1209,55 +1176,114 @@ def stream_reply_events(
             list(_get_gemini_keys() or [GEMINI_API_KEY]) if provider == "gemini" else [None]
         )
         now_ts = time.monotonic()
-        keys = [
-            k for k in raw_keys
-            if _KEY_COOLDOWN.get(f"{target}:{hash(k)}", 0.0) <= now_ts
-        ] or raw_keys
+        with _STATE_LOCK:
+            keys = [
+                k for k in raw_keys
+                if _KEY_COOLDOWN.get(f"{target}:{hash(k)}", 0.0) <= now_ts
+            ] or raw_keys
 
         target_had_error_cd = 0.0
         for k in keys:
-            client = cls(
-                model=mod_id or default_m,
-                temperature=temperature,
-                api_key=k,
-                max_tokens=max_tokens or MAX_OUTPUT_TOKENS,
-                reasoning_effort=reasoning_effort,
-            )
-            emitted_text = False
-            tail_buf = ""
-            try:
-                yield ("model", target)
-                for kind, chunk in client.stream_events(messages, use_grounding=use_gemini_google):
-                    if not chunk:
-                        continue
-                    if kind == "thought":
-                        yield ("thought", chunk)
-                    elif kind == "text":
-                        emitted_text = True
-                        tail_buf += chunk
-                        yield ("text", chunk)
-                if emitted_text:
-                    _COOLDOWN.pop(target, None)
-                    _KEY_COOLDOWN.pop(f"{target}:{hash(k)}", None)
-                    if not use_gemini_google and extra_links and "**Nguồn tham khảo:**" not in tail_buf:
-                        yield ("text", "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4]))
-                    return
-            except Exception as exc:
-                if emitted_text:
-                    raise LLMError(f"[Bị ngắt giữa chừng] {exc}") from exc
-                last_exc = exc
-                status = getattr(exc, "status", None)
-                if status == 429:
-                    cd = getattr(exc, "retry_after", None) or 60.0
-                    _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + cd
-                    target_had_error_cd = max(target_had_error_cd, cd)
-                elif status in (401, 403, 404, 410):
-                    _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + 180.0
-                    target_had_error_cd = max(target_had_error_cd, 180.0)
-        if target_had_error_cd > 0:
-            _COOLDOWN[target] = time.monotonic() + target_had_error_cd
+            for retry_attempt in range(2):
+                client = cls(
+                    model=mod_id or default_m,
+                    temperature=temperature,
+                    api_key=k,
+                    max_tokens=max_tokens or MAX_OUTPUT_TOKENS,
+                    reasoning_effort=reasoning_effort,
+                )
+                emitted_text = False
+                tail_buf = ""
+                call_started = time.monotonic()
+                ttft_ms: float | None = None
+                try:
+                    yield ("model", target)
+                    for kind, chunk in client.stream_events(messages, use_grounding=use_gemini_google):
+                        if not chunk:
+                            continue
+                        if kind == "thought":
+                            yield ("thought", chunk)
+                        elif kind == "text":
+                            if not emitted_text:
+                                ttft_ms = (time.monotonic() - call_started) * 1000.0
+                            emitted_text = True
+                            tail_buf += chunk
+                            yield ("text", chunk)
+                    if emitted_text:
+                        total_ms = (time.monotonic() - call_started) * 1000.0
+                        with _STATE_LOCK:
+                            _COOLDOWN.pop(target, None)
+                            _KEY_COOLDOWN.pop(f"{target}:{hash(k)}", None)
+                        model_router.record_call_result(
+                            target,
+                            provider,
+                            ok=True,
+                            latency_ms=total_ms,
+                            ttft_ms=ttft_ms,
+                            prompt_tokens=client.last_usage.get("prompt_tokens", 0),
+                            completion_tokens=client.last_usage.get("completion_tokens", 0),
+                        )
+                        if not use_gemini_google and extra_links and "**Nguồn tham khảo:**" not in tail_buf:
+                            yield ("text", "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4]))
+                        return
+                    # Stream kết thúc nhưng không có nội dung text
+                    total_ms = (time.monotonic() - call_started) * 1000.0
+                    model_router.record_call_result(
+                        target,
+                        provider,
+                        ok=False,
+                        latency_ms=total_ms,
+                        error="Empty response stream",
+                    )
+                    break
+                except Exception as exc:
+                    total_ms = (time.monotonic() - call_started) * 1000.0
+                    status = getattr(exc, "status", None)
+                    retry_after = getattr(exc, "retry_after", None)
+                    safe_msg = _safe_error_text(str(exc))
 
-    raise RuntimeError(f"Không gọi được model nào: {last_exc or 'Thiếu API key'}")
+                    if emitted_text:
+                        model_router.record_call_result(
+                            target,
+                            provider,
+                            ok=False,
+                            latency_ms=total_ms,
+                            ttft_ms=ttft_ms,
+                            status_code=status,
+                            error=safe_msg,
+                        )
+                        raise LLMError(f"[Bị ngắt giữa chừng] {safe_msg}", status=status) from exc
+
+                    wait_s = _should_retry_transient(status, retry_after) if retry_attempt == 0 else 0.0
+                    if wait_s > 0:
+                        time.sleep(wait_s)
+                        continue
+
+                    model_router.record_call_result(
+                        target,
+                        provider,
+                        ok=False,
+                        latency_ms=total_ms,
+                        status_code=status,
+                        error=safe_msg,
+                    )
+                    last_exc = LLMError(safe_msg, status=status, retry_after=retry_after)
+                    if status == 429:
+                        cd = retry_after or 60.0
+                        with _STATE_LOCK:
+                            _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + cd
+                        target_had_error_cd = max(target_had_error_cd, cd)
+                    elif status in (401, 403, 404, 410):
+                        with _STATE_LOCK:
+                            _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + 180.0
+                        target_had_error_cd = max(target_had_error_cd, 180.0)
+                    break
+
+        if target_had_error_cd > 0:
+            with _STATE_LOCK:
+                _COOLDOWN[target] = time.monotonic() + target_had_error_cd
+
+    raise RuntimeError(_safe_error_text(f"Không gọi được model nào: {last_exc or 'Thiếu API key'}"))
 
 
 def stream_reply(
@@ -1350,7 +1376,8 @@ def call_fast_json_or_text(
         f"openrouter:{OPENROUTER_FREE_AUTO}",
     )
     now = time.monotonic()
-    ordered = [t for t in targets if _COOLDOWN.get(t, 0.0) <= now]
+    with _STATE_LOCK:
+        ordered = [t for t in targets if _COOLDOWN.get(t, 0.0) <= now]
     for target in ordered:
         provider, _, mod_id = target.partition(":")
         if not _KEYS.get(provider, lambda: False)():
@@ -1365,10 +1392,33 @@ def call_fast_json_or_text(
             reasoning_effort="low",
         )
         msgs = build_prompt(prompt, history=None, system_instruction=system_instruction)
+        started = time.monotonic()
         try:
             out = client.generate(msgs, use_grounding=False).strip()
+            total_ms = (time.monotonic() - started) * 1000.0
             if out:
+                model_router.record_call_result(
+                    target,
+                    provider,
+                    ok=True,
+                    latency_ms=total_ms,
+                    prompt_tokens=client.last_usage.get("prompt_tokens", 0),
+                    completion_tokens=client.last_usage.get("completion_tokens", 0),
+                )
                 return out
-        except Exception:
+        except Exception as exc:
+            total_ms = (time.monotonic() - started) * 1000.0
+            status = getattr(exc, "status", None)
+            model_router.record_call_result(
+                target,
+                provider,
+                ok=False,
+                latency_ms=total_ms,
+                status_code=status,
+                error=_safe_error_text(str(exc)),
+            )
+            if status == 429:
+                with _STATE_LOCK:
+                    _COOLDOWN[target] = time.monotonic() + (getattr(exc, "retry_after", None) or 60.0)
             continue
     return ""
