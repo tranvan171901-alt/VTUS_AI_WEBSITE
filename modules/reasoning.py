@@ -38,12 +38,21 @@ SEARCH_MODES: Dict[str, str] = {
     "off": "Tắt",
 }
 
+ANTI_HALLUCINATION_LINK_RULE = """
+[QUY TẮC BẮT BUỘC VỀ LIÊN KẾT (URL) & MÃ DOI]
+- Tuyệt đối KHÔNG tự bịa, suy đoán hoặc ghép đường dẫn URL, slug bài viết, đường dẫn trang chủ thành đường dẫn bài viết cụ thể, hay mã DOI (10.xxxx/...).
+- CHỈ được trích dẫn URL hoặc mã DOI xuất hiện nguyên văn trong dữ liệu tìm kiếm hoặc tài liệu được cung cấp ở lượt này.
+- Nếu không có link trực tiếp hoặc mã DOI được xác thực trong kết quả tra cứu, hãy nêu rõ tên nguồn/cơ quan/báo/tạp chí và ghi thẳng là chưa có liên kết trực tiếp hoặc mã DOI được xác minh — tuyệt đối không bịa link để "cho đầy đủ".
+- Với tin tức hoặc sự kiện cập nhật, ưu tiên thông tin có mốc thời gian rõ ràng (2026) và phân biệt rõ nguồn chính thức với ý kiến trên mạng xã hội/cộng đồng.
+""".strip()
+
 _EXTENDED_WEB_RE = re.compile(
     r"so sánh|khác nhau|đánh giá|review|top \d+|tốt nhất|nên mua|cấu hình|thông số"
     r"|chứng khoán|cổ phiếu|vn-?index|crypto|bitcoin|eth|vàng|bất động sản"
     r"|ai là|là ai|ở đâu|khi nào|bao nhiêu|lịch sử|tiểu sử|luật|thông tư|nghị định"
     r"|lỗi|fix|docs|documentation|phiên bản|release|changelog|benchmark|bảng giá"
-    r"|tra cứu|tìm kiếm trên mạng|search web|trên internet",
+    r"|tra cứu|tìm kiếm trên mạng|search web|trên internet|tin nóng|mới nhất|hôm nay|gần đây"
+    r"|mạng xã hội|facebook|tiktok|threads|reddit|cộng đồng",
     re.IGNORECASE,
 )
 
@@ -56,6 +65,27 @@ _CASUAL_SHORT = {
     "ê", "hi", "hello", "chào", "xin chào", "alo", "ok", "oke", "ừ", "uh",
     "ờ", "hmm", "test", "cảm ơn", "thanks", "thank you", "tạm biệt", "bye",
 }
+
+
+def sanitize_unverified_links(text: str, allowed_urls: List[str] | None = None) -> str:
+    """Gỡ các đường link doi.org không nằm trong nguồn hợp lệ để tránh link DOI lỗi."""
+    if not text:
+        return text
+    allowed_set = {u.strip().rstrip("/").lower() for u in (allowed_urls or []) if u and u.strip()}
+
+    def _replace_doi_link(match: re.Match[str]) -> str:
+        full = match.group(0)
+        clean = full.rstrip(".,;:!?)]").rstrip("/").lower()
+        if clean in allowed_set:
+            return full
+        return "(đã lược bỏ liên kết DOI chưa được xác minh)"
+
+    return re.sub(
+        r"https?://(?:dx\.)?doi\.org/[^\s<>)\]]+",
+        _replace_doi_link,
+        text,
+        flags=re.IGNORECASE,
+    )
 
 
 def decide_search(
@@ -82,7 +112,6 @@ def decide_search(
         return False, ""
     if brain.needs_web(cleaned) or (len(cleaned) <= 500 and _EXTENDED_WEB_RE.search(cleaned)):
         return True, "Câu hỏi cần thông tin cập nhật/thực tế"
-    # Kiểm tra câu hỏi nối tiếp từ lượt vừa có tìm kiếm web
     if history and len(cleaned) <= 140 and _FOLLOWUP_RE.search(cleaned):
         for prev in reversed(history[-3:]):
             if prev.get("role") == "assistant" and (prev.get("web_note") or prev.get("sources")):
@@ -94,7 +123,6 @@ def _parse_query_list(raw_text: str, fallback: str, max_queries: int) -> List[st
     if not raw_text:
         return [fallback]
     txt = raw_text.strip()
-    # Thử parse JSON array
     m = re.search(r"\[[\s\S]*?\]", txt)
     if m:
         try:
@@ -105,7 +133,6 @@ def _parse_query_list(raw_text: str, fallback: str, max_queries: int) -> List[st
                     return cleaned[:max_queries]
         except Exception:
             pass
-    # Fallback theo dòng
     lines = []
     for line in txt.splitlines():
         item = re.sub(r"^\s*(?:\d+[\.\)]|[-•*])\s*", "", line).strip(" \"'`")
@@ -124,7 +151,6 @@ def rewrite_search_queries(
     if not q:
         return []
     urls = web_search.extract_urls(q)
-    # Nếu chỉ là 1 URL thuần, giữ nguyên để web_search đọc trực tiếp
     if urls and not re.sub(r"https?://\S+", "", q).strip():
         return [q]
 
@@ -150,7 +176,7 @@ def rewrite_search_queries(
     sys_prompt = (
         "Bạn là bộ tối ưu từ khóa tìm kiếm web. "
         "Hãy chuyển câu hỏi của người dùng thành danh sách ngắn các truy vấn tìm kiếm súc tích, "
-        "chính xác để tra Google/Tavily. "
+        "chính xác để tra cứu thông tin/tin tức/cộng đồng. "
         f"Trả về DUY NHẤT một JSON array gồm tối đa {target_count} chuỗi ngắn (không giải thích thêm)."
     )
     user_p = (
@@ -163,15 +189,13 @@ def rewrite_search_queries(
 
 
 def _pick_distinct_council_models(primary_target: str) -> List[str]:
-    """Chọn 2 model mạnh từ 2 nhà cung cấp khác nhau (ưu tiên Groq 120B + Gemini + NVIDIA + OpenRouter)."""
+    """Chọn 2 model mạnh từ 2 nhà cung cấp khác nhau."""
     pool: List[str] = []
     norm = brain._normalize_model_target(primary_target)
     candidates = [
         norm if norm != brain.AUTO_MODEL_ID else f"groq:{brain.GROQ_MODEL_1}",
         f"gemini:{brain.GEMINI_MODEL_1}",
         f"groq:{brain.GROQ_MODEL_1}",
-        f"nvidia:{brain.NVIDIA_MODEL_2}",
-        f"nvidia:{brain.NVIDIA_MODEL_3}",
         f"openrouter:{brain.OPENROUTER_FREE_AUTO}",
         f"groq:{brain.GROQ_MODEL_2}",
     ]
@@ -194,7 +218,6 @@ def _pick_verifier_model(draft_model: str) -> str | None:
     preferred = [
         f"gemini:{brain.GEMINI_MODEL_1}",
         f"groq:{brain.GROQ_MODEL_1}",
-        f"nvidia:{brain.NVIDIA_MODEL_2}",
         f"openrouter:{brain.OPENROUTER_FREE_AUTO}",
     ]
     for c in preferred:
@@ -218,8 +241,6 @@ def run_reasoning_pipeline(
     search_mode: str = "auto",
     cross_verify: bool = False,
     stop_event: threading.Event | None = None,
-    is_word_mode: bool = False,
-    active_word_context: str = "",
 ) -> Iterator[Tuple[str, Any]]:
     """
     Điều phối pipeline Tìm kiếm + Suy luận của VTUS AI.
@@ -244,6 +265,7 @@ def run_reasoning_pipeline(
     # 1) Tìm kiếm thông tin (nếu cần)
     search_context = ""
     search_sources: List[Dict[str, str]] = []
+    allowed_urls: List[str] = []
     queries_used: List[str] = []
     web_note = ""
 
@@ -255,7 +277,11 @@ def run_reasoning_pipeline(
     )
 
     direct_urls = web_search.extract_urls(raw_user_query)
-    has_search_api = bool(brain._get_secret("TAVILY_API_KEY") or brain._get_secret("SERPAPI_KEY"))
+    has_search_api = bool(
+        brain._get_secret("LANGSEARCH_API_KEY")
+        or brain._get_secret("TAVILY_API_KEY")
+        or brain._get_secret("SERPAPI_KEY")
+    )
     norm_selected = brain._normalize_model_target(selected_model)
     prefer_native_gemini_grounding = (
         will_search
@@ -291,6 +317,7 @@ def run_reasoning_pipeline(
         if res.get("ok"):
             search_context = str(res.get("context_text") or "").strip()
             search_sources = [s for s in (res.get("results") or []) if isinstance(s, dict)]
+            allowed_urls = [str(s.get("url") or "").strip() for s in search_sources if str(s.get("url") or "").strip()]
             web_note = (
                 f"Đã tổng hợp {len(search_sources)} nguồn Internet"
                 + (f" ({len(queries_used)} truy vấn)" if len(queries_used) > 1 else "")
@@ -315,26 +342,16 @@ def run_reasoning_pipeline(
         if _stopped():
             return
 
-    base_inst = ""
-    if active_word_context and active_word_context.strip():
-        base_inst = (
-            "Người dùng đang mở một bản thảo tài liệu Word ở khung bên phải:\n"
-            f"```markdown\n{active_word_context.strip()[:12000]}\n```\n"
-            "Nếu người dùng yêu cầu sửa, bổ sung, viết lại hoặc định dạng tài liệu này, "
-            "hãy trả về TOÀN BỘ nội dung tài liệu Word hoàn chỉnh sau khi chỉnh sửa bằng Markdown chuẩn."
-        )
-
+    combined_persona = "\n\n".join(p for p in [persona_instruction, ANTI_HALLUCINATION_LINK_RULE] if p and p.strip())
     system_prompt = brain.build_system_instruction(
-        base_instruction=base_inst,
         long_term_memory=long_term_memory,
         search_context=search_context,
-        persona_instruction=persona_instruction,
+        persona_instruction=combined_persona,
         reasoning_mode=mode,
         doc_context=doc_context,
     )
 
     # 2) Điều phối suy luận theo chế độ
-    # Nếu có ảnh/PDF scan -> chỉ Gemini xử lý multimodal nên chạy đường chuẩn với reasoning_effort=high
     if mode == "council" and not has_media:
         council_models = _pick_distinct_council_models(selected_model)
         if len(council_models) >= 2:
@@ -351,7 +368,7 @@ def run_reasoning_pipeline(
                     reasoning_effort="high",
                     max_tokens=4096,
                 )
-                return used, ans
+                return used, sanitize_unverified_links(ans, allowed_urls)
 
             with ThreadPoolExecutor(max_workers=len(council_models)) as pool:
                 futs = [pool.submit(_run_member, m) for m in council_models]
@@ -377,20 +394,14 @@ def run_reasoning_pipeline(
                     f"[Phương án từ {brain.format_target_label(m)}]\n{txt}"
                     for m, txt in drafts.items()
                 )
-                word_extra = (
-                    "\n4. Vì đây là tài liệu Word, hãy giữ cấu trúc Markdown chuẩn (# Tiêu đề, ## Mục lớn, bảng biểu, gạch đầu dòng) hoàn chỉnh để xuất thẳng sang .docx, không thêm lời chào thừa."
-                    if is_word_mode
-                    else ""
-                )
                 synth_prompt = (
                     f"Câu hỏi gốc của người dùng:\n{effective_prompt}\n\n"
                     f"Dưới đây là {len(drafts)} phân tích độc lập từ các mô hình AI khác nhau:\n\n"
                     f"{drafts_block}\n\n"
                     "Nhiệm vụ của bạn:\n"
-                    "1. Đối chiếu các phương án trên, loại bỏ sai sót/ảo giác (nếu có).\n"
+                    "1. Đối chiếu các phương án trên, loại bỏ sai sót/ảo giác/link bịa (nếu có).\n"
                     "2. Tổng hợp thành MỘT câu trả lời hoàn chỉnh, chính xác nhất, mạch lạc nhất.\n"
                     "3. Nếu có điểm nào các mô hình khác nhau đáng chú ý, nêu ngắn gọn ở cuối để người dùng lưu ý."
-                    f"{word_extra}"
                 )
                 used_synth = selected_model
                 for kind, payload in brain.stream_reply_events(
@@ -405,11 +416,10 @@ def run_reasoning_pipeline(
                         return
                     if kind == "model":
                         used_synth = str(payload)
-                        yield ("model", brain.format_target_label(used_synth))
                     elif kind == "thought":
                         yield ("thought", payload)
                     elif kind == "text":
-                        yield ("chunk", payload)
+                        yield ("chunk", sanitize_unverified_links(str(payload), allowed_urls))
 
                 labels = " + ".join(brain.format_target_label(m) for m in drafts)
                 yield ("step_done", "synth", "Đã tổng hợp kết quả Hội đồng AI", f"Tổng hợp bởi {brain.format_target_label(used_synth)}")
@@ -437,6 +447,7 @@ def run_reasoning_pipeline(
                 reasoning_effort="high",
                 max_tokens=6144,
             )
+            draft_text = sanitize_unverified_links(draft_text, allowed_urls)
         except Exception:
             draft_text, draft_model = "", selected_model
 
@@ -455,13 +466,9 @@ def run_reasoning_pipeline(
             verify_prompt = (
                 f"Câu hỏi của người dùng:\n{effective_prompt}\n\n"
                 f"Bản nháp trả lời:\n{draft_text}\n\n"
-                "Hãy kiểm tra kỹ bản nháp trên về: tính logic, phép tính/mã nguồn, độ bám sát dữ liệu nguồn (nếu có), và phần bị thiếu/mơ hồ. "
+                "Hãy kiểm tra kỹ bản nháp trên về: tính logic, phép tính/mã nguồn, độ bám sát dữ liệu nguồn (nếu có), "
+                "tính xác thực của URL/mã DOI, và phần bị thiếu/mơ hồ. "
                 "Sau đó viết lại câu trả lời CUỐI CÙNG hoàn chỉnh, chuẩn xác và tự nhiên nhất cho người dùng (không cần nhắc lại quy trình kiểm tra)."
-                + (
-                    " Giữ nguyên cấu trúc Markdown tài liệu Word chuẩn (# tiêu đề, ## mục, bảng, danh sách) để xuất file .docx."
-                    if is_word_mode
-                    else ""
-                )
             )
             used_verifier = verifier
             for kind, payload in brain.stream_reply_events(
@@ -476,11 +483,10 @@ def run_reasoning_pipeline(
                     return
                 if kind == "model":
                     used_verifier = str(payload)
-                    yield ("model", brain.format_target_label(used_verifier))
                 elif kind == "thought":
                     yield ("thought", payload)
                 elif kind == "text":
-                    yield ("chunk", payload)
+                    yield ("chunk", sanitize_unverified_links(str(payload), allowed_urls))
 
             yield ("step_done", "verify", "Đã kiểm chứng & hoàn thiện", f"Kiểm chứng bởi {brain.format_target_label(used_verifier)}")
             yield (
@@ -514,11 +520,9 @@ def run_reasoning_pipeline(
             return
         if kind == "model":
             used_model = str(payload)
-            yield ("model", brain.format_target_label(used_model))
         elif kind == "thought":
             yield ("thought", payload)
         elif kind == "text":
-            yield ("chunk", payload)
+            yield ("chunk", sanitize_unverified_links(str(payload), allowed_urls))
 
     yield ("meta", {"model_used": brain.format_target_label(used_model), "mode": mode, "queries": queries_used})
-
