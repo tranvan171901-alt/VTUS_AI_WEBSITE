@@ -120,10 +120,6 @@ def _get_tavily_key() -> str:
     return _get_secret("TAVILY_API_KEY")
 
 
-def _get_serpapi_key() -> str:
-    return _get_secret("SERPAPI_KEY")
-
-
 def _get_langsearch_key() -> str:
     return _get_secret("LANGSEARCH_API_KEY")
 
@@ -295,55 +291,6 @@ def _filter_irrelevant(items: list[dict[str, Any]], query: str) -> list[dict[str
     return out
 
 
-def _langsearch_search(query: str, max_results: int = 4, deep_mode: bool = False) -> list[dict[str, Any]]:
-    """Tìm kiếm qua LangSearch API nếu có cấu hình LANGSEARCH_API_KEY."""
-    api_key = _get_langsearch_key()
-    if not api_key:
-        return []
-    try:
-        payload: dict[str, Any] = {
-            "query": query,
-            "count": max(1, min(max_results + 2, 10)),
-            "summary": True,
-            "contents": {"text": bool(deep_mode)},
-        }
-        if _FRESH_HINT_RE.search(query):
-            payload["freshness"] = "oneWeek"
-
-        resp = requests.post(
-            "https://api.langsearch.com/v1/web-search",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=10,
-        )
-        resp.raise_for_status()
-        data = resp.json() or {}
-        web_pages = ((data.get("data") or {}).get("webPages") or {})
-        raw_items = web_pages.get("value") or []
-        items: list[dict[str, Any]] = []
-        for entry in raw_items:
-            if not isinstance(entry, dict):
-                continue
-            body_text = str(entry.get("summary") or entry.get("text") or entry.get("snippet") or "").strip()
-            candidate = {
-                "title": str(entry.get("name") or entry.get("title") or "").strip(),
-                "href": str(entry.get("url") or "").strip(),
-                "body": body_text,
-                "published_date": str(entry.get("datePublished") or entry.get("dateLastCrawled") or "").strip(),
-                "source": "LangSearch",
-            }
-            if (candidate["title"] or candidate["body"]) and _filter_irrelevant([candidate], query):
-                items.append(candidate)
-            if len(items) >= max_results:
-                break
-        return items
-    except Exception:
-        return []
-
-
 def _tavily_search(
     query: str,
     max_results: int = 4,
@@ -412,42 +359,48 @@ def _tavily_search(
         return [], ""
 
 
-def _serpapi_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
-    """Tìm kiếm qua SerpAPI nếu có cấu hình SERPAPI_KEY."""
-    api_key = _get_serpapi_key()
+def _langsearch_search(query: str, max_results: int = 4, deep_mode: bool = False) -> list[dict[str, Any]]:
+    """Dự phòng tìm kiếm qua LangSearch API nếu có cấu hình LANGSEARCH_API_KEY."""
+    api_key = _get_langsearch_key()
     if not api_key:
         return []
     try:
-        is_vn = is_vietnamese_query(query)
-        resp = requests.get(
-            "https://serpapi.com/search.json",
-            params={
-                "engine": "google",
-                "q": query,
-                "hl": "vi" if is_vn else "en",
-                "gl": "vn" if is_vn else "us",
-                "num": max_results + 2,
-                "api_key": api_key,
+        payload: dict[str, Any] = {
+            "query": query,
+            "count": max(1, min(max_results + 2, 10)),
+            "summary": True,
+            "contents": {"text": bool(deep_mode)},
+        }
+        if _FRESH_HINT_RE.search(query):
+            payload["freshness"] = "oneWeek"
+
+        resp = requests.post(
+            "https://api.langsearch.com/v1/web-search",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
             },
-            headers=HEADERS,
-            timeout=8,
+            json=payload,
+            timeout=10,
         )
         resp.raise_for_status()
         data = resp.json() or {}
-        organic = data.get("organic_results") or []
+        web_pages = (data.get("data") or {}).get("webPages") or {}
+        raw_items = web_pages.get("value") or []
         items: list[dict[str, Any]] = []
-        for entry in organic:
+        for entry in raw_items:
             if not isinstance(entry, dict):
                 continue
-            item = {
-                "title": str(entry.get("title") or "").strip(),
-                "href": str(entry.get("link") or "").strip(),
-                "body": str(entry.get("snippet") or "").strip(),
-                "published_date": str(entry.get("date") or "").strip(),
-                "source": "Google/SerpAPI",
+            body_text = str(entry.get("summary") or entry.get("text") or entry.get("snippet") or "").strip()
+            candidate = {
+                "title": str(entry.get("name") or entry.get("title") or "").strip(),
+                "href": str(entry.get("url") or "").strip(),
+                "body": body_text,
+                "published_date": str(entry.get("datePublished") or entry.get("dateLastCrawled") or "").strip(),
+                "source": "LangSearch",
             }
-            if (item["title"] or item["body"]) and _filter_irrelevant([item], query):
-                items.append(item)
+            if (candidate["title"] or candidate["body"]) and _filter_irrelevant([candidate], query):
+                items.append(candidate)
             if len(items) >= max_results:
                 break
         return items
@@ -567,7 +520,7 @@ def _score_result(item: dict[str, Any], query: str) -> float:
         score += 0.5
     if item.get("source") == "Tavily":
         score += 1.2
-    elif item.get("source") in ("LangSearch", "Google/SerpAPI"):
+    elif item.get("source") == "LangSearch":
         score += 1.1
     return score
 
@@ -585,17 +538,13 @@ def _search_single_query(
     collected: list[dict[str, Any]] = []
     tavily_answer = ""
 
-    # 1) Thử Tavily, LangSearch & SerpAPI trước
+    # 1) Ưu tiên Tavily trước, sau đó tới LangSearch
     tavily_items, tavily_answer = _tavily_search(refined, max_results=max_results, search_depth=search_depth)
     collected.extend(tavily_items)
 
     if len(collected) < max_results:
         langsearch_items = _langsearch_search(refined, max_results=max_results, deep_mode=deep_mode)
         collected.extend(langsearch_items)
-
-    if len(collected) < max_results:
-        serp_items = _serpapi_search(refined, max_results=max_results)
-        collected.extend(serp_items)
 
     # 2) Nếu chưa đủ hoặc đang ở chế độ nghiên cứu sâu -> gọi song song nguồn miễn phí bổ sung
     if deep_mode or len(collected) < 2:
