@@ -674,9 +674,9 @@ def _init_session_state() -> None:
     st.session_state.setdefault("session_doc_chunks", {})
     st.session_state.setdefault("session_doc_names", {})
 
-    # Cài đặt AI VTUS
+    # Cài đặt AI VTUS (mặc định luôn bật tìm kiếm tự động)
     st.session_state.setdefault("reasoning_mode", "balanced")
-    st.session_state.setdefault("search_mode", "auto")
+    st.session_state["search_mode"] = "auto"
     st.session_state.setdefault("cross_verify", False)
     st.session_state.setdefault("temperature", 0.7)
 
@@ -704,7 +704,7 @@ if current_session is None:
 
 
 # ----------------------------------------------------------------------
-# Sidebar: Mô hình, Suy luận, Tìm kiếm, Cá nhân hóa, Lịch sử phiên
+# Sidebar: Mô hình, Suy luận, Cá nhân hóa, Lịch sử phiên
 # ----------------------------------------------------------------------
 with st.sidebar:
     with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
@@ -758,23 +758,12 @@ with st.sidebar:
             help="Model thứ 2 từ nhà cung cấp khác sẽ rà soát logic và hoàn thiện câu trả lời.",
         )
 
-    search_keys = list(reasoning.SEARCH_MODES.keys())
-    cur_s = st.session_state.get("search_mode", "auto")
-    if cur_s not in search_keys:
-        cur_s = "auto"
-    picked_s = st.segmented_control(
-        "Tìm kiếm Internet",
-        options=search_keys,
-        format_func=lambda k: reasoning.SEARCH_MODES[k],
-        default=cur_s,
-        key="search_mode_ctrl",
-    )
-    if picked_s:
-        st.session_state.search_mode = picked_s
+    # Mặc định luôn tìm kiếm Internet tự động (không hiển thị bộ chọn trên sidebar)
+    st.session_state["search_mode"] = "auto"
 
     with st.expander("Cá nhân hóa & Trí nhớ", icon=":material/psychology:", expanded=False):
         prof = dict(st.session_state.user_profile)
-        p_name = st.text_input("Tên của bạn", value=prof.get("user_name", ""), key="prof_name")
+        owner_name = (prof.get("user_name") or "Tú").strip() or "Tú"
         persona_keys = list(personalization.PERSONA_PRESETS.keys())
         cur_persona = prof.get("persona", "personal")
         if cur_persona not in persona_keys:
@@ -808,7 +797,7 @@ with st.sidebar:
         )
         if st.button("Lưu hồ sơ & trí nhớ", icon=":material/save:", width="stretch", type="primary"):
             saved_prof = personalization.save_profile({
-                "user_name": p_name,
+                "user_name": owner_name,
                 "persona": p_persona,
                 "response_style": p_style,
                 "custom_instruction": p_custom,
@@ -1279,12 +1268,6 @@ with st.container(horizontal=True, horizontal_alignment="distribute", vertical_a
         )
         mode_badge = reasoning.REASONING_MODES[st.session_state.reasoning_mode]["label"]
         st.badge(mode_badge, icon=":material/neurology:", color="violet")
-        if st.session_state.search_mode != "off":
-            st.badge(
-                f"Web: {reasoning.SEARCH_MODES[st.session_state.search_mode]}",
-                icon=":material/public:",
-                color="blue",
-            )
 
     with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
         word_toggle_label = "Đóng khung Word" if word_open else (
