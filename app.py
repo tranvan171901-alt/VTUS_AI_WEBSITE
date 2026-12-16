@@ -11,9 +11,20 @@ import time
 from typing import Any
 import uuid
 
+import pandas as pd
 import streamlit as st
 
-from modules import brain, personalization, reasoning, storage
+from modules import (
+    brain,
+    config,
+    knowledge_engine,
+    memory_engine,
+    model_router,
+    personalization,
+    reasoning,
+    storage,
+)
+from modules.security import redact_secrets
 from modules.split_pane import render_splitter_controller
 from modules.word_exporter import (
     WORD_STYLE_PRESETS,
@@ -44,9 +55,7 @@ DATA_DIR = BASE_DIR / "data"
 SESSIONS_DIR = DATA_DIR / "sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
-ALLOWED_UPLOAD_TYPES = [
-    "pdf", "docx", "doc", "csv", "xlsx", "xls", "txt", "png", "jpg", "jpeg", "webp",
-]
+ALLOWED_UPLOAD_TYPES = list(config.ALLOWED_UPLOAD_TYPES)
 HISTORY_LIMIT = 8
 TIMER_TICK = 0.08
 RENDER_INTERVAL = 0.04
@@ -133,10 +142,15 @@ def _clean_model_label(label: str) -> str:
 
 
 def _get_clean_model_options() -> dict[str, str]:
-    raw_options = getattr(
-        brain,
-        "MODEL_OPTIONS",
-        {"Auto (Thông minh)": brain.AUTO_MODEL_ID},
+    getter = getattr(brain, "get_model_options", None)
+    raw_options = (
+        getter()
+        if callable(getter)
+        else getattr(
+            brain,
+            "MODEL_OPTIONS",
+            {"Auto (Thông minh)": brain.AUTO_MODEL_ID},
+        )
     )
     return {_clean_model_label(k): v for k, v in raw_options.items()}
 
@@ -589,7 +603,8 @@ def _run_assistant_turn(
 
         text = text.strip()
         if not text and worker_error is not None:
-            error_text = f"Đã xảy ra lỗi khi gọi mô hình: {worker_error}"
+            safe_err = redact_secrets(str(worker_error), config.all_configured_secrets())
+            error_text = f"Đã xảy ra lỗi khi gọi mô hình: {safe_err}"
             body_ph.markdown(error_text)
         elif not text:
             error_text = "Mô hình chưa trả về nội dung."
@@ -607,7 +622,8 @@ def _run_assistant_turn(
             reply = text
             body_ph.markdown(reply)
             if worker_error is not None:
-                note = f"Phản hồi bị ngắt giữa chừng: {worker_error}"
+                safe_err = redact_secrets(str(worker_error), config.all_configured_secrets())
+                note = f"Phản hồi bị ngắt giữa chừng: {safe_err}"
                 st.warning(note)
                 st.session_state.flash_notes.append(f"⚠️ {note}")
 
@@ -639,10 +655,12 @@ def _run_assistant_turn(
         _save_session_record(session)
         st.session_state.last_error = None
         st.session_state.last_failed_prompt = None
+        st.session_state.last_failed_raw_query = None
     else:
         session["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_session_record(session)
         st.session_state.last_failed_prompt = effective_prompt
+        st.session_state.last_failed_raw_query = raw_user_query
         st.session_state.last_error = error_text or reply or "Không nhận được phản hồi."
 
 
@@ -663,16 +681,23 @@ def _init_session_state() -> None:
         mem = storage.load_memory() if hasattr(storage, "load_memory") else ""
         st.session_state.long_term_memory = str(mem or "").strip()
 
+    if not st.session_state.get("_mem_legacy_synced", False):
+        memory_engine.sync_legacy_long_term_memory(user_key="default")
+        st.session_state._mem_legacy_synced = True
+
     if "user_profile" not in st.session_state:
         st.session_state.user_profile = personalization.load_profile()
 
     st.session_state.setdefault("pending_prompt", None)
     st.session_state.setdefault("visible_suggestions", _pick_suggestions(4))
     st.session_state.setdefault("last_failed_prompt", None)
+    st.session_state.setdefault("last_failed_raw_query", None)
     st.session_state.setdefault("last_error", None)
     st.session_state.setdefault("flash_notes", [])
     st.session_state.setdefault("session_doc_chunks", {})
     st.session_state.setdefault("session_doc_names", {})
+    st.session_state.setdefault("working_memory_notes", "")
+    st.session_state.setdefault("pending_mem_conflict", None)
 
     # Cài đặt AI VTUS
     st.session_state.setdefault("reasoning_mode", "balanced")
@@ -690,6 +715,426 @@ def _init_session_state() -> None:
     st.session_state.setdefault("word_style_preset", "classic")
     st.session_state.setdefault("word_include_hf", True)
     st.session_state.setdefault("word_view_mode", "Xem trước A4")
+
+
+@st.dialog("Trí nhớ AI & Kho kiến thức", width="large", icon=":material/psychology:")
+def _open_memory_knowledge_dialog() -> None:
+    tab_mem, tab_proj, tab_rag, tab_hist = st.tabs(
+        ["Trí nhớ 5 tầng", "Dự án & Mục tiêu", "Kho kiến thức (RAG)", "Tìm hội thoại cũ"]
+    )
+
+    with tab_mem:
+        tier_filter = st.segmented_control(
+            "Lọc theo tầng trí nhớ",
+            options=["all", "long_term", "short_term", "knowledge"],
+            format_func=lambda t: {
+                "all": "Tất cả",
+                "long_term": "Dài hạn",
+                "short_term": "Ngắn hạn (TTL)",
+                "knowledge": "Kiến thức",
+            }.get(t, t),
+            default="all",
+            key="mem_dlg_tier_filter",
+        )
+        mems = memory_engine.list_memories(
+            user_key="default",
+            tier=None if tier_filter in (None, "all") else tier_filter,
+        )
+        if mems:
+            df_mem = pd.DataFrame(
+                [
+                    {
+                        "ID": m["id"],
+                        "Tầng": m["tier"],
+                        "Nhóm": m["slot"] or "-",
+                        "Nội dung": m["content"],
+                        "Độ quan trọng": m["importance"],
+                    }
+                    for m in mems
+                ]
+            )
+            st.dataframe(
+                df_mem,
+                hide_index=True,
+                alt="Danh sách trí nhớ đa tầng đang lưu cho người dùng",
+            )
+        else:
+            st.info("Chưa có mục trí nhớ có cấu trúc nào trong tầng này.")
+
+        with st.form("add_structured_mem_form", border=True):
+            st.markdown("**Thêm trí nhớ mới (tự kiểm tra mâu thuẫn & lọc thông tin nhạy cảm)**")
+            mc1, mc2, mc3 = st.columns([0.55, 0.25, 0.2], gap="small")
+            with mc1:
+                new_mem_txt = st.text_input(
+                    "Nội dung cần ghi nhớ",
+                    placeholder="Ví dụ: Tôi là kỹ sư Python, ưu tiên câu trả lời ngắn gọn có code...",
+                    key="new_mem_content_in",
+                )
+            with mc2:
+                new_mem_tier = st.selectbox(
+                    "Tầng trí nhớ",
+                    options=["long_term", "short_term", "knowledge"],
+                    format_func=lambda t: {"long_term": "Dài hạn", "short_term": "Ngắn hạn (24h)", "knowledge": "Kiến thức"}[t],
+                    key="new_mem_tier_in",
+                )
+            with mc3:
+                new_mem_imp = st.slider("Ưu tiên", min_value=0.3, max_value=1.0, value=0.8, step=0.1, key="new_mem_imp_in")
+
+            if st.form_submit_button("Lưu trí nhớ", type="primary", icon=":material/save:"):
+                res = memory_engine.upsert_memory(
+                    content=new_mem_txt,
+                    tier=new_mem_tier,
+                    user_key="default",
+                    importance=new_mem_imp,
+                    resolve_conflicts="ask",
+                )
+                if res.get("ok"):
+                    st.session_state.pending_mem_conflict = None
+                    st.success("Đã lưu trí nhớ mới.")
+                    st.rerun(scope="fragment")
+                elif res.get("status") == "conflict":
+                    st.session_state.pending_mem_conflict = {
+                        "content": new_mem_txt,
+                        "tier": new_mem_tier,
+                        "importance": new_mem_imp,
+                        "conflicts": res.get("conflicts") or [],
+                    }
+                else:
+                    st.warning(res.get("error") or "Không thể lưu trí nhớ.")
+
+        conflict_state = st.session_state.get("pending_mem_conflict")
+        if isinstance(conflict_state, dict) and conflict_state.get("conflicts"):
+            st.warning(
+                "Phát hiện thông tin mâu thuẫn với mục trí nhớ cũ: "
+                + "; ".join(f"\"{c['content']}\" ({c['reason']})" for c in conflict_state["conflicts"][:3])
+            )
+            with st.container(horizontal=True):
+                if st.button("Thay thế mục cũ", type="primary", key="mem_conflict_replace"):
+                    memory_engine.upsert_memory(
+                        content=conflict_state["content"],
+                        tier=conflict_state["tier"],
+                        user_key="default",
+                        importance=conflict_state["importance"],
+                        resolve_conflicts="replace",
+                    )
+                    st.session_state.pending_mem_conflict = None
+                    st.rerun(scope="fragment")
+                if st.button("Giữ cả hai", key="mem_conflict_keep"):
+                    memory_engine.upsert_memory(
+                        content=conflict_state["content"],
+                        tier=conflict_state["tier"],
+                        user_key="default",
+                        importance=conflict_state["importance"],
+                        resolve_conflicts="keep_both",
+                    )
+                    st.session_state.pending_mem_conflict = None
+                    st.rerun(scope="fragment")
+
+        if mems:
+            with st.container(horizontal=True, vertical_alignment="bottom"):
+                target_mem_id = st.selectbox(
+                    "Chọn mục trí nhớ để sửa/xóa",
+                    options=[m["id"] for m in mems],
+                    format_func=lambda mid: next(
+                        (f"[{m['tier']}] {m['content'][:55]}" for m in mems if m["id"] == mid),
+                        mid,
+                    ),
+                    key="mem_edit_select_id",
+                )
+                cur_mem_obj = next((m for m in mems if m["id"] == target_mem_id), None)
+                edited_mem_txt = st.text_input(
+                    "Nội dung sửa",
+                    value=cur_mem_obj["content"] if cur_mem_obj else "",
+                    key="mem_edit_text_val",
+                )
+                if st.button("Cập nhật", icon=":material/edit:", key="mem_update_btn"):
+                    if memory_engine.update_memory(target_mem_id, edited_mem_txt, user_key="default"):
+                        st.rerun(scope="fragment")
+                if st.button("Xóa", icon=":material/delete:", key="mem_delete_btn"):
+                    if memory_engine.delete_memory(target_mem_id, user_key="default"):
+                        st.rerun(scope="fragment")
+
+    with tab_proj:
+        projs = memory_engine.list_projects(user_key="default")
+        if projs:
+            df_proj = pd.DataFrame(
+                [
+                    {
+                        "ID": p["id"],
+                        "Tên dự án": p["name"],
+                        "Trạng thái": p["status"],
+                        "Tiến độ (%)": p["progress_pct"],
+                        "Mục tiêu": p["goal"],
+                        "Ghi chú": p["notes"],
+                    }
+                    for p in projs
+                ]
+            )
+            st.dataframe(df_proj, hide_index=True, alt="Danh sách dự án và tiến độ công việc")
+        else:
+            st.info("Chưa có dự án nào được lưu trong Project Memory.")
+
+        with st.form("proj_upsert_form", border=True):
+            pc1, pc2 = st.columns(2, gap="small")
+            with pc1:
+                p_title = st.text_input("Tên dự án", placeholder="Ví dụ: Nâng cấp VTUS AI", key="proj_name_in")
+                p_goal = st.text_input("Mục tiêu chính", placeholder="Ví dụ: Hoàn thiện RAG và Agent", key="proj_goal_in")
+            with pc2:
+                p_stat = st.selectbox("Trạng thái", options=["active", "paused", "done"], key="proj_stat_in")
+                p_pct = st.slider("Tiến độ (%)", min_value=0, max_value=100, value=30, key="proj_pct_in")
+            p_notes = st.text_input("Ghi chú / mốc tiếp theo", key="proj_notes_in")
+            if st.form_submit_button("Lưu dự án", type="primary", icon=":material/add_task:"):
+                if not p_title.strip():
+                    st.error("Vui lòng nhập tên dự án.")
+                else:
+                    memory_engine.upsert_project(
+                        name=p_title,
+                        goal=p_goal,
+                        status=p_stat,
+                        progress_pct=p_pct,
+                        notes=p_notes,
+                        user_key="default",
+                    )
+                    st.rerun(scope="fragment")
+
+        if projs:
+            with st.container(horizontal=True, vertical_alignment="bottom"):
+                del_pid = st.selectbox(
+                    "Chọn dự án cần xóa",
+                    options=[p["id"] for p in projs],
+                    format_func=lambda pid: next((p["name"] for p in projs if p["id"] == pid), pid),
+                    key="proj_del_select",
+                )
+                if st.button("Xóa dự án", icon=":material/delete:", key="proj_del_btn"):
+                    memory_engine.delete_project(del_pid, user_key="default")
+                    st.rerun(scope="fragment")
+
+    with tab_rag:
+        rag_upload = st.file_uploader(
+            "Nạp tài liệu vào Kho kiến thức bền vững (PDF, DOCX, PPTX, XLSX, CSV, TXT)",
+            type=["pdf", "docx", "pptx", "xlsx", "csv", "txt"],
+            accept_multiple_files=True,
+            key="rag_kb_uploader",
+        )
+        if rag_upload and st.button("Lập chỉ mục tài liệu đã chọn", type="primary", icon=":material/upload_file:", key="rag_ingest_btn"):
+            for uf in rag_upload:
+                ires = knowledge_engine.ingest_uploaded_file(uf, user_key="default")
+                if ires.get("ok"):
+                    st.success(f"Đã nạp `{ires['filename']}` ({ires['chunk_count']} đoạn · {ires['embed_model']}).")
+                else:
+                    st.error(ires.get("error") or f"Lỗi nạp {getattr(uf, 'name', 'file')}")
+
+        docs = knowledge_engine.list_documents(user_key="default")
+        if docs:
+            df_docs = pd.DataFrame(
+                [
+                    {
+                        "ID": d["doc_id"],
+                        "Tên tài liệu": d["filename"],
+                        "Định dạng": d["ext"],
+                        "Số ký tự": d["char_count"],
+                        "Số đoạn (Chunks)": d["chunk_count"],
+                    }
+                    for d in docs
+                ]
+            )
+            st.dataframe(df_docs, hide_index=True, alt="Danh sách tài liệu đã lập chỉ mục trong Knowledge Base")
+
+            with st.container(horizontal=True, vertical_alignment="bottom"):
+                rag_q = st.text_input("Thử truy vấn RAG", placeholder="Nhập câu hỏi kiểm tra tìm kiếm tài liệu...", key="rag_test_q")
+                if st.button("Tìm kiếm", icon=":material/search:", key="rag_test_btn") and rag_q.strip():
+                    qres = knowledge_engine.query_knowledge(rag_q, user_key="default", top_k=4)
+                    if qres.get("hits"):
+                        for h in qres["hits"]:
+                            st.caption(f"**{h['filename']}** · {h['location']} (score {h['score']})")
+                            st.markdown(h["text"][:450] + ("..." if len(h["text"]) > 450 else ""))
+                    else:
+                        st.info("Không tìm thấy đoạn phù hợp.")
+
+            with st.container(horizontal=True, vertical_alignment="bottom"):
+                del_did = st.selectbox(
+                    "Chọn tài liệu cần xóa khỏi kho",
+                    options=[d["doc_id"] for d in docs],
+                    format_func=lambda did: next((d["filename"] for d in docs if d["doc_id"] == did), did),
+                    key="rag_del_select",
+                )
+                if st.button("Xóa tài liệu", icon=":material/delete:", key="rag_del_btn"):
+                    knowledge_engine.delete_document(del_did, user_key="default")
+                    st.rerun(scope="fragment")
+        else:
+            st.info("Kho kiến thức đang trống. Hãy tải lên tài liệu ở trên hoặc đính kèm trực tiếp trong khung chat.")
+
+    with tab_hist:
+        hist_q = st.text_input(
+            "Tìm kiếm nội dung hội thoại cũ",
+            type="search",
+            placeholder="Nhập từ khóa hoặc chủ đề từng trao đổi...",
+            key="hist_search_input",
+        )
+        if hist_q.strip():
+            hits = memory_engine.search_chat_history(hist_q.strip(), sessions_dir=SESSIONS_DIR, max_results=8)
+            if not hits:
+                st.info("Không tìm thấy đoạn hội thoại cũ nào phù hợp.")
+            else:
+                for idx, h in enumerate(hits):
+                    with st.container(border=True):
+                        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+                            st.markdown(f"**{h['session_title']}** · `{h['role']}` · score {h['score']}")
+                            if st.button("Mở phiên này", key=f"jump_hist_{h['session_id']}_{idx}", type="primary"):
+                                st.session_state.active_session_id = h["session_id"]
+                                st.rerun()
+                        st.caption(h["snippet"])
+
+
+@st.dialog("Quản lý Model & Hiệu năng", width="large", icon=":material/hub:")
+def _open_model_manager_dialog() -> None:
+    with brain._STATE_LOCK:
+        cd_snapshot = dict(brain._COOLDOWN)
+
+    tab_models, tab_providers, tab_add = st.tabs(
+        ["Model đang hoạt động", "Nhà cung cấp & Quota", "Thêm Model mới"]
+    )
+
+    with tab_models:
+        rows = model_router.get_model_metrics(key_checkers=brain._KEYS, cooldowns=cd_snapshot)
+        df_rows = pd.DataFrame(
+            [
+                {
+                    "Tên hiển thị": r["label"],
+                    "Nhà cung cấp": r["provider"].upper(),
+                    "Phân loại": r["tier"],
+                    "Bật": "Có" if r["enabled"] else "Tắt",
+                    "API Key": "Sẵn sàng" if r["configured"] else "Thiếu key",
+                    "Cooldown (s)": r["cooldown_s"],
+                    "Lượt gọi": r["requests"],
+                    "Thành công (%)": r["success_rate"],
+                    "Ổn định (%)": r["stability"],
+                    "Độ trễ TB (ms)": r["avg_latency_ms"],
+                    "Tổng token": r["total_tokens"],
+                }
+                for r in rows
+            ]
+        )
+        st.dataframe(
+            df_rows,
+            hide_index=True,
+            alt="Bảng theo dõi các model AI, độ ổn định, độ trễ và token tiêu thụ",
+        )
+
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            toggle_target = st.selectbox(
+                "Chọn model để bật/tắt",
+                options=[r["id"] for r in rows],
+                format_func=lambda mid: next(
+                    (f"{r['label']} ({'Đang bật' if r['enabled'] else 'Đang tắt'})" for r in rows if r["id"] == mid),
+                    mid,
+                ),
+                key="mgr_toggle_model_id",
+            )
+            cur_spec = next((r for r in rows if r["id"] == toggle_target), None)
+            if cur_spec is not None:
+                if st.button(
+                    "Tắt model" if cur_spec["enabled"] else "Bật model",
+                    icon=":material/power_settings_new:",
+                    key="mgr_toggle_btn",
+                ):
+                    model_router.set_model_enabled(toggle_target, not cur_spec["enabled"])
+                    st.rerun(scope="fragment")
+                if cur_spec.get("is_custom") and st.button(
+                    "Xóa model tùy chỉnh",
+                    icon=":material/delete:",
+                    key="mgr_del_custom_btn",
+                ):
+                    model_router.remove_custom_model(toggle_target)
+                    st.rerun(scope="fragment")
+            if st.button("Đặt lại thống kê", icon=":material/restart_alt:", key="mgr_reset_stats_btn"):
+                model_router.reset_metrics()
+                st.rerun(scope="fragment")
+
+    with tab_providers:
+        q_rows = model_router.get_provider_quota_summary(
+            key_checkers=brain._KEYS, cooldowns=cd_snapshot
+        )
+        df_prov = pd.DataFrame(
+            [
+                {
+                    "Nhà cung cấp": q["provider"].upper(),
+                    "Trạng thái": "Đã cấu hình" if q["configured"] else "Chưa cấu hình",
+                    "Số model bật": q["active_models"],
+                    "Tổng lượt gọi": q["requests"],
+                    "Lỗi 429 (Quota)": q["rate_limits_429"],
+                    "Tổng token": q["total_tokens"],
+                    "Cooldown tối đa (s)": q["max_cooldown_s"],
+                    "Ghi chú giới hạn": q["limit_note"],
+                }
+                for q in q_rows
+            ]
+        )
+        st.dataframe(
+            df_prov,
+            hide_index=True,
+            alt="Bảng tổng hợp trạng thái và giới hạn sử dụng của 4 nhà cung cấp AI",
+        )
+        st.caption(
+            "Lưu ý: Các gói miễn phí của Gemini, Groq, NVIDIA NIM và OpenRouter đều có giới hạn RPM/RPD/TPM từ nhà cung cấp. "
+            "Khi một model gặp lỗi 429 hoặc timeout, Model Router sẽ tự động chuyển sang model khả dụng khác."
+        )
+
+    with tab_add:
+        with st.form("add_custom_model_form", border=False):
+            c1, c2 = st.columns(2, gap="small")
+            with c1:
+                new_prov = st.selectbox(
+                    "Nhà cung cấp",
+                    options=list(model_router.VALID_PROVIDERS),
+                    format_func=lambda p: p.upper(),
+                    key="add_mod_prov",
+                )
+                new_model_id = st.text_input(
+                    "Mã model từ nhà cung cấp",
+                    placeholder="Ví dụ: llama-3.1-8b-instant hoặc gemini-2.5-pro",
+                    key="add_mod_id",
+                )
+                new_label = st.text_input(
+                    "Tên hiển thị",
+                    placeholder="Ví dụ: Groq Llama 3.1 8B",
+                    key="add_mod_label",
+                )
+            with c2:
+                new_tier = st.segmented_control(
+                    "Nhóm tác vụ",
+                    options=["fast", "balanced", "reasoning"],
+                    default="balanced",
+                    key="add_mod_tier",
+                )
+                new_caps = st.pills(
+                    "Năng lực hỗ trợ",
+                    options=["chat", "reasoning", "coding", "vision", "pdf", "web_grounding", "structured"],
+                    default=["chat", "reasoning"],
+                    selection_mode="multi",
+                    key="add_mod_caps",
+                )
+                new_speed = st.slider("Điểm tốc độ", min_value=1, max_value=10, value=7, key="add_mod_speed")
+                new_qual = st.slider("Điểm chất lượng", min_value=1, max_value=10, value=8, key="add_mod_qual")
+
+            submitted = st.form_submit_button("Thêm / Cập nhật Model", type="primary", icon=":material/add:")
+            if submitted:
+                if not new_model_id.strip():
+                    st.error("Vui lòng nhập mã model từ nhà cung cấp.")
+                else:
+                    model_router.upsert_model(
+                        provider=new_prov,
+                        model=new_model_id.strip(),
+                        label=new_label.strip(),
+                        tier=new_tier or "balanced",
+                        capabilities=list(new_caps or ["chat"]),
+                        speed_score=new_speed,
+                        quality_score=new_qual,
+                        enabled=True,
+                        is_custom=True,
+                    )
+                    st.success(f"Đã lưu model `{new_prov}:{new_model_id.strip()}` vào hệ thống.")
+                    st.rerun()
 
 
 _init_session_state()
@@ -734,6 +1179,15 @@ with st.sidebar:
     has_key_fn = getattr(brain, "model_has_key", None)
     if callable(has_key_fn) and not has_key_fn(selected_model):
         st.warning("Chưa có API key cho nhà cung cấp này. VTUS AI sẽ tự chuyển sang model dự phòng.")
+
+    if st.button(
+        "Quản lý Model & Hiệu năng",
+        icon=":material/hub:",
+        key="open_model_manager_btn",
+        width="stretch",
+        type="secondary",
+    ):
+        _open_model_manager_dialog()
 
     reasoning_labels = {k: v["label"] for k, v in reasoning.REASONING_MODES.items()}
     reasoning_keys = list(reasoning_labels.keys())
@@ -819,6 +1273,15 @@ with st.sidebar:
                 storage.save_memory(st.session_state.long_term_memory)
             st.toast("Đã lưu cá nhân hóa và trí nhớ dài hạn!", icon=":material/check_circle:")
 
+    if st.button(
+        "Trí nhớ & Kho kiến thức (RAG)",
+        icon=":material/database:",
+        key="open_memory_kb_btn",
+        width="stretch",
+        type="secondary",
+    ):
+        _open_memory_knowledge_dialog()
+
     with st.expander("Cài đặt nâng cao", icon=":material/tune:", expanded=False):
         st.slider(
             "Độ sáng tạo (Temperature)",
@@ -845,8 +1308,17 @@ with st.sidebar:
         st.rerun()
 
     st.caption("Phiên trò chuyện")
+    sess_filter = st.text_input(
+        "Lọc phiên trò chuyện",
+        type="search",
+        placeholder="Tìm tên cuộc trò chuyện...",
+        label_visibility="collapsed",
+        key="sidebar_session_filter",
+    ).strip().lower()
     with st.container(gap=None):
         for sess in list(st.session_state.sessions):
+            if sess_filter and sess_filter not in sess["title"].lower():
+                continue
             sess_id = sess["id"]
             is_active = sess_id == current_session["id"]
             btn_label = f"{sess['title']} ({len(sess['messages'])})"
@@ -961,6 +1433,18 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
     if attached_docs:
         with st.spinner("Đang đọc tài liệu/hình ảnh..."):
             effective_prompt, file_status, media_parts = _prepare_prompt(base_query, attached_docs)
+            for doc_file in attached_docs:
+                dname = str(getattr(doc_file, "name", "") or "").lower()
+                if not dname.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+                    ingest_res = knowledge_engine.ingest_uploaded_file(doc_file, user_key="default")
+                    if ingest_res.get("ok") and not ingest_res.get("deduplicated"):
+                        memory_engine.upsert_memory(
+                            content=f"Đã nạp tài liệu '{ingest_res['filename']}' ({ingest_res['chunk_count']} đoạn) vào Kho kiến thức.",
+                            tier="knowledge",
+                            user_key="default",
+                            resolve_conflicts="keep_both",
+                            allow_short_bypass=True,
+                        )
         doc_names, new_chunks = personalization.chunk_document_blocks(effective_prompt)
         if new_chunks:
             sess_chunks = st.session_state.session_doc_chunks.setdefault(current_session["id"], [])
@@ -976,21 +1460,46 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
     if file_status:
         st.session_state.flash_notes.append(f":material/attach_file: {file_status}")
 
-    # Truy xuất ngữ cảnh tài liệu đã tải lên trước đó trong phiên (nếu lượt này không gửi lại file)
+    # Truy xuất ngữ cảnh tài liệu từ Knowledge Engine (RAG bền vững) và phiên hiện tại
     retrieved_doc_ctx = ""
     if not attached_docs:
-        existing_chunks = st.session_state.session_doc_chunks.get(current_session["id"]) or []
-        if existing_chunks:
-            retrieved_doc_ctx = personalization.retrieve_relevant_doc_chunks(
-                existing_chunks, query=base_query, top_k=5, max_chars=7000
-            )
+        kb_res = knowledge_engine.query_knowledge(
+            base_query, user_key="default", top_k=5, max_chars=7000
+        )
+        if kb_res.get("ok") and kb_res.get("context_text"):
+            retrieved_doc_ctx = str(kb_res["context_text"])
+        else:
+            existing_chunks = st.session_state.session_doc_chunks.get(current_session["id"]) or []
+            if existing_chunks:
+                retrieved_doc_ctx = personalization.retrieve_relevant_doc_chunks(
+                    existing_chunks, query=base_query, top_k=5, max_chars=7000
+                )
+
+    working_bits: list[str] = []
+    if current_session.get("title"):
+        working_bits.append(f"Chủ đề phiên: {current_session['title']}")
+    if st.session_state.get("word_doc_title"):
+        working_bits.append(f"Tài liệu Word đang mở: {st.session_state['word_doc_title']}")
+    kb_docs = knowledge_engine.list_documents(user_key="default")
+    if kb_docs:
+        working_bits.append("Tài liệu trong Knowledge Base: " + ", ".join(d["filename"] for d in kb_docs[:5]))
+    working_ctx = " | ".join(working_bits)
+    st.session_state.working_memory_notes = working_ctx
+
+    enriched_memory = memory_engine.build_memory_context(
+        base_query,
+        user_key="default",
+        legacy_memory_text=st.session_state.long_term_memory,
+        working_context=working_ctx,
+        top_k=6,
+    )
 
     _run_assistant_turn(
         session=current_session,
         effective_prompt=effective_prompt,
         raw_user_query=base_query,
         selected_model=selected_model,
-        long_term_memory=st.session_state.long_term_memory,
+        long_term_memory=enriched_memory,
         history_slice=_history_before_last_user(current_session["messages"]),
         media_parts=media_parts,
         doc_context=retrieved_doc_ctx,
@@ -1026,18 +1535,21 @@ def _render_chat_body() -> None:
             st.error(st.session_state.last_error)
         if st.button("Thử lại lượt cuối", icon=":material/refresh:", key=f"retry_{current_session['id']}"):
             retry_prompt = st.session_state.last_failed_prompt
+            retry_raw = st.session_state.get("last_failed_raw_query") or retry_prompt
             if not retry_prompt:
                 for m in reversed(msgs):
                     if m.get("role") == "user" and (m.get("content") or "").strip():
                         retry_prompt = m["content"].strip()
+                        retry_raw = retry_prompt
                         break
             if retry_prompt:
                 st.session_state.last_failed_prompt = None
+                st.session_state.last_failed_raw_query = None
                 st.session_state.last_error = None
                 _run_assistant_turn(
                     session=current_session,
                     effective_prompt=retry_prompt,
-                    raw_user_query=retry_prompt,
+                    raw_user_query=retry_raw,
                     selected_model=selected_model,
                     long_term_memory=st.session_state.long_term_memory,
                     history_slice=_history_before_last_user(current_session["messages"]),
