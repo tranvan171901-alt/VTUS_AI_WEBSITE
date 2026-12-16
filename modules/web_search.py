@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import os
 from pathlib import Path
 import re
@@ -24,8 +26,6 @@ try:
 except ImportError:
     pass
 
-CURRENT_YEAR = "2026"
-
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -47,96 +47,167 @@ _VI_DIACRITICS_RE = re.compile(
 
 _URL_RE = re.compile(r"https?://[^\s<>\]\)\"']+", re.IGNORECASE)
 
-_SOCIAL_INTENT_RE = re.compile(
-    r"\b(mạng xã hội|facebook|fb|tiktok|tik tok|threads|reddit|cộng đồng|bàn luận|ý kiến dư luận|review thực tế)\b",
-    re.IGNORECASE,
-)
-
-_FRESH_INTENT_RE = re.compile(
-    r"\b(mới nhất|hôm nay|gần đây|hiện nay|hiện tại|thời sự|cập nhật|tuần này|tháng này|năm nay|latest|today|recent|current)\b",
-    re.IGNORECASE,
-)
-
-_TODAY_INTENT_RE = re.compile(
-    r"\b(hôm nay|trong ngày|24h|vừa qua|mới công bố|today|breaking)\b",
-    re.IGNORECASE,
-)
-
-_WEEK_INTENT_RE = re.compile(
-    r"\b(tuần này|7 ngày|mấy ngày qua|gần đây|this week)\b",
-    re.IGNORECASE,
-)
-
-_BOILERPLATE_PREFIX_RE = re.compile(
-    r"^(hãy\s+|giúp\s+(mình|tôi)\s+|cho\s+(mình|tôi)\s+biết\s+|tìm\s+(kiếm\s+)?(giúp\s+(mình|tôi)\s+)?|tra\s+cứu\s+|thông\s+tin\s+cập\s+nhật\s+mới\s+nhất\s+(trên\s+(internet|web|mạng)\s*)?(về\s+)?|cập\s+nhật\s+(mới\s+nhất\s+)?(về\s+)?)",
-    re.IGNORECASE,
-)
-
-_STOP_TOKENS = {
-    "và", "hay", "hoặc", "của", "cho", "với", "từ", "trong", "trên", "về",
-    "là", "các", "những", "một", "này", "đó", "khi", "như", "để", "thì",
-    "mới", "nhất", "hôm", "nay", "gần", "đây", "thông", "tin", "cập", "nhật",
-    "the", "and", "for", "with", "from", "that", "this", "what", "when", "latest", "news",
-}
-
-_VI_TO_EN_TECH_HINTS: list[tuple[str, str]] = [
-    ("công nghệ ai", "latest AI technology developments"),
-    ("trí tuệ nhân tạo", "artificial intelligence news"),
-    ("mô hình ngôn ngữ", "large language models"),
-    ("học máy", "machine learning"),
-    ("bảo mật", "cybersecurity"),
-    ("chứng khoán", "stock market"),
-    ("kinh tế", "economy"),
-]
-
 _VN_TRUSTED_DOMAINS: list[str] = [
-    "vnexpress.net",
-    "tuoitre.vn",
-    "thanhnien.vn",
-    "dantri.com.vn",
-    "vietnamnet.vn",
-    "laodong.vn",
-    "nld.com.vn",
-    "baochinhphu.vn",
-    "vtv.vn",
-    "vov.vn",
-    "cafef.vn",
-    "vneconomy.vn",
-    "petrolimex.com.vn",
-    "pvoil.com.vn",
-    "sjc.com.vn",
-    "thuvienphapluat.vn",
-    "vi.wikipedia.org",
+    "vnexpress.net", "tuoitre.vn", "thanhnien.vn", "dantri.com.vn",
+    "vietnamnet.vn", "laodong.vn", "nld.com.vn", "baochinhphu.vn",
+    "vtv.vn", "vov.vn", "cafef.vn", "vneconomy.vn",
+    "petrolimex.com.vn", "pvoil.com.vn", "sjc.com.vn",
+    "thuvienphapluat.vn", "vi.wikipedia.org",
 ]
 
 _EXCLUDED_SOCIAL_DOMAINS: list[str] = [
-    "instagram.com",
-    "facebook.com",
-    "tiktok.com",
-    "threads.net",
-    "x.com",
-    "twitter.com",
+    "instagram.com", "facebook.com", "tiktok.com",
+    "threads.net", "x.com", "twitter.com",
 ]
 
 _CREDIBLE_DOMAIN_HINTS = (
-    ".gov.vn",
-    ".edu.vn",
-    "baochinhphu.vn",
-    "thuvienphapluat.vn",
-    "vnexpress.net",
-    "tuoitre.vn",
-    "thanhnien.vn",
-    "vietnamnet.vn",
-    "cafef.vn",
-    "vneconomy.vn",
-    "wikipedia.org",
-    "github.com",
-    "docs.python.org",
-    "docs.streamlit.io",
-    "arxiv.org",
-    "reuters.com",
-    "bbc.com",
+    ".gov.vn", ".edu.vn", "baochinhphu.vn", "thuvienphapluat.vn",
+    "vnexpress.net", "tuoitre.vn", "thanhnien.vn", "vietnamnet.vn",
+    "cafef.vn", "vneconomy.vn", "wikipedia.org", "github.com",
+    "docs.python.org", "docs.streamlit.io", "arxiv.org",
+    "reuters.com", "bbc.com",
 )
+
+# ======================================================================
+# PHÁT HIỆN Ý ĐỊNH THỜI GIAN & XỬ LÝ NGÀY THÁNG
+# ======================================================================
+
+_TIME_INTENT_PATTERNS: dict[str, list[str]] = {
+    "day": [
+        r"\bhôm nay\b", r"\bhôm qua\b", r"\bngày mai\b", r"\btối nay\b",
+        r"\bsáng nay\b", r"\bchiều nay\b", r"\btoday\b", r"\byesterday\b",
+        r"\btonight\b",
+    ],
+    "week": [
+        r"\btuần này\b", r"\btuần trước\b", r"\btuần qua\b",
+        r"\b7 ngày qua\b", r"\bthis week\b", r"\blast week\b",
+    ],
+    "month": [
+        r"\btháng này\b", r"\btháng trước\b", r"\btháng qua\b",
+        r"\b30 ngày qua\b", r"\bthis month\b", r"\blast month\b",
+    ],
+    "year": [
+        r"\bnăm nay\b", r"\bnăm ngoái\b", r"\bnăm qua\b",
+        r"\bthis year\b", r"\blast year\b",
+    ],
+}
+
+_TIME_INTENT_STRONG = re.compile(
+    r"\bhôm nay\b|\bhôm qua\b|\bngày mai\b|\btoday\b|\byesterday\b"
+    r"|\btuần này\b|\btháng này\b|\bnăm nay\b|\bmới nhất\b|\bgần đây\b"
+    r"|\bhiện tại\b|\bhiện nay\b|\bđang diễn ra\b|\bsắp tới\b"
+    r"|\blatest\b|\bcurrent\b|\bjust now\b|\bthis week\b|\blast week\b"
+    r"|\bthis month\b|\blast month\b",
+    re.IGNORECASE,
+)
+
+
+def detect_time_range(query: str) -> str | None:
+    """
+    Phát hiện ý định thời gian trong câu hỏi.
+    Trả về: 'day' | 'week' | 'month' | 'year' | None
+    """
+    q = (query or "").lower()
+    if not q:
+        return None
+    for label, patterns in _TIME_INTENT_PATTERNS.items():
+        for pat in patterns:
+            if re.search(pat, q, re.IGNORECASE):
+                return label
+    if _TIME_INTENT_STRONG.search(q):
+        return "week"
+    return None
+
+
+def _parse_published_date(raw: str) -> datetime | None:
+    """Chuẩn hóa chuỗi ngày xuất bản về datetime UTC. Trả về None nếu không parse được."""
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    if not raw:
+        return None
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+    candidates = [raw]
+    if len(raw) > 25:
+        candidates.append(raw[:25])
+    for cand in candidates:
+        for fmt in (
+            "%Y-%m-%dT%H:%M:%S%z",
+            "%Y-%m-%dT%H:%M:%SZ",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d",
+            "%d/%m/%Y",
+            "%d-%m-%Y",
+        ):
+            try:
+                dt = datetime.strptime(cand, fmt)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc)
+            except Exception:
+                continue
+    return None
+
+
+def _recency_badge(published_date: str) -> str:
+    """Tạo badge emoji thể hiện độ mới — giúp LLM 'thấy' ngay nguồn nào mới/cũ."""
+    if not published_date:
+        return "⚪ KHÔNG RÕ NGÀY"
+    pub = _parse_published_date(published_date)
+    if pub is None:
+        return "⚪ KHÔNG RÕ NGÀY"
+    try:
+        now = datetime.now(timezone.utc)
+        age = now - pub
+    except Exception:
+        return "⚪ KHÔNG RÕ NGÀY"
+    hours = age.total_seconds() / 3600.0
+    if hours < 0:
+        return "🟢 MỚI (vừa xong)"
+    if hours < 24:
+        return f"🟢 MỚI (cách đây {max(1, int(hours))} giờ)"
+    days = hours / 24.0
+    if days < 7:
+        return f"🟡 TRONG TUẦN (cách đây {int(days)} ngày)"
+    if days < 30:
+        return f"🟠 TRONG THÁNG (cách đây {int(days)} ngày)"
+    if days < 365:
+        return f"🔴 CŨ ({int(days / 30)} tháng trước)"
+    return f"⛔ RẤT CŨ ({int(days / 365)} năm trước)"
+
+
+def _filter_by_recency(
+    items: list[dict[str, Any]],
+    time_range: str | None,
+) -> list[dict[str, Any]]:
+    """Loại bỏ các bài quá cũ so với ý định thời gian. Không bao giờ trả về rỗng."""
+    if not time_range:
+        return items
+    now = datetime.now(timezone.utc)
+    max_age = {
+        "day": timedelta(days=2),
+        "week": timedelta(days=10),
+        "month": timedelta(days=40),
+        "year": timedelta(days=400),
+    }.get(time_range)
+    if not max_age:
+        return items
+    kept: list[dict[str, Any]] = []
+    for it in items:
+        pub = _parse_published_date(str(it.get("published_date") or ""))
+        if pub is None:
+            kept.append(it)
+        elif now - pub <= max_age:
+            kept.append(it)
+    return kept or items
 
 
 def _get_secret(key: str) -> str:
@@ -145,16 +216,11 @@ def _get_secret(key: str) -> str:
         return val
     try:
         import streamlit as st  # type: ignore
-
         if hasattr(st, "secrets") and key in st.secrets:
             return str(st.secrets[key]).strip()
     except Exception:
         pass
     return ""
-
-
-def _get_langsearch_key() -> str:
-    return _get_secret("LANGSEARCH_API_KEY")
 
 
 def _get_tavily_key() -> str:
@@ -198,9 +264,9 @@ def _normalize_url(url: str) -> str:
         parsed = urllib.parse.urlsplit(url.strip())
         query_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
         filtered = [
-            (k, v)
-            for k, v in query_pairs
-            if not k.lower().startswith("utm_") and k.lower() not in ("fbclid", "gclid", "ref")
+            (k, v) for k, v in query_pairs
+            if not k.lower().startswith("utm_")
+            and k.lower() not in ("fbclid", "gclid", "ref")
         ]
         clean_query = urllib.parse.urlencode(filtered)
         path = parsed.path.rstrip("/") or "/"
@@ -214,37 +280,26 @@ def _normalize_url(url: str) -> str:
 def is_vietnamese_query(query: str) -> bool:
     lower = (query or "").lower()
     return bool(_VI_DIACRITICS_RE.search(lower)) or any(
-        w in lower for w in ("viet nam", "vietnam", "gia xang", "gia vang", "ty gia", "hom nay")
+        w in lower
+        for w in ("viet nam", "vietnam", "gia xang", "gia vang", "ty gia", "hom nay")
     )
 
 
-def _wants_social_search(query: str) -> bool:
-    return bool(_SOCIAL_INTENT_RE.search(query or ""))
-
-
-def _infer_langsearch_freshness(query: str) -> str:
-    q = query or ""
-    if _TODAY_INTENT_RE.search(q):
-        return "oneDay"
-    if _WEEK_INTENT_RE.search(q):
-        return "oneWeek"
-    if _FRESH_INTENT_RE.search(q) or CURRENT_YEAR in q:
-        return "oneMonth"
-    return "noLimit"
-
-
 def _extract_readable_html(html_text: str, max_chars: int = 2400) -> tuple[str, str]:
-    """Trích xuất tiêu đề + nội dung chính (headings, paragraphs, lists, tables) từ HTML."""
+    """Trích xuất tiêu đề + nội dung chính từ HTML."""
     soup = BeautifulSoup(html_text, "html.parser")
-    page_title = clean_text(soup.title.get_text(" ", strip=True), max_chars=160) if soup.title else ""
-
-    for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript", "svg", "form", "iframe"]):
+    page_title = (
+        clean_text(soup.title.get_text(" ", strip=True), max_chars=160)
+        if soup.title else ""
+    )
+    for tag in soup([
+        "script", "style", "nav", "footer", "header", "aside",
+        "noscript", "svg", "form", "iframe",
+    ]):
         tag.decompose()
-
     root = soup.find("article") or soup.find("main") or soup.body or soup
     chunks: list[str] = []
     seen_lines: set[str] = set()
-
     for elem in root.find_all(["h1", "h2", "h3", "p", "li", "tr"], limit=140):
         if elem.name == "tr":
             cells = [clean_text(c.get_text(" ", strip=True), 120) for c in elem.find_all(["th", "td"])]
@@ -264,7 +319,6 @@ def _extract_readable_html(html_text: str, max_chars: int = 2400) -> tuple[str, 
         chunks.append(line)
         if sum(len(c) for c in chunks) >= max_chars + 300:
             break
-
     body = "\n".join(chunks)
     if len(body) > max_chars:
         body = body[:max_chars].rsplit(" ", 1)[0] + "..."
@@ -297,66 +351,25 @@ def fetch_url_content(url: str, timeout: int = 6, max_chars: int = 2400) -> dict
 
 
 def fetch_page_snippet(url: str, timeout: int = 4, max_chars: int = 1000) -> str:
-    """Đọc nội dung chính của một trang web khi cần."""
     res = fetch_url_content(url, timeout=timeout, max_chars=max_chars)
     return res.get("content", "")
 
 
 def _refine_query(query: str) -> str:
     q = re.sub(r"\s+", " ", (query or "")).strip(" \t\r\n?!.")
-    if not q:
-        return ""
-
-    q = _BOILERPLATE_PREFIX_RE.sub("", q).strip(" \t\r\n?!.:-") or q
-
     lower = q.lower()
     if ("tỷ lệ sinh" in lower or "ti le sinh" in lower or "mức sinh" in lower) and "dân số" not in lower:
         q = f"{q} dân số Việt Nam"
-
     has_vn_hint = any(
-        k in lower for k in ("việt nam", "viet nam", "vietnam", "tp.hcm", "hà nội", "sjc", "pvoil", "petrolimex")
+        k in lower for k in (
+            "việt nam", "viet nam", "vietnam", "tp.hcm", "hà nội",
+            "sjc", "pvoil", "petrolimex",
+        )
     )
     if is_vietnamese_query(q) and not has_vn_hint and len(q) <= 100:
         if any(k in lower for k in ("giá ", "tỷ giá", "thông tư", "nghị định", "luật", "thời tiết", "tin tức")):
             q = f"{q} Việt Nam"
-
-    has_year = bool(re.search(r"\b20\d{2}\b", q))
-    if _FRESH_INTENT_RE.search(q) and not has_year and len(q) <= 90:
-        q = f"{q} {CURRENT_YEAR}"
-
-    return re.sub(r"\s+", " ", q).strip()
-
-
-def _expand_search_queries(base_queries: list[str]) -> list[str]:
-    """Tạo tối đa 3 truy vấn thông minh (tiếng Việt/gốc + biến thể ngắn hoặc tiếng Anh khi cần)."""
-    expanded: list[str] = []
-    seen: set[str] = set()
-
-    def _add(cand: str) -> None:
-        cleaned = re.sub(r"\s+", " ", (cand or "")).strip()
-        if not cleaned:
-            return
-        key = cleaned.lower()
-        if key not in seen:
-            seen.add(key)
-            expanded.append(cleaned)
-
-    for q in base_queries[:2]:
-        refined = _refine_query(q)
-        _add(refined)
-
-        lower = refined.lower()
-        if is_vietnamese_query(refined) and not _wants_social_search(refined):
-            for vi_term, en_term in _VI_TO_EN_TECH_HINTS:
-                if vi_term in lower:
-                    en_q = f"{en_term} {CURRENT_YEAR}" if _FRESH_INTENT_RE.search(refined) else en_term
-                    _add(en_q)
-                    break
-
-        if len(expanded) >= 3:
-            break
-
-    return expanded[:3]
+    return q
 
 
 def _filter_irrelevant(items: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
@@ -370,69 +383,9 @@ def _filter_irrelevant(items: list[dict[str, Any]], query: str) -> list[dict[str
     return out
 
 
-def _langsearch_search(
-    query: str,
-    max_results: int = 4,
-    deep_mode: bool = False,
-) -> list[dict[str, Any]]:
-    """Tìm kiếm qua LangSearch Web Search API nếu có LANGSEARCH_API_KEY."""
-    api_key = _get_langsearch_key()
-    if not api_key:
-        return []
-
-    freshness = _infer_langsearch_freshness(query)
-    payload: dict[str, Any] = {
-        "query": query,
-        "count": max(1, min(max_results + 2, 12)),
-        "freshness": freshness,
-    }
-    if deep_mode:
-        payload["contents"] = {
-            "text": {"max_characters": 1500},
-            "highlights": True,
-        }
-    else:
-        payload["contents"] = {
-            "text": False,
-            "highlights": True,
-        }
-
-    try:
-        resp = requests.post(
-            "https://api.langsearch.com/v1/web-search",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=12,
-        )
-        resp.raise_for_status()
-        data = resp.json() or {}
-        web_pages = ((data.get("data") or {}).get("webPages") or {}).get("value") or []
-        items: list[dict[str, Any]] = []
-        for entry in web_pages:
-            if not isinstance(entry, dict):
-                continue
-            highlights = entry.get("highlights") or []
-            hl_text = " ... ".join(str(h).strip() for h in highlights if isinstance(h, str) and h.strip())
-            full_text = str(entry.get("text") or "").strip()
-            snippet = str(entry.get("snippet") or "").strip()
-            body = full_text or hl_text or snippet
-            candidate = {
-                "title": str(entry.get("name") or "").strip(),
-                "href": str(entry.get("url") or "").strip(),
-                "body": body,
-                "published_date": str(entry.get("datePublished") or "").strip(),
-                "source": "LangSearch",
-            }
-            if (candidate["title"] or candidate["body"]) and _filter_irrelevant([candidate], query):
-                items.append(candidate)
-            if len(items) >= max_results:
-                break
-        return items
-    except Exception:
-        return []
+# ======================================================================
+# CÁC NHÀ CUNG CẤP TÌM KIẾM
+# ======================================================================
 
 
 def _tavily_search(
@@ -440,13 +393,12 @@ def _tavily_search(
     max_results: int = 4,
     search_depth: str = "basic",
     prefer_vn_domains: bool = True,
+    time_range: str | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Tìm kiếm qua Tavily API nếu có cấu hình TAVILY_API_KEY."""
+    """Tìm kiếm qua Tavily API. Tắt include_answer để tránh tóm tắt sơ bộ gây sai lệch."""
     api_key = _get_tavily_key()
     if not api_key:
         return [], ""
-
-    allow_social = _wants_social_search(query)
 
     def _call(payload: dict[str, Any]) -> dict[str, Any]:
         resp = requests.post(
@@ -461,31 +413,29 @@ def _tavily_search(
         resp.raise_for_status()
         return resp.json() or {}
 
+    is_news_intent = bool(time_range) or any(
+        k in query.lower() for k in ("tin tức", "news", "trận đấu", "kết quả", "lịch thi đấu")
+    )
+
+    base: dict[str, Any] = {
+        "query": query,
+        "max_results": max_results + 2,
+        "search_depth": search_depth,
+        # TẮT include_answer — tóm tắt sơ bộ của Tavily có thể sai và gây bias
+        "include_answer": False,
+    }
+    if time_range:
+        base["time_range"] = time_range
+    if is_news_intent:
+        base["topic"] = "news"
+
     try:
         data: dict[str, Any] = {}
-        if prefer_vn_domains and is_vietnamese_query(query) and not allow_social:
-            data = _call({
-                "query": query,
-                "topic": "general",
-                "max_results": max_results + 2,
-                "search_depth": search_depth,
-                "include_answer": True,
-                "include_domains": _VN_TRUSTED_DOMAINS,
-            })
+        if prefer_vn_domains and is_vietnamese_query(query):
+            data = _call({**base, "include_domains": _VN_TRUSTED_DOMAINS})
+        if not (data.get("results") or []):
+            data = _call({**base, "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS})
 
-        if not (data.get("results") or data.get("answer")):
-            payload: dict[str, Any] = {
-                "query": query,
-                "topic": "general",
-                "max_results": max_results + 2,
-                "search_depth": search_depth,
-                "include_answer": True,
-            }
-            if not allow_social:
-                payload["exclude_domains"] = _EXCLUDED_SOCIAL_DOMAINS
-            data = _call(payload)
-
-        answer = str(data.get("answer") or "").strip()
         raw_items = data.get("results") or []
         items: list[dict[str, Any]] = []
         for entry in raw_items:
@@ -502,28 +452,36 @@ def _tavily_search(
                 items.append(candidate)
             if len(items) >= max_results:
                 break
-        return items, answer
+        return items, ""
     except Exception:
         return [], ""
 
 
-def _serpapi_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
-    """Tìm kiếm qua SerpAPI nếu có cấu hình SERPAPI_KEY."""
+def _serpapi_search(
+    query: str,
+    max_results: int = 4,
+    time_range: str | None = None,
+) -> list[dict[str, Any]]:
     api_key = _get_serpapi_key()
     if not api_key:
         return []
     try:
         is_vn = is_vietnamese_query(query)
+        params: dict[str, Any] = {
+            "engine": "google",
+            "q": query,
+            "hl": "vi" if is_vn else "en",
+            "gl": "vn" if is_vn else "us",
+            "num": max_results + 2,
+            "api_key": api_key,
+        }
+        tbs_map = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
+        if time_range and time_range in tbs_map:
+            params["tbs"] = tbs_map[time_range]
+
         resp = requests.get(
             "https://serpapi.com/search.json",
-            params={
-                "engine": "google",
-                "q": query,
-                "hl": "vi" if is_vn else "en",
-                "gl": "vn" if is_vn else "us",
-                "num": max_results + 2,
-                "api_key": api_key,
-            },
+            params=params,
             headers=HEADERS,
             timeout=8,
         )
@@ -550,10 +508,19 @@ def _serpapi_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
         return []
 
 
-def _google_news_rss(query: str, max_results: int = 4) -> list[dict[str, Any]]:
-    """Lấy tin tức & bài viết qua Google News RSS."""
+def _google_news_rss(
+    query: str,
+    max_results: int = 4,
+    time_range: str | None = None,
+) -> list[dict[str, Any]]:
     try:
-        encoded = urllib.parse.quote(query)
+        q = query
+        if time_range and "when:" not in q.lower():
+            when_map = {"day": "1d", "week": "7d", "month": "30d", "year": "1y"}
+            when = when_map.get(time_range)
+            if when:
+                q = f"{q} when:{when}"
+        encoded = urllib.parse.quote(q)
         is_vn = is_vietnamese_query(query)
         lang_params = "hl=vi&gl=VN&ceid=VN:vi" if is_vn else "hl=en-US&gl=US&ceid=US:en"
         url = f"https://news.google.com/rss/search?q={encoded}&{lang_params}"
@@ -565,7 +532,9 @@ def _google_news_rss(query: str, max_results: int = 4) -> list[dict[str, Any]]:
             title = (elem.findtext("title") or "").strip()
             link = (elem.findtext("link") or "").strip()
             pub_date = (elem.findtext("pubDate") or "").strip()
-            desc = BeautifulSoup(elem.findtext("description") or "", "html.parser").get_text(" ", strip=True)
+            desc = BeautifulSoup(
+                elem.findtext("description") or "", "html.parser"
+            ).get_text(" ", strip=True)
             body = desc or title
             candidate = {
                 "title": title,
@@ -584,7 +553,6 @@ def _google_news_rss(query: str, max_results: int = 4) -> list[dict[str, Any]]:
 
 
 def _wikipedia_search(query: str, max_results: int = 3, lang: str = "vi") -> list[dict[str, Any]]:
-    """Tìm kiếm qua Wikipedia (vi hoặc en)."""
     try:
         resp = requests.get(
             f"https://{lang}.wikipedia.org/w/api.php",
@@ -608,7 +576,11 @@ def _wikipedia_search(query: str, max_results: int = 3, lang: str = "vi") -> lis
                 continue
             title = str(item.get("title") or "").strip()
             snippet = BeautifulSoup(str(item.get("snippet") or ""), "html.parser").get_text(" ", strip=True)
-            href = f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}" if title else ""
+            href = (
+                f"https://{lang}.wikipedia.org/wiki/"
+                f"{urllib.parse.quote(title.replace(' ', '_'))}"
+                if title else ""
+            )
             candidate = {
                 "title": title,
                 "href": href,
@@ -625,13 +597,39 @@ def _wikipedia_search(query: str, max_results: int = 3, lang: str = "vi") -> lis
         return []
 
 
-def _ddgs_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
-    """Tìm kiếm qua DuckDuckGo."""
+def _ddgs_search(
+    query: str,
+    max_results: int = 4,
+    time_range: str | None = None,
+) -> list[dict[str, Any]]:
     regions = ("vn-vi", "wt-wt") if is_vietnamese_query(query) else ("wt-wt", "vn-vi")
+    tl = None
+    if time_range:
+        tl = {"day": "d", "week": "w", "month": "m", "year": "y"}.get(time_range)
+
+    is_news_intent = bool(time_range) or any(
+        k in query.lower()
+        for k in ("tin tức", "news", "trận đấu", "kết quả", "lịch thi đấu", "thời sự")
+    )
+
     for attempt, region in enumerate(regions, start=1):
         try:
             with DDGS(timeout=6) as ddgs:
-                items = list(ddgs.text(query, region=region, max_results=max_results + 2))
+                items: list[dict[str, Any]] = []
+                if is_news_intent and tl and hasattr(ddgs, "news"):
+                    try:
+                        items = list(ddgs.news(
+                            query, region=region, timelimit=tl, max_results=max_results + 2,
+                        ))
+                    except Exception:
+                        items = []
+                if not items:
+                    try:
+                        items = list(ddgs.text(
+                            query, region=region, timelimit=tl, max_results=max_results + 2,
+                        ))
+                    except TypeError:
+                        items = list(ddgs.text(query, region=region, max_results=max_results + 2))
                 clean_items = _filter_irrelevant(items, query)
                 if clean_items:
                     for it in clean_items:
@@ -643,58 +641,52 @@ def _ddgs_search(query: str, max_results: int = 4) -> list[dict[str, Any]]:
     return []
 
 
-def _score_result(item: dict[str, Any], query: str) -> float:
+# ======================================================================
+# XẾP HẠNG & ĐIỀU PHỐI
+# ======================================================================
+
+
+def _score_result(
+    item: dict[str, Any], query: str, time_range: str | None = None
+) -> float:
     title = (item.get("title") or "").lower()
     body = (item.get("body") or item.get("snippet") or "").lower()
     url = (item.get("href") or item.get("url") or "").lower()
-    pub_date = str(item.get("published_date") or "").lower()
-    combined_text = f"{title} {body}"
-
-    raw_tokens = [t for t in re.findall(r"[\wà-ỹ]+", (query or "").lower()) if len(t) >= 2]
-    key_tokens = [t for t in raw_tokens if t not in _STOP_TOKENS] or raw_tokens
-
+    tokens = [t for t in re.findall(r"[\wà-ỹ]+", query.lower()) if len(t) >= 2]
     score = 0.0
-    matched_keys = 0
-    for tok in key_tokens:
-        in_title = tok in title
-        in_body = tok in body
-        if in_title:
-            score += 2.6
-        if in_body:
-            score += 1.2
-        if in_title or in_body:
-            matched_keys += 1
 
-    if key_tokens:
-        coverage = matched_keys / len(key_tokens)
-        score += coverage * 2.5
-        if coverage < 0.4:
-            score -= 2.5
-
+    for tok in tokens:
+        if tok in title:
+            score += 2.2
+        if tok in body:
+            score += 1.0
     if any(hint in url for hint in _CREDIBLE_DOMAIN_HINTS):
-        score += 2.2
+        score += 2.0
 
-    if _wants_social_search(query) and any(
-        dom in url for dom in ("facebook.com", "tiktok.com", "threads.net", "reddit.com")
-    ):
-        score += 2.4
+    pub_dt = _parse_published_date(str(item.get("published_date") or ""))
+    if pub_dt is not None:
+        try:
+            age = datetime.now(timezone.utc) - pub_dt
+        except Exception:
+            age = None
+        if age is not None:
+            if age <= timedelta(days=1):
+                score += 3.5
+            elif age <= timedelta(days=7):
+                score += 2.5
+            elif age <= timedelta(days=30):
+                score += 1.2
+            elif age <= timedelta(days=365):
+                score += 0.3
+            else:
+                score -= 1.5
+    elif time_range:
+        score -= 0.6
 
-    is_fresh_query = bool(_FRESH_INTENT_RE.search(query or "") or CURRENT_YEAR in (query or ""))
-    if CURRENT_YEAR in pub_date or f"/{CURRENT_YEAR}/" in url or f"-{CURRENT_YEAR}-" in url or CURRENT_YEAR in combined_text:
-        score += 1.8 if is_fresh_query else 0.7
-    elif is_fresh_query:
-        old_years = [y for y in re.findall(r"\b(202[0-5])\b", f"{pub_date} {url} {title}")]
-        if old_years:
-            score -= 2.0
-
-    if pub_date:
-        score += 0.6
     if len(body) > 150:
         score += 0.5
-    if item.get("source") == "LangSearch":
-        score += 1.4
-    elif item.get("source") == "Tavily":
-        score += 1.2
+    if item.get("source") == "Tavily":
+        score += 1.0
     elif item.get("source") == "Google/SerpAPI":
         score += 1.0
     return score
@@ -704,6 +696,7 @@ def _search_single_query(
     query: str,
     max_results: int = 4,
     deep_mode: bool = False,
+    time_range: str | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     refined = _refine_query(query)
     if not refined:
@@ -713,25 +706,21 @@ def _search_single_query(
     collected: list[dict[str, Any]] = []
     tavily_answer = ""
 
-    # 1) Ưu tiên LangSearch trước, sau đó tới Tavily & SerpAPI
-    lang_items = _langsearch_search(refined, max_results=max_results, deep_mode=deep_mode)
-    collected.extend(lang_items)
+    tavily_items, tavily_answer = _tavily_search(
+        refined, max_results=max_results, search_depth=search_depth, time_range=time_range,
+    )
+    collected.extend(tavily_items)
 
     if len(collected) < max_results:
-        tavily_items, tavily_answer = _tavily_search(refined, max_results=max_results, search_depth=search_depth)
-        collected.extend(tavily_items)
-
-    if len(collected) < max_results:
-        serp_items = _serpapi_search(refined, max_results=max_results)
+        serp_items = _serpapi_search(refined, max_results=max_results, time_range=time_range)
         collected.extend(serp_items)
 
-    # 2) Nếu chưa đủ hoặc đang ở chế độ nghiên cứu sâu -> gọi song song nguồn miễn phí bổ sung
-    if deep_mode or len(collected) < 2:
+    if deep_mode or len(collected) < 2 or time_range:
         wiki_lang = "vi" if is_vietnamese_query(refined) else "en"
         with ThreadPoolExecutor(max_workers=3) as pool:
             futs = [
-                pool.submit(_ddgs_search, refined, max_results),
-                pool.submit(_google_news_rss, refined, min(max_results, 3)),
+                pool.submit(_ddgs_search, refined, max_results, time_range),
+                pool.submit(_google_news_rss, refined, min(max_results, 3), time_range),
                 pool.submit(_wikipedia_search, refined, 2, wiki_lang),
             ]
             for fut in as_completed(futs):
@@ -748,18 +737,18 @@ def search_web(
     max_results: int = 5,
     deep_read: bool = False,
     queries: list[str] | None = None,
+    recency: str | None = None,
 ) -> dict[str, Any]:
     """Tìm kiếm thông tin đa nguồn trên Internet và trả về cấu trúc dữ liệu sạch."""
     raw_queries = [q.strip() for q in (queries or [query]) if q and q.strip()]
     if not raw_queries:
         return {
-            "ok": False,
-            "results": [],
-            "context_text": "",
-            "queries_used": [],
-            "sources_count": 0,
+            "ok": False, "results": [], "context_text": "",
+            "queries_used": [], "sources_count": 0,
             "error": "Từ khóa tìm kiếm trống.",
         }
+
+    time_range = recency or detect_time_range(" ".join(raw_queries))
 
     direct_urls = extract_urls(" ".join(raw_queries), limit=3)
     direct_results: list[dict[str, Any]] = []
@@ -778,26 +767,27 @@ def search_web(
     all_raw: list[dict[str, Any]] = list(direct_results)
     tavily_answers: list[str] = []
 
-    stripped_queries = []
+    search_queries: list[str] = []
     for q in raw_queries[:3]:
         stripped = _URL_RE.sub("", q).strip()
         if stripped:
-            stripped_queries.append(stripped)
-
-    search_queries = _expand_search_queries(stripped_queries) if stripped_queries else []
+            search_queries.append(stripped)
     if not search_queries and not direct_results:
-        search_queries = _expand_search_queries(raw_queries[:1]) or raw_queries[:1]
+        search_queries = raw_queries[:1]
 
     if search_queries:
         if len(search_queries) == 1:
-            items, ans = _search_single_query(search_queries[0], max_results=max_results, deep_mode=deep_read)
+            items, ans = _search_single_query(
+                search_queries[0], max_results=max_results,
+                deep_mode=deep_read, time_range=time_range,
+            )
             all_raw.extend(items)
             if ans:
                 tavily_answers.append(ans)
         else:
             with ThreadPoolExecutor(max_workers=min(3, len(search_queries))) as pool:
                 futs = [
-                    pool.submit(_search_single_query, sq, max_results, deep_read)
+                    pool.submit(_search_single_query, sq, max_results, deep_read, time_range)
                     for sq in search_queries
                 ]
                 for fut in as_completed(futs):
@@ -811,13 +801,19 @@ def search_web(
 
     if not all_raw:
         return {
-            "ok": False,
-            "results": [],
-            "context_text": "",
+            "ok": False, "results": [], "context_text": "",
             "queries_used": search_queries or raw_queries,
             "sources_count": 0,
             "error": "Không tìm thấy kết quả phù hợp trên Internet.",
         }
+
+    # Hậu lọc theo độ mới (không áp dụng cho direct URLs)
+    if time_range and direct_results:
+        search_only = [it for it in all_raw if it.get("source") != "Đọc trực tiếp URL"]
+        filtered = _filter_by_recency(search_only, time_range)
+        all_raw = direct_results + filtered
+    elif time_range:
+        all_raw = _filter_by_recency(all_raw, time_range)
 
     combined_q = " ".join(search_queries or raw_queries)
     deduped: list[dict[str, Any]] = []
@@ -839,14 +835,16 @@ def search_web(
 
     ranked = sorted(
         deduped,
-        key=lambda it: (100.0 if it.get("source") == "Đọc trực tiếp URL" else _score_result(it, combined_q)),
+        key=lambda it: (
+            100.0 if it.get("source") == "Đọc trực tiếp URL"
+            else _score_result(it, combined_q, time_range)
+        ),
         reverse=True,
     )[:max_results]
 
     if deep_read:
         to_fetch = [
-            (idx, it)
-            for idx, it in enumerate(ranked[:3])
+            (idx, it) for idx, it in enumerate(ranked[:3])
             if it.get("source") != "Đọc trực tiếp URL"
             and (it.get("href") or it.get("url"))
             and len(str(it.get("body") or it.get("snippet") or "")) < 900
@@ -857,10 +855,8 @@ def search_web(
                     pool.submit(
                         fetch_page_snippet,
                         str(it.get("href") or it.get("url") or ""),
-                        5,
-                        1400,
-                    ): idx
-                    for idx, it in to_fetch
+                        5, 1400,
+                    ): idx for idx, it in to_fetch
                 }
                 for fut in as_completed(future_map):
                     idx = future_map[fut]
@@ -874,8 +870,26 @@ def search_web(
     cleaned_results: list[dict[str, str]] = []
     context_blocks: list[str] = []
 
-    if tavily_answers:
-        context_blocks.append(f"[Tóm tắt nhanh từ công cụ tìm kiếm]\n{tavily_answers[0]}")
+    # === HEADER NGỮ CẢNH ===
+    now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
+    header_lines = [f"[THỜI ĐIỂM TRUY VẤN]: {now_str} (giờ máy chủ)"]
+    if time_range:
+        range_desc = {
+            "day": "24 giờ qua (hôm nay)",
+            "week": "7 ngày qua (tuần này)",
+            "month": "30 ngày qua (tháng này)",
+            "year": "365 ngày qua (năm nay)",
+        }.get(time_range, time_range)
+        header_lines.append(
+            f"[Ý ĐỊNH THỜI GIAN]: người dùng hỏi về '{range_desc}' — "
+            f"ưu tiên tuyệt đối nguồn có badge 🟢 hoặc 🟡, KHÔNG dùng ⛔"
+        )
+    header_lines.append(
+        "[XẾP HẠNG]: Nguồn 1 là tốt nhất (liên quan + mới nhất), giảm dần theo thứ tự. "
+        "Badge: 🟢 MỚI ≤24h | 🟡 TUẦN NÀY ≤7 ngày | 🟠 THÁNG NÀY ≤30 ngày | "
+        "🔴 CŨ | ⛔ RẤT CŨ (nhiều năm)"
+    )
+    context_blocks.append("\n".join(header_lines))
 
     snippet_limit = 1350 if deep_read else 550
     for idx, item in enumerate(ranked, start=1):
@@ -892,17 +906,28 @@ def search_web(
             "published_date": pub_date,
             "source": source_name,
         })
-        meta_parts = []
+
+        badge = _recency_badge(pub_date)
+        meta_parts = [badge]
         if source_name:
             meta_parts.append(f"Kênh: {source_name}")
         if pub_date:
-            meta_parts.append(f"Ngày: {pub_date}")
-        meta_line = (" | ".join(meta_parts) + "\n") if meta_parts else ""
+            meta_parts.append(f"Ngày XB: {pub_date}")
+
         context_blocks.append(
             f"[Nguồn {idx}] {title}\n"
-            + meta_line
+            + " | ".join(meta_parts) + "\n"
             + (f"URL: {url}\n" if url else "")
             + f"Nội dung: {snippet}"
+        )
+
+    # Nếu có tavily_answer (hiếm khi còn) → đặt CUỐI kèm cảnh báo rõ
+    if tavily_answers:
+        context_blocks.append(
+            "[CẢNH BÁO QUAN TRỌNG] Đoạn dưới đây là tóm tắt sơ bộ của công cụ tìm kiếm, "
+            "CÓ THỂ SAI hoặc lỗi thời. TUYỆT ĐỐI KHÔNG dùng làm nguồn chính. "
+            "Luôn đối chiếu với nội dung [Nguồn 1..N] ở trên.\n"
+            f"{tavily_answers[0]}"
         )
 
     return {
@@ -911,6 +936,7 @@ def search_web(
         "context_text": "\n\n---\n\n".join(context_blocks),
         "queries_used": search_queries or raw_queries,
         "sources_count": len(cleaned_results),
+        "time_range": time_range,
         "error": None,
     }
 
