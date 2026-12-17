@@ -101,8 +101,11 @@ def _get_gemini_keys() -> List[str]:
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 SESSIONS_DIR = DATA_DIR / "sessions"
+LOGS_DIR = DATA_DIR / "logs"
+SHARED_DB = DATA_DIR / "vtus_shared.db"
 DATA_DIR.mkdir(exist_ok=True)
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 # --- API Keys (đọc từ biến môi trường / Streamlit Secrets) ---
 GROQ_API_KEY = _get_secret("GROQ_API_KEY")
@@ -111,8 +114,9 @@ GEMINI_API_KEYS: List[str] = _get_gemini_keys()
 GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
 OPENROUTER_API_KEY = _get_secret("OPENROUTER_API_KEY")
 TAVILY_API_KEY = _get_secret("TAVILY_API_KEY")
+LANGSEARCH_API_KEY = _get_secret("LANGSEARCH_API_KEY")
 SERPAPI_KEY = _get_secret("SERPAPI_KEY")
-SEARCH_API_KEY = TAVILY_API_KEY or SERPAPI_KEY
+SEARCH_API_KEY = TAVILY_API_KEY or LANGSEARCH_API_KEY or SERPAPI_KEY
 
 # --- Tên các mô hình AI mặc định ---
 GEMINI_MODEL_1 = _get_secret("GEMINI_MODEL_1", "gemini-2.5-flash")
@@ -188,6 +192,7 @@ def all_configured_secrets() -> List[str]:
         NVIDIA_API_KEY,
         OPENROUTER_API_KEY,
         TAVILY_API_KEY,
+        LANGSEARCH_API_KEY,
         SERPAPI_KEY,
         *GEMINI_API_KEYS,
     ):
