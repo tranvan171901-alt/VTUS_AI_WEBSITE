@@ -163,47 +163,55 @@ def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[
     return random.sample(pool, k=min(count, len(pool)))
 
 
-_MATH_CMD_RE = re.compile(r"(\\(?:frac|sum|sqrt|binom|text|mathbf|mathrm|left|right|alpha|beta|gamma|sigma|mu|nu|pi)\b|\^\{[^}]+\}|_\{[^}]+\})")
+_GREEK_TO_LATEX = {
+    "α": r"\alpha",
+    "β": r"\beta",
+    "γ": r"\gamma",
+    "δ": r"\delta",
+    "ε": r"\varepsilon",
+    "ζ": r"\zeta",
+    "η": r"\eta",
+    "θ": r"\theta",
+    "λ": r"\lambda",
+    "μ": r"\mu",
+    "ν": r"\nu",
+    "π": r"\pi",
+    "ρ": r"\rho",
+    "σ": r"\sigma",
+    "τ": r"\tau",
+    "φ": r"\varphi",
+    "χ": r"\chi",
+    "ψ": r"\psi",
+    "ω": r"\omega",
+}
+
+_HTML_SUB_MATH_RE = re.compile(
+    r"(?<![A-Za-zÀ-ỹ0-9_])([α-ωΑ-ΩA-Za-z])\s*<sub>\s*([A-Za-z0-9+\-_=,]+)\s*</sub>"
+)
+
+
+def _replace_html_sub(match: re.Match[str]) -> str:
+    base = match.group(1)
+    sub = match.group(2).strip()
+    latex_base = _GREEK_TO_LATEX.get(base, base)
+    return f"${latex_base}_{{{sub}}}$"
 
 
 def _fix_latex_format(text: str) -> str:
     if not text:
         return text
 
-    # Đổi [ ... ] thành $$...$$ và \(...\) thành $...$
+    # Chuyển ký hiệu toán học dùng thẻ <sub> (ví dụ ε<sub>b</sub>, δ<sub>b</sub>) sang LaTeX
+    text = _HTML_SUB_MATH_RE.sub(_replace_html_sub, text)
+
+    # Đổi \[ ... \] thành $$ ... $$ và \( ... \) thành $ ... $
     text = re.sub(r"\\\[\s*(.*?)\s*\\\]", r"\n$$\n\1\n$$\n", text, flags=re.DOTALL)
     text = re.sub(r"\\\(\s*(.*?)\s*\\\)", r"$\1$", text, flags=re.DOTALL)
 
     # Xóa dòng 'undefined' thừa nếu có
     text = re.sub(r"(?m)^\s*undefined\s*$", "", text)
 
-    # Bọc riêng các dòng công thức đứng độc lập có ký hiệu LaTeX mà chưa có dấu $
-    lines = text.splitlines()
-    out_lines: list[str] = []
-    in_code_block = False
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_code_block = not in_code_block
-            out_lines.append(line)
-            continue
-
-        if (
-            not in_code_block
-            and "$" not in line
-            and not stripped.startswith("#")
-            and not stripped.startswith("-")
-            and not stripped.startswith("*")
-            and len(stripped) <= 180
-            and _MATH_CMD_RE.search(stripped)
-        ):
-            out_lines.append(f"\n$$\n{stripped}\n$$\n")
-        else:
-            out_lines.append(line)
-
-    cleaned = "\n".join(out_lines)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", text)
     return cleaned.strip()
 
 
@@ -506,7 +514,11 @@ def _run_assistant_turn(
     is_word_edit = wants_word_edit(raw_user_query, has_active_doc=bool(active_word_md))
     is_word_request = wants_word_file(raw_user_query) or is_word_edit
 
-    prompt_for_model = effective_prompt
+    prompt_for_model = effective_prompt + (
+        "\n\n[Hệ thống: Khi viết công thức hoặc ký hiệu toán học, luôn đặt công thức hoàn chỉnh trong "
+        "$...$ (nội dòng) hoặc $$...$$ (riêng dòng), không dùng thẻ HTML <sub> hoặc <sup>, "
+        "và tránh nhét cụm tiếng Việt có dấu vào bên trong \\text{...}.]"
+    )
     if is_word_request:
         prompt_for_model += (
             "\n\n[Hệ thống: Ứng dụng có khung xem trước và xuất trực tiếp file Word (.docx) ở bên phải. "
