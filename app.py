@@ -163,6 +163,20 @@ def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[
     return random.sample(pool, k=min(count, len(pool)))
 
 
+def _fix_latex_format(text: str) -> str:
+    if not text:
+        return text
+    text = re.sub(r"\\\[(.*?)\\\]", r"$$\n\1\n$$", text, flags=re.DOTALL)
+    text = re.sub(r"\\\((.*?)\\\)", r"$\1$", text, flags=re.DOTALL)
+    text = re.sub(
+        r"\[\s*(\\text\{.*?\}|\\frac\{.*?\}.*?)\s*\]",
+        r"$$\n\1\n$$",
+        text,
+        flags=re.DOTALL,
+    )
+    return text
+
+
 # ----------------------------------------------------------------------
 # Quản lý phiên trò chuyện (JSON persistence)
 # ----------------------------------------------------------------------
@@ -355,10 +369,10 @@ def _render_thinking_replay(msg: dict) -> None:
             with st.status(step.get("label") or "Bước xử lý", type="step", state="complete"):
                 detail = (step.get("detail") or "").strip()
                 if detail:
-                    st.markdown(detail)
+                    st.markdown(_fix_latex_format(detail))
         if thought:
             with st.status("Quá trình tư duy của mô hình", type="step", state="complete"):
-                st.markdown(thought[:4000] + ("\n\n...(đã rút gọn)" if len(thought) > 4000 else ""))
+                st.markdown(_fix_latex_format(thought[:4000]) + ("\n\n...(đã rút gọn)" if len(thought) > 4000 else ""))
 
 
 def _render_message_content(msg: dict, msg_key: str = "") -> None:
@@ -370,7 +384,7 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
 
     content = msg.get("content") or ""
     if content:
-        st.markdown(content)
+        st.markdown(_fix_latex_format(content))
 
     if msg.get("role") == "assistant" and content.strip() and not _is_error_message(content):
         uid = msg.get("id") or msg_key or str(abs(hash(content)))
@@ -539,7 +553,7 @@ def _run_assistant_turn(
                     if sw is None:
                         sw = thinking_status.status(step_label, type="step")
                     if step_detail:
-                        sw.markdown(step_detail)
+                        sw.markdown(_fix_latex_format(step_detail))
                     sw.update(label=step_label, state="complete", expanded=False)
                     completed_steps.append({"label": str(step_label), "detail": str(step_detail or "")})
                 elif kind == "note":
@@ -559,18 +573,18 @@ def _run_assistant_turn(
                         thought_ph = thought_step.empty()
                     now = time.monotonic()
                     if thought_ph is not None and now - last_thought_draw >= RENDER_INTERVAL:
-                        thought_ph.markdown(thought_text[-3500:] + " ▌")
+                        thought_ph.markdown(_fix_latex_format(thought_text[-3500:]) + " ▌")
                         last_thought_draw = now
                 elif kind == "chunk":
                     if first_token is None:
                         first_token = time.monotonic() - started
                         if thought_step is not None and thought_ph is not None:
-                            thought_ph.markdown(thought_text[:4000])
+                            thought_ph.markdown(_fix_latex_format(thought_text[:4000]))
                             thought_step.update(label="Quá trình tư duy của mô hình", state="complete", expanded=False)
                     text += str(ev[1] or "")
                     now = time.monotonic()
                     if now - last_draw >= RENDER_INTERVAL:
-                        body_ph.markdown(text + f" {CURSOR}")
+                        body_ph.markdown(_fix_latex_format(text) + f" {CURSOR}")
                         last_draw = now
                 elif kind == "meta":
                     meta = ev[1] if isinstance(ev[1], dict) else {}
@@ -585,7 +599,7 @@ def _run_assistant_turn(
 
         elapsed = time.monotonic() - started
         if thought_step is not None and thought_ph is not None:
-            thought_ph.markdown(thought_text[:4000] + ("\n\n...(đã rút gọn)" if len(thought_text) > 4000 else ""))
+            thought_ph.markdown(_fix_latex_format(thought_text[:4000]) + ("\n\n...(đã rút gọn)" if len(thought_text) > 4000 else ""))
             thought_step.update(label="Quá trình tư duy của mô hình", state="complete", expanded=False)
 
         if completed_steps or thought_text:
@@ -620,7 +634,7 @@ def _run_assistant_turn(
                 if links_md:
                     text += "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(links_md)
             reply = text
-            body_ph.markdown(reply)
+            body_ph.markdown(_fix_latex_format(reply))
             if worker_error is not None:
                 safe_err = redact_secrets(str(worker_error), config.all_configured_secrets())
                 note = f"Phản hồi bị ngắt giữa chừng: {safe_err}"
