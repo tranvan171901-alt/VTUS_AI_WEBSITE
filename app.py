@@ -163,19 +163,48 @@ def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[
     return random.sample(pool, k=min(count, len(pool)))
 
 
+_MATH_CMD_RE = re.compile(r"(\\(?:frac|sum|sqrt|binom|text|mathbf|mathrm|left|right|alpha|beta|gamma|sigma|mu|nu|pi)\b|\^\{[^}]+\}|_\{[^}]+\})")
+
+
 def _fix_latex_format(text: str) -> str:
     if not text:
         return text
-    text = re.sub(r"\\\[(.*?)\\\]", r"$$\n\1\n$$", text, flags=re.DOTALL)
-    text = re.sub(r"\\\((.*?)\\\)", r"$\1$", text, flags=re.DOTALL)
-    text = re.sub(
-        r"\[\s*(\\text\{.*?\}|\\frac\{.*?\}.*?)\s*\]",
-        r"$$\n\1\n$$",
-        text,
-        flags=re.DOTALL,
-    )
+
+    # Đổi [ ... ] thành $$...$$ và \(...\) thành $...$
+    text = re.sub(r"\\\[\s*(.*?)\s*\\\]", r"\n$$\n\1\n$$\n", text, flags=re.DOTALL)
+    text = re.sub(r"\\\(\s*(.*?)\s*\\\)", r"$\1$", text, flags=re.DOTALL)
+
+    # Xóa dòng 'undefined' thừa nếu có
     text = re.sub(r"(?m)^\s*undefined\s*$", "", text)
-    return text
+
+    # Bọc riêng các dòng công thức đứng độc lập có ký hiệu LaTeX mà chưa có dấu $
+    lines = text.splitlines()
+    out_lines: list[str] = []
+    in_code_block = False
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+            out_lines.append(line)
+            continue
+
+        if (
+            not in_code_block
+            and "$" not in line
+            and not stripped.startswith("#")
+            and not stripped.startswith("-")
+            and not stripped.startswith("*")
+            and len(stripped) <= 180
+            and _MATH_CMD_RE.search(stripped)
+        ):
+            out_lines.append(f"\n$$\n{stripped}\n$$\n")
+        else:
+            out_lines.append(line)
+
+    cleaned = "\n".join(out_lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 # ----------------------------------------------------------------------
