@@ -625,67 +625,116 @@ def build_memory_context(
 def search_chat_history(
     query: str,
     *,
+    user_key: str = "default",
     sessions_dir: Path | None = None,
+    shared_db_path: Path | None = None,
     max_results: int = 10,
 ) -> List[Dict[str, Any]]:
-    """Tìm lại nội dung hội thoại cũ theo ngữ nghĩa + từ khóa trên các phiên đã lưu."""
+    """Tìm lại nội dung hội thoại cũ theo ngữ nghĩa + từ khóa trên cả SQLite dùng chung và JSON."""
     q = (query or "").strip()
     if not q:
-        return []
-    s_dir = sessions_dir or config.SESSIONS_DIR
-    if not s_dir.is_dir():
         return []
 
     q_vec = knowledge_engine.local_semantic_vector(q)
     q_tokens = set(knowledge_engine._tokenize(q))
     q_lower = q.lower()
     hits: List[Tuple[float, Dict[str, Any]]] = []
+    seen_keys: set[tuple[str, int]] = set()
 
-    for path in s_dir.glob("*.json"):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(data, dict) or not data.get("id"):
-            continue
-        sess_id = str(data["id"])
-        sess_title = str(data.get("title") or "Cuộc trò chuyện")
-        updated_at = str(data.get("updated_at") or "")
-        for idx, msg in enumerate(data.get("messages") or []):
-            if not isinstance(msg, dict):
-                continue
-            content = str(msg.get("content") or "").strip()
-            if not content:
-                continue
-            m_tokens = set(knowledge_engine._tokenize(content))
-            overlap = len(q_tokens & m_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
-            exact = 1.0 if q_lower in content.lower() else 0.0
-            sem = max(0.0, knowledge_engine.cosine_similarity(q_vec, knowledge_engine.local_semantic_vector(content[:1800])))
-            score = exact * 2.0 + overlap * 1.3 + sem * 1.8
-            if score < 0.28:
-                continue
-            # Tạo trích đoạn quanh từ khóa nếu khớp
-            pos = content.lower().find(q_lower)
-            if pos != -1:
-                start = max(0, pos - 90)
-                end = min(len(content), pos + len(q) + 180)
-                snippet = ("..." if start > 0 else "") + content[start:end] + ("..." if end < len(content) else "")
-            else:
-                snippet = content[:260] + ("..." if len(content) > 260 else "")
-            hits.append(
-                (
-                    score,
-                    {
-                        "session_id": sess_id,
-                        "session_title": sess_title,
-                        "updated_at": updated_at,
-                        "msg_index": idx,
-                        "role": str(msg.get("role") or "user"),
-                        "snippet": snippet,
-                        "score": round(score, 3),
-                    },
-                )
+    def _score_and_add(
+        sess_id: str,
+        sess_title: str,
+        updated_at: str,
+        idx: int,
+        role: str,
+        content: str,
+    ) -> None:
+        key = (sess_id, idx)
+        if key in seen_keys:
+            return
+        txt = (content or "").strip()
+        if not txt:
+            return
+        m_tokens = set(knowledge_engine._tokenize(txt))
+        overlap = len(q_tokens & m_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
+        exact = 1.0 if q_lower in txt.lower() else 0.0
+        sem = max(
+            0.0,
+            knowledge_engine.cosine_similarity(
+                q_vec, knowledge_engine.local_semantic_vector(txt[:1800])
+            ),
+        )
+        score = exact * 2.0 + overlap * 1.3 + sem * 1.8
+        if score < 0.28:
+            return
+        pos = txt.lower().find(q_lower)
+        if pos != -1:
+            start = max(0, pos - 90)
+            end = min(len(txt), pos + len(q) + 180)
+            snippet = ("..." if start > 0 else "") + txt[start:end] + ("..." if end < len(txt) else "")
+        else:
+            snippet = txt[:260] + ("..." if len(txt) > 260 else "")
+        seen_keys.add(key)
+        hits.append(
+            (
+                score,
+                {
+                    "session_id": sess_id,
+                    "session_title": sess_title,
+                    "updated_at": updated_at,
+                    "msg_index": idx,
+                    "role": role,
+                    "snippet": snippet,
+                    "score": round(score, 3),
+                },
             )
+        )
+
+    # 1) Tìm trong SQLite dùng chung nếu không chỉ định riêng thư mục JSON
+    if sessions_dir is None or shared_db_path is not None:
+        try:
+            from modules import shared_store
+
+            sessions = shared_store.list_sessions(
+                user_key=user_key, db_path=shared_db_path, sessions_dir=sessions_dir
+            )
+            for s in sessions:
+                for idx, msg in enumerate(s.get("messages") or []):
+                    _score_and_add(
+                        str(s["id"]),
+                        str(s.get("title") or "Cuộc trò chuyện"),
+                        str(s.get("updated_at") or ""),
+                        idx,
+                        str(msg.get("role") or "user"),
+                        str(msg.get("content") or ""),
+                    )
+        except Exception:
+            pass
+
+    # 2) Quét thư mục JSON (tương thích ngược hoặc test riêng)
+    s_dir = sessions_dir or config.SESSIONS_DIR
+    if s_dir.is_dir() and storage._sanitize_user_key(user_key) == "default":
+        for path in s_dir.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict) or not data.get("id"):
+                continue
+            sess_id = str(data["id"])
+            sess_title = str(data.get("title") or "Cuộc trò chuyện")
+            updated_at = str(data.get("updated_at") or "")
+            for idx, msg in enumerate(data.get("messages") or []):
+                if not isinstance(msg, dict):
+                    continue
+                _score_and_add(
+                    sess_id,
+                    sess_title,
+                    updated_at,
+                    idx,
+                    str(msg.get("role") or "user"),
+                    str(msg.get("content") or ""),
+                )
 
     hits.sort(key=lambda x: x[0], reverse=True)
     return [h for _, h in hits[:max_results]]

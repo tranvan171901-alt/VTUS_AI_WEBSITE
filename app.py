@@ -17,12 +17,15 @@ import streamlit as st
 from modules import (
     brain,
     config,
+    doc_generator,
     knowledge_engine,
     memory_engine,
     model_router,
     personalization,
     reasoning,
+    shared_store,
     storage,
+    unified_context,
 )
 from modules.security import redact_secrets
 from modules.split_pane import render_splitter_controller
@@ -163,54 +166,71 @@ def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[
     return random.sample(pool, k=min(count, len(pool)))
 
 
+_GREEK_TO_LATEX = {
+    "α": r"\alpha",
+    "β": r"\beta",
+    "γ": r"\gamma",
+    "δ": r"\delta",
+    "ε": r"\varepsilon",
+    "ζ": r"\zeta",
+    "η": r"\eta",
+    "θ": r"\theta",
+    "λ": r"\lambda",
+    "μ": r"\mu",
+    "ν": r"\nu",
+    "π": r"\pi",
+    "ρ": r"\rho",
+    "σ": r"\sigma",
+    "τ": r"\tau",
+    "φ": r"\varphi",
+    "χ": r"\chi",
+    "ψ": r"\psi",
+    "ω": r"\omega",
+}
+
+_HTML_SUB_MATH_RE = re.compile(
+    r"(?<![A-Za-zÀ-ỹ0-9_])([α-ωΑ-ΩA-Za-z])\s*<sub>\s*([A-Za-z0-9+\-_=,]+)\s*</sub>"
+)
+
+
+def _replace_html_sub(match: re.Match[str]) -> str:
+    base = match.group(1)
+    sub = match.group(2).strip()
+    latex_base = _GREEK_TO_LATEX.get(base, base)
+    return f"${latex_base}_{{{sub}}}$"
+
+
+def _fix_latex_format(text: str) -> str:
+    if not text:
+        return text
+
+    # Chuyển ký hiệu toán học dùng thẻ <sub> (ví dụ ε<sub>b</sub>, δ<sub>b</sub>) sang LaTeX
+    text = _HTML_SUB_MATH_RE.sub(_replace_html_sub, text)
+
+    # Đổi \[ ... \] thành $$ ... $$ và \( ... \) thành $ ... $
+    text = re.sub(r"\\\[\s*(.*?)\s*\\\]", r"\n$$\n\1\n$$\n", text, flags=re.DOTALL)
+    text = re.sub(r"\\\(\s*(.*?)\s*\\\)", r"$\1$", text, flags=re.DOTALL)
+
+    # Xóa dòng 'undefined' thừa nếu có
+    text = re.sub(r"(?m)^\s*undefined\s*$", "", text)
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", text)
+    return cleaned.strip()
+
+
 # ----------------------------------------------------------------------
-# Quản lý phiên trò chuyện (JSON persistence)
+# Quản lý phiên trò chuyện (SQLite Shared Store + JSON tương thích)
 # ----------------------------------------------------------------------
-def _session_file(session_id: str) -> Path:
-    safe_id = "".join(ch for ch in (session_id or "") if ch.isalnum() or ch in ("-", "_"))
-    if not safe_id:
-        safe_id = "default"
-    target = (SESSIONS_DIR / f"{safe_id}.json").resolve()
-    if target.parent != SESSIONS_DIR.resolve():
-        return (SESSIONS_DIR / "default.json").resolve()
-    return target
+def _current_user_key() -> str:
+    return storage._sanitize_user_key(st.session_state.get("active_user_key", "default"))
 
 
 def _create_new_session_record(title: str = "Cuộc trò chuyện mới") -> dict:
-    now = datetime.now().isoformat(timespec="seconds")
-    record = {
-        "id": str(uuid.uuid4())[:8],
-        "title": title,
-        "updated_at": now,
-        "messages": [],
-    }
-    _save_session_record(record)
-    return record
+    return shared_store.create_session(title=title, user_key=_current_user_key())
 
 
 def _load_all_sessions() -> list[dict]:
-    sessions: list[dict] = []
-    for path in SESSIONS_DIR.glob("*.json"):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("id"):
-                msgs = data.get("messages") if isinstance(data.get("messages"), list) else []
-                for idx, m in enumerate(msgs):
-                    if isinstance(m, dict) and not m.get("id"):
-                        m["id"] = f"{data['id']}_{idx}"
-                sessions.append({
-                    "id": str(data["id"]),
-                    "title": str(data.get("title") or "Cuộc trò chuyện mới"),
-                    "updated_at": str(data.get("updated_at") or ""),
-                    "messages": msgs,
-                })
-        except Exception:
-            continue
-
-    sessions.sort(key=lambda s: s["updated_at"], reverse=True)
-    if not sessions:
-        sessions.append(_create_new_session_record())
-    return sessions
+    return shared_store.list_sessions(user_key=_current_user_key())
 
 
 def _ensure_startup_empty_session(sessions: list[dict]) -> tuple[list[dict], str]:
@@ -223,20 +243,12 @@ def _ensure_startup_empty_session(sessions: list[dict]) -> tuple[list[dict], str
 
 
 def _save_session_record(record: dict) -> None:
-    path = _session_file(record["id"])
-    tmp_path = path.with_suffix(".json.tmp")
-    payload = json.dumps(record, ensure_ascii=False, indent=2)
-    tmp_path.write_text(payload, encoding="utf-8")
-    tmp_path.replace(path)
+    saved = shared_store.save_session(record, user_key=_current_user_key())
+    record["messages"] = saved["messages"]
 
 
 def _delete_session_record(session_id: str) -> None:
-    path = _session_file(session_id)
-    try:
-        if path.parent.resolve() == SESSIONS_DIR.resolve() and path.exists():
-            path.unlink()
-    except OSError:
-        pass
+    shared_store.delete_session(session_id, user_key=_current_user_key())
 
 
 def _make_session_title(first_user_msg: str) -> str:
@@ -355,10 +367,10 @@ def _render_thinking_replay(msg: dict) -> None:
             with st.status(step.get("label") or "Bước xử lý", type="step", state="complete"):
                 detail = (step.get("detail") or "").strip()
                 if detail:
-                    st.markdown(detail)
+                    st.markdown(_fix_latex_format(detail))
         if thought:
             with st.status("Quá trình tư duy của mô hình", type="step", state="complete"):
-                st.markdown(thought[:4000] + ("\n\n...(đã rút gọn)" if len(thought) > 4000 else ""))
+                st.markdown(_fix_latex_format(thought[:4000]) + ("\n\n...(đã rút gọn)" if len(thought) > 4000 else ""))
 
 
 def _render_message_content(msg: dict, msg_key: str = "") -> None:
@@ -370,7 +382,7 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
 
     content = msg.get("content") or ""
     if content:
-        st.markdown(content)
+        st.markdown(_fix_latex_format(content))
 
     if msg.get("role") == "assistant" and content.strip() and not _is_error_message(content):
         uid = msg.get("id") or msg_key or str(abs(hash(content)))
@@ -398,6 +410,19 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     icon=":material/download:",
                     key=f"dl_word_{uid}",
+                    type="secondary",
+                    on_click="ignore",
+                )
+            if msg.get("export_pdf"):
+                pdf_title = msg.get("word_title") or "Tài liệu VTUS AI"
+                pdf_bytes = doc_generator.create_pdf_bytes(content, title=pdf_title)
+                st.download_button(
+                    label="Tải .pdf",
+                    data=pdf_bytes,
+                    file_name=suggest_word_filename(pdf_title).replace(".docx", ".pdf"),
+                    mime="application/pdf",
+                    icon=":material/picture_as_pdf:",
+                    key=f"dl_pdf_{uid}",
                     type="secondary",
                     on_click="ignore",
                 )
@@ -461,8 +486,17 @@ def _run_assistant_turn(
     active_word_md = (st.session_state.get("word_doc_markdown") or "").strip()
     is_word_edit = wants_word_edit(raw_user_query, has_active_doc=bool(active_word_md))
     is_word_request = wants_word_file(raw_user_query) or is_word_edit
+    wants_pdf_export = bool(re.search(r"\b(?:xuất|tạo|làm)\s+(?:file\s+)?pdf\b", raw_user_query, re.IGNORECASE))
+    user_key = _current_user_key()
+    session_id = str(session.get("id") or "")
+    session_title = str(session.get("title") or "")
+    active_word_title = str(st.session_state.get("word_doc_title") or "")
 
-    prompt_for_model = effective_prompt
+    prompt_for_model = effective_prompt + (
+        "\n\n[Hệ thống: Khi viết công thức hoặc ký hiệu toán học, luôn đặt công thức hoàn chỉnh trong "
+        "$...$ (nội dòng) hoặc $$...$$ (riêng dòng), không dùng thẻ HTML <sub> hoặc <sup>, "
+        "và tránh nhét cụm tiếng Việt có dấu vào bên trong \\text{...}.]"
+    )
     if is_word_request:
         prompt_for_model += (
             "\n\n[Hệ thống: Ứng dụng có khung xem trước và xuất trực tiếp file Word (.docx) ở bên phải. "
@@ -488,6 +522,10 @@ def _run_assistant_turn(
             stop_event=stop,
             is_word_mode=is_word_request,
             active_word_context=active_word_md if is_word_edit else "",
+            session_id=session_id,
+            user_key=user_key,
+            active_word_title=active_word_title,
+            session_title=session_title,
         ):
             if stop.is_set():
                 return
@@ -539,7 +577,7 @@ def _run_assistant_turn(
                     if sw is None:
                         sw = thinking_status.status(step_label, type="step")
                     if step_detail:
-                        sw.markdown(step_detail)
+                        sw.markdown(_fix_latex_format(step_detail))
                     sw.update(label=step_label, state="complete", expanded=False)
                     completed_steps.append({"label": str(step_label), "detail": str(step_detail or "")})
                 elif kind == "note":
@@ -559,18 +597,18 @@ def _run_assistant_turn(
                         thought_ph = thought_step.empty()
                     now = time.monotonic()
                     if thought_ph is not None and now - last_thought_draw >= RENDER_INTERVAL:
-                        thought_ph.markdown(thought_text[-3500:] + " ▌")
+                        thought_ph.markdown(_fix_latex_format(thought_text[-3500:]) + " ▌")
                         last_thought_draw = now
                 elif kind == "chunk":
                     if first_token is None:
                         first_token = time.monotonic() - started
                         if thought_step is not None and thought_ph is not None:
-                            thought_ph.markdown(thought_text[:4000])
+                            thought_ph.markdown(_fix_latex_format(thought_text[:4000]))
                             thought_step.update(label="Quá trình tư duy của mô hình", state="complete", expanded=False)
                     text += str(ev[1] or "")
                     now = time.monotonic()
                     if now - last_draw >= RENDER_INTERVAL:
-                        body_ph.markdown(text + f" {CURSOR}")
+                        body_ph.markdown(_fix_latex_format(text) + f" {CURSOR}")
                         last_draw = now
                 elif kind == "meta":
                     meta = ev[1] if isinstance(ev[1], dict) else {}
@@ -585,7 +623,7 @@ def _run_assistant_turn(
 
         elapsed = time.monotonic() - started
         if thought_step is not None and thought_ph is not None:
-            thought_ph.markdown(thought_text[:4000] + ("\n\n...(đã rút gọn)" if len(thought_text) > 4000 else ""))
+            thought_ph.markdown(_fix_latex_format(thought_text[:4000]) + ("\n\n...(đã rút gọn)" if len(thought_text) > 4000 else ""))
             thought_step.update(label="Quá trình tư duy của mô hình", state="complete", expanded=False)
 
         if completed_steps or thought_text:
@@ -620,7 +658,7 @@ def _run_assistant_turn(
                 if links_md:
                     text += "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(links_md)
             reply = text
-            body_ph.markdown(reply)
+            body_ph.markdown(_fix_latex_format(reply))
             if worker_error is not None:
                 safe_err = redact_secrets(str(worker_error), config.all_configured_secrets())
                 note = f"Phản hồi bị ngắt giữa chừng: {safe_err}"
@@ -649,10 +687,19 @@ def _run_assistant_turn(
             record["is_word"] = True
             record["word_title"] = doc_title
             _load_doc_into_word(doc_body, default_title=doc_title, open_pane=True)
+        if wants_pdf_export:
+            doc_title, _ = extract_word_title_and_body(reply)
+            record["export_pdf"] = True
+            record["word_title"] = doc_title
 
         session["messages"].append(record)
         session["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_session_record(session)
+        unified_context.capture_turn_memory(
+            raw_user_query,
+            user_key=user_key,
+            session_id=session_id,
+        )
         st.session_state.last_error = None
         st.session_state.last_failed_prompt = None
         st.session_state.last_failed_raw_query = None
@@ -668,6 +715,9 @@ def _run_assistant_turn(
 # Khởi tạo Session State tập trung
 # ----------------------------------------------------------------------
 def _init_session_state() -> None:
+    st.session_state.setdefault("active_user_key", "default")
+    u_key = _current_user_key()
+
     if (
         not isinstance(st.session_state.get("sessions"), list)
         or "active_session_id" not in st.session_state
@@ -678,11 +728,11 @@ def _init_session_state() -> None:
         )
 
     if "long_term_memory" not in st.session_state:
-        mem = storage.load_memory() if hasattr(storage, "load_memory") else ""
+        mem = storage.load_memory(user_key=u_key) if hasattr(storage, "load_memory") else ""
         st.session_state.long_term_memory = str(mem or "").strip()
 
     if not st.session_state.get("_mem_legacy_synced", False):
-        memory_engine.sync_legacy_long_term_memory(user_key="default")
+        memory_engine.sync_legacy_long_term_memory(user_key=u_key)
         st.session_state._mem_legacy_synced = True
 
     if "user_profile" not in st.session_state:
@@ -719,6 +769,7 @@ def _init_session_state() -> None:
 
 @st.dialog("Trí nhớ AI & Kho kiến thức", width="large", icon=":material/psychology:")
 def _open_memory_knowledge_dialog() -> None:
+    u_key = _current_user_key()
     tab_mem, tab_proj, tab_rag, tab_hist = st.tabs(
         ["Trí nhớ 5 tầng", "Dự án & Mục tiêu", "Kho kiến thức (RAG)", "Tìm hội thoại cũ"]
     )
@@ -737,7 +788,7 @@ def _open_memory_knowledge_dialog() -> None:
             key="mem_dlg_tier_filter",
         )
         mems = memory_engine.list_memories(
-            user_key="default",
+            user_key=u_key,
             tier=None if tier_filter in (None, "all") else tier_filter,
         )
         if mems:
@@ -784,7 +835,7 @@ def _open_memory_knowledge_dialog() -> None:
                 res = memory_engine.upsert_memory(
                     content=new_mem_txt,
                     tier=new_mem_tier,
-                    user_key="default",
+                    user_key=u_key,
                     importance=new_mem_imp,
                     resolve_conflicts="ask",
                 )
@@ -813,7 +864,7 @@ def _open_memory_knowledge_dialog() -> None:
                     memory_engine.upsert_memory(
                         content=conflict_state["content"],
                         tier=conflict_state["tier"],
-                        user_key="default",
+                        user_key=u_key,
                         importance=conflict_state["importance"],
                         resolve_conflicts="replace",
                     )
@@ -823,7 +874,7 @@ def _open_memory_knowledge_dialog() -> None:
                     memory_engine.upsert_memory(
                         content=conflict_state["content"],
                         tier=conflict_state["tier"],
-                        user_key="default",
+                        user_key=u_key,
                         importance=conflict_state["importance"],
                         resolve_conflicts="keep_both",
                     )
@@ -848,14 +899,14 @@ def _open_memory_knowledge_dialog() -> None:
                     key="mem_edit_text_val",
                 )
                 if st.button("Cập nhật", icon=":material/edit:", key="mem_update_btn"):
-                    if memory_engine.update_memory(target_mem_id, edited_mem_txt, user_key="default"):
+                    if memory_engine.update_memory(target_mem_id, edited_mem_txt, user_key=u_key):
                         st.rerun(scope="fragment")
                 if st.button("Xóa", icon=":material/delete:", key="mem_delete_btn"):
-                    if memory_engine.delete_memory(target_mem_id, user_key="default"):
+                    if memory_engine.delete_memory(target_mem_id, user_key=u_key):
                         st.rerun(scope="fragment")
 
     with tab_proj:
-        projs = memory_engine.list_projects(user_key="default")
+        projs = memory_engine.list_projects(user_key=u_key)
         if projs:
             df_proj = pd.DataFrame(
                 [
@@ -893,7 +944,7 @@ def _open_memory_knowledge_dialog() -> None:
                         status=p_stat,
                         progress_pct=p_pct,
                         notes=p_notes,
-                        user_key="default",
+                        user_key=u_key,
                     )
                     st.rerun(scope="fragment")
 
@@ -906,7 +957,7 @@ def _open_memory_knowledge_dialog() -> None:
                     key="proj_del_select",
                 )
                 if st.button("Xóa dự án", icon=":material/delete:", key="proj_del_btn"):
-                    memory_engine.delete_project(del_pid, user_key="default")
+                    memory_engine.delete_project(del_pid, user_key=u_key)
                     st.rerun(scope="fragment")
 
     with tab_rag:
@@ -918,13 +969,13 @@ def _open_memory_knowledge_dialog() -> None:
         )
         if rag_upload and st.button("Lập chỉ mục tài liệu đã chọn", type="primary", icon=":material/upload_file:", key="rag_ingest_btn"):
             for uf in rag_upload:
-                ires = knowledge_engine.ingest_uploaded_file(uf, user_key="default")
+                ires = knowledge_engine.ingest_uploaded_file(uf, user_key=u_key)
                 if ires.get("ok"):
                     st.success(f"Đã nạp `{ires['filename']}` ({ires['chunk_count']} đoạn · {ires['embed_model']}).")
                 else:
                     st.error(ires.get("error") or f"Lỗi nạp {getattr(uf, 'name', 'file')}")
 
-        docs = knowledge_engine.list_documents(user_key="default")
+        docs = knowledge_engine.list_documents(user_key=u_key)
         if docs:
             df_docs = pd.DataFrame(
                 [
@@ -943,7 +994,7 @@ def _open_memory_knowledge_dialog() -> None:
             with st.container(horizontal=True, vertical_alignment="bottom"):
                 rag_q = st.text_input("Thử truy vấn RAG", placeholder="Nhập câu hỏi kiểm tra tìm kiếm tài liệu...", key="rag_test_q")
                 if st.button("Tìm kiếm", icon=":material/search:", key="rag_test_btn") and rag_q.strip():
-                    qres = knowledge_engine.query_knowledge(rag_q, user_key="default", top_k=4)
+                    qres = knowledge_engine.query_knowledge(rag_q, user_key=u_key, top_k=4)
                     if qres.get("hits"):
                         for h in qres["hits"]:
                             st.caption(f"**{h['filename']}** · {h['location']} (score {h['score']})")
@@ -959,7 +1010,7 @@ def _open_memory_knowledge_dialog() -> None:
                     key="rag_del_select",
                 )
                 if st.button("Xóa tài liệu", icon=":material/delete:", key="rag_del_btn"):
-                    knowledge_engine.delete_document(del_did, user_key="default")
+                    knowledge_engine.delete_document(del_did, user_key=u_key)
                     st.rerun(scope="fragment")
         else:
             st.info("Kho kiến thức đang trống. Hãy tải lên tài liệu ở trên hoặc đính kèm trực tiếp trong khung chat.")
@@ -972,7 +1023,9 @@ def _open_memory_knowledge_dialog() -> None:
             key="hist_search_input",
         )
         if hist_q.strip():
-            hits = memory_engine.search_chat_history(hist_q.strip(), sessions_dir=SESSIONS_DIR, max_results=8)
+            hits = memory_engine.search_chat_history(
+                hist_q.strip(), user_key=u_key, sessions_dir=SESSIONS_DIR, max_results=8
+            )
             if not hits:
                 st.info("Không tìm thấy đoạn hội thoại cũ nào phù hợp.")
             else:
@@ -991,8 +1044,8 @@ def _open_model_manager_dialog() -> None:
     with brain._STATE_LOCK:
         cd_snapshot = dict(brain._COOLDOWN)
 
-    tab_models, tab_providers, tab_add = st.tabs(
-        ["Model đang hoạt động", "Nhà cung cấp & Quota", "Thêm Model mới"]
+    tab_models, tab_providers, tab_add, tab_logs = st.tabs(
+        ["Model đang hoạt động", "Nhà cung cấp & Quota", "Thêm Model mới", "Nhật ký & An toàn"]
     )
 
     with tab_models:
@@ -1136,6 +1189,30 @@ def _open_model_manager_dialog() -> None:
                     st.success(f"Đã lưu model `{new_prov}:{new_model_id.strip()}` vào hệ thống.")
                     st.rerun()
 
+    with tab_logs:
+        ev_rows = shared_store.list_recent_events(user_key=_current_user_key(), limit=40)
+        if ev_rows:
+            df_ev = pd.DataFrame(
+                [
+                    {
+                        "Thời gian": e["created_at"],
+                        "Mức": e["level"],
+                        "Loại": e["category"],
+                        "Nhà cung cấp": e["provider"] or "-",
+                        "Model": e["model"] or "-",
+                        "Nội dung": e["message"],
+                    }
+                    for e in ev_rows
+                ]
+            )
+            st.dataframe(
+                df_ev,
+                hide_index=True,
+                alt="Nhật ký lỗi, chuyển model dự phòng và thực thi công cụ đã che bí mật",
+            )
+        else:
+            st.info("Chưa có sự kiện lỗi hoặc chuyển model nào được ghi nhận.")
+
 
 _init_session_state()
 
@@ -1227,6 +1304,12 @@ with st.sidebar:
         st.session_state.search_mode = picked_s
 
     with st.expander("Cá nhân hóa & Trí nhớ", icon=":material/psychology:", expanded=False):
+        ws_user = st.text_input(
+            "Mã người dùng (phân tách dữ liệu)",
+            value=_current_user_key(),
+            key="ws_user_key_in",
+            help="Mỗi mã người dùng có lịch sử, trí nhớ và kho tài liệu RAG riêng biệt.",
+        )
         prof = dict(st.session_state.user_profile)
         p_name = st.text_input("Tên của bạn", value=prof.get("user_name", ""), key="prof_name")
         persona_keys = list(personalization.PERSONA_PRESETS.keys())
@@ -1261,6 +1344,9 @@ with st.sidebar:
             key="mem_input_box",
         )
         if st.button("Lưu hồ sơ & trí nhớ", icon=":material/save:", width="stretch", type="primary"):
+            new_ukey = storage._sanitize_user_key(ws_user)
+            ukey_changed = new_ukey != _current_user_key()
+            st.session_state.active_user_key = new_ukey
             saved_prof = personalization.save_profile({
                 "user_name": p_name,
                 "persona": p_persona,
@@ -1270,7 +1356,12 @@ with st.sidebar:
             st.session_state.user_profile = saved_prof
             st.session_state.long_term_memory = memory_input.strip()
             if hasattr(storage, "save_memory"):
-                storage.save_memory(st.session_state.long_term_memory)
+                storage.save_memory(st.session_state.long_term_memory, user_key=new_ukey)
+            if ukey_changed:
+                loaded = shared_store.list_sessions(user_key=new_ukey)
+                st.session_state.sessions, st.session_state.active_session_id = _ensure_startup_empty_session(loaded)
+                st.session_state._mem_legacy_synced = False
+                st.rerun()
             st.toast("Đã lưu cá nhân hóa và trí nhớ dài hạn!", icon=":material/check_circle:")
 
     if st.button(
@@ -1430,18 +1521,19 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
     with st.chat_message("user"):
         _render_message_content(user_msg_record)
 
+    u_key = _current_user_key()
     if attached_docs:
         with st.spinner("Đang đọc tài liệu/hình ảnh..."):
             effective_prompt, file_status, media_parts = _prepare_prompt(base_query, attached_docs)
             for doc_file in attached_docs:
                 dname = str(getattr(doc_file, "name", "") or "").lower()
                 if not dname.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
-                    ingest_res = knowledge_engine.ingest_uploaded_file(doc_file, user_key="default")
+                    ingest_res = knowledge_engine.ingest_uploaded_file(doc_file, user_key=u_key)
                     if ingest_res.get("ok") and not ingest_res.get("deduplicated"):
                         memory_engine.upsert_memory(
                             content=f"Đã nạp tài liệu '{ingest_res['filename']}' ({ingest_res['chunk_count']} đoạn) vào Kho kiến thức.",
                             tier="knowledge",
-                            user_key="default",
+                            user_key=u_key,
                             resolve_conflicts="keep_both",
                             allow_short_bypass=True,
                         )
@@ -1464,7 +1556,7 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
     retrieved_doc_ctx = ""
     if not attached_docs:
         kb_res = knowledge_engine.query_knowledge(
-            base_query, user_key="default", top_k=5, max_chars=7000
+            base_query, user_key=u_key, top_k=5, max_chars=7000
         )
         if kb_res.get("ok") and kb_res.get("context_text"):
             retrieved_doc_ctx = str(kb_res["context_text"])
@@ -1475,34 +1567,29 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
                     existing_chunks, query=base_query, top_k=5, max_chars=7000
                 )
 
-    working_bits: list[str] = []
-    if current_session.get("title"):
-        working_bits.append(f"Chủ đề phiên: {current_session['title']}")
-    if st.session_state.get("word_doc_title"):
-        working_bits.append(f"Tài liệu Word đang mở: {st.session_state['word_doc_title']}")
-    kb_docs = knowledge_engine.list_documents(user_key="default")
-    if kb_docs:
-        working_bits.append("Tài liệu trong Knowledge Base: " + ", ".join(d["filename"] for d in kb_docs[:5]))
-    working_ctx = " | ".join(working_bits)
-    st.session_state.working_memory_notes = working_ctx
-
-    enriched_memory = memory_engine.build_memory_context(
-        base_query,
-        user_key="default",
+    unified_pkt = unified_context.assemble_unified_context(
+        query=base_query,
+        session_id=current_session["id"],
+        user_key=u_key,
+        fallback_history=_history_before_last_user(current_session["messages"]),
         legacy_memory_text=st.session_state.long_term_memory,
-        working_context=working_ctx,
-        top_k=6,
+        profile=st.session_state.user_profile,
+        doc_context=retrieved_doc_ctx,
+        include_rag=False,
+        active_word_title=str(st.session_state.get("word_doc_title") or ""),
+        session_title=str(current_session.get("title") or ""),
     )
+    st.session_state.working_memory_notes = unified_pkt.working_notes
 
     _run_assistant_turn(
         session=current_session,
         effective_prompt=effective_prompt,
         raw_user_query=base_query,
         selected_model=selected_model,
-        long_term_memory=enriched_memory,
-        history_slice=_history_before_last_user(current_session["messages"]),
+        long_term_memory=unified_pkt.memory_context,
+        history_slice=unified_pkt.history_messages,
         media_parts=media_parts,
-        doc_context=retrieved_doc_ctx,
+        doc_context=unified_pkt.doc_context,
     )
     st.rerun()
 

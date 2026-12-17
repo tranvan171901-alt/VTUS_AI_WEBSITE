@@ -6,7 +6,7 @@ import re
 import threading
 from typing import Any, Dict, Iterator, List, Tuple
 
-from modules import brain, brain_engine, web_search
+from modules import agent_engine, brain, brain_engine, shared_store, social_search, web_search
 
 REASONING_MODES: Dict[str, Dict[str, str]] = {
     "fast": {
@@ -220,6 +220,13 @@ def run_reasoning_pipeline(
     stop_event: threading.Event | None = None,
     is_word_mode: bool = False,
     active_word_context: str = "",
+    session_id: str = "",
+    user_key: str = "default",
+    active_word_title: str = "",
+    session_title: str = "",
+    shared_db_path: Any = None,
+    memory_db_path: Any = None,
+    knowledge_db_path: Any = None,
 ) -> Iterator[Tuple[str, Any]]:
     """
     Điều phối pipeline Tìm kiếm + Suy luận của VTUS AI.
@@ -247,22 +254,67 @@ def run_reasoning_pipeline(
     queries_used: List[str] = []
     web_note = ""
 
-    has_docs_attached = bool(doc_context or "=== " in effective_prompt)
+    # 0) Hợp nhất ngữ cảnh thống nhất (Shared SQLite History + Memory + RAG)
+    eff_history = list(history_slice or [])
+    eff_memory = long_term_memory
+    eff_persona = persona_instruction
+    eff_doc_ctx = doc_context
+    continuity_note = ""
+
     will_search, search_reason = decide_search(
         raw_user_query,
-        history=history_slice,
+        history=eff_history,
         search_mode=s_mode,
-        has_docs=has_docs_attached,
+        has_docs=bool(eff_doc_ctx or "=== " in effective_prompt),
     )
 
-    intent = brain_engine.analyze_intent(
-        raw_user_query,
-        history=history_slice,
-        has_docs=has_docs_attached,
-        media_parts=media_parts,
-        is_word_mode=is_word_mode,
-        will_search=will_search,
-    )
+    if session_id:
+        ctx_packet, intent, pre_actions = brain_engine.CENTRAL_BRAIN.prepare_turn(
+            raw_query=raw_user_query,
+            session_id=session_id,
+            user_key=user_key,
+            fallback_history=eff_history,
+            legacy_memory_text=long_term_memory,
+            doc_context=doc_context,
+            active_word_title=active_word_title,
+            session_title=session_title,
+            media_parts=media_parts,
+            is_word_mode=is_word_mode,
+            will_search=will_search,
+            shared_db_path=shared_db_path,
+            memory_db_path=memory_db_path,
+            knowledge_db_path=knowledge_db_path,
+        )
+        if ctx_packet.history_messages:
+            eff_history = ctx_packet.history_messages
+        if ctx_packet.memory_context:
+            eff_memory = ctx_packet.memory_context
+        if ctx_packet.persona_instruction and not eff_persona:
+            eff_persona = ctx_packet.persona_instruction
+        if ctx_packet.doc_context and not eff_doc_ctx:
+            eff_doc_ctx = ctx_packet.doc_context
+        continuity_note = ctx_packet.continuity_note
+    else:
+        has_docs_attached = bool(eff_doc_ctx or "=== " in effective_prompt)
+        intent = brain_engine.analyze_intent(
+            raw_user_query,
+            history=eff_history,
+            has_docs=has_docs_attached,
+            media_parts=media_parts,
+            is_word_mode=is_word_mode,
+            will_search=will_search,
+        )
+        pre_actions = agent_engine.detect_agent_pre_actions(raw_user_query)
+
+    # Cập nhật lại quyết định tìm kiếm nếu lịch sử SQLite vừa nạp thêm có web_note/sources
+    if not will_search and eff_history:
+        will_search, search_reason = decide_search(
+            raw_user_query,
+            history=eff_history,
+            search_mode=s_mode,
+            has_docs=bool(eff_doc_ctx or "=== " in effective_prompt),
+        )
+
     plan = brain_engine.build_execution_plan(
         intent,
         reasoning_mode=mode,
@@ -270,21 +322,49 @@ def run_reasoning_pipeline(
         will_search=will_search,
     )
 
-    if mode in ("deep", "council") or intent.complexity_score >= 0.5 or will_search:
+    if mode in ("deep", "council") or intent.complexity_score >= 0.5 or will_search or pre_actions.get("want_social_search"):
         plan_step = plan.steps[0]
         yield ("step_done", "plan", plan_step.label, plan_step.detail)
 
-    if doc_context and doc_context.strip():
+    if eff_doc_ctx and eff_doc_ctx.strip():
         citations = [
             ln.strip()
-            for ln in doc_context.splitlines()
+            for ln in eff_doc_ctx.splitlines()
             if ln.strip().startswith("[Tài liệu:") or ln.strip().startswith("[")
         ][:5]
         doc_detail = "\n".join(f"- {c}" for c in citations) if citations else "Đã nạp ngữ cảnh từ kho tài liệu."
         yield ("step_done", "docs", "Đã truy xuất ngữ cảnh tài liệu (RAG)", doc_detail)
 
+    # 1.5) Thực thi công cụ Agent tiền xử lý (Calculator / Python Sandbox / Social Search)
+    tool_context_parts: List[str] = []
+    if pre_actions.get("math_result"):
+        m_res = pre_actions["math_result"]
+        if m_res.get("ok"):
+            tool_context_parts.append(f"[Calculator] {m_res['expression']} = {m_res['result']}")
+            yield ("step_done", "calc", "Đã tính toán chính xác bằng Calculator", f"`{m_res['expression']} = {m_res['result']}`")
+
+    if pre_actions.get("sandbox_result"):
+        sb = pre_actions["sandbox_result"]
+        if sb.get("ok"):
+            tool_context_parts.append(f"[Python Sandbox Output]\n{sb.get('stdout') or '(không có output)'}")
+            yield ("step_done", "sandbox", "Đã chạy thử mã trong Python Sandbox", f"```text\n{sb.get('stdout') or '(trống)'}\n```")
+        else:
+            tool_context_parts.append(f"[Python Sandbox Error]\n{sb.get('stderr')}")
+            yield ("step_done", "sandbox", "Python Sandbox báo lỗi/chặn an toàn", str(sb.get("stderr") or ""))
+
+    if pre_actions.get("requires_confirmation"):
+        tool_context_parts.append(
+            "[Cảnh báo an toàn hành động] Người dùng đang nhắc tới hành động có tác động bên ngoài "
+            "(gửi email/đăng bài/xóa dữ liệu/giao dịch). KHÔNG tự ý khẳng định đã thực hiện; "
+            "hãy yêu cầu người dùng xác nhận rõ ràng trước khi tiến hành."
+        )
+
     direct_urls = web_search.extract_urls(raw_user_query)
-    has_search_api = bool(brain._get_secret("TAVILY_API_KEY") or brain._get_secret("SERPAPI_KEY"))
+    has_search_api = bool(
+        brain._get_secret("TAVILY_API_KEY")
+        or brain._get_secret("LANGSEARCH_API_KEY")
+        or brain._get_secret("SERPAPI_KEY")
+    )
     norm_selected = brain._normalize_model_target(selected_model)
     prefer_native_gemini_grounding = (
         will_search
@@ -305,7 +385,7 @@ def run_reasoning_pipeline(
 
         queries_used = rewrite_search_queries(
             raw_user_query,
-            history=history_slice,
+            history=eff_history,
             deep_research=deep_research,
         )
         if _stopped():
@@ -344,9 +424,33 @@ def run_reasoning_pipeline(
         if _stopped():
             return
 
+    if pre_actions.get("want_social_search") and not _stopped():
+        yield ("step_start", "social", "Tìm thảo luận công khai (Reddit / YouTube / HN)")
+        soc_res = social_search.search_social(raw_user_query, max_per_platform=2)
+        if soc_res.get("ok"):
+            tool_context_parts.append(str(soc_res.get("context_text") or ""))
+            soc_items = soc_res.get("results") or []
+            soc_detail = "\n".join(
+                f"- [{it.get('platform')}] [{it.get('title')}]({it.get('url')})"
+                for it in soc_items[:5]
+                if it.get("url")
+            )
+            yield ("step_done", "social", f"Đã tổng hợp {len(soc_items)} thảo luận cộng đồng", soc_detail)
+            for it in soc_items[:4]:
+                if it.get("url") and not any(s.get("url") == it["url"] for s in search_sources):
+                    search_sources.append({"title": f"[{it.get('platform')}] {it.get('title')}", "url": it["url"]})
+            if search_sources:
+                yield ("sources", search_sources)
+        else:
+            yield ("step_done", "social", "Không có thêm kết quả cộng đồng", str(soc_res.get("error") or ""))
+
     base_parts: List[str] = []
+    if continuity_note:
+        base_parts.append(continuity_note)
     if plan.guidance_block:
         base_parts.append(plan.guidance_block)
+    if tool_context_parts:
+        base_parts.append("Kết quả thực thi từ các công cụ Agent:\n" + "\n\n".join(tool_context_parts))
     if active_word_context and active_word_context.strip():
         base_parts.append(
             "Người dùng đang mở một bản thảo tài liệu Word ở khung bên phải:\n"
@@ -358,12 +462,15 @@ def run_reasoning_pipeline(
 
     system_prompt = brain.build_system_instruction(
         base_instruction=base_inst,
-        long_term_memory=long_term_memory,
+        long_term_memory=eff_memory,
         search_context=search_context,
-        persona_instruction=persona_instruction,
+        persona_instruction=eff_persona,
         reasoning_mode=mode,
-        doc_context=doc_context,
+        doc_context=eff_doc_ctx,
     )
+
+    # Dùng history_slice thống nhất từ Shared Store cho mọi nhánh bên dưới
+    history_slice = eff_history
 
     # 2) Điều phối suy luận theo chế độ
     # Nếu có ảnh/PDF scan -> chỉ Gemini xử lý multimodal nên chạy đường chuẩn với reasoning_effort=high
