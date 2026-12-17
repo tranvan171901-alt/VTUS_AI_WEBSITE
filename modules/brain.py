@@ -31,7 +31,7 @@ except ImportError:
     httpx = None  # type: ignore
     HAS_HTTPX = False
 
-from modules import config, model_router
+from modules import config, model_router, shared_store
 from modules.security import redact_secrets
 
 logging.basicConfig(
@@ -62,6 +62,7 @@ GEMINI_API_KEYS: List[str] = config.GEMINI_API_KEYS
 GEMINI_API_KEY = config.GEMINI_API_KEY
 OPENROUTER_API_KEY = config.OPENROUTER_API_KEY
 TAVILY_API_KEY = config.TAVILY_API_KEY
+LANGSEARCH_API_KEY = config.LANGSEARCH_API_KEY
 SEARCH_API_KEY = config.SEARCH_API_KEY
 
 GEMINI_MODEL_1 = config.GEMINI_MODEL_1
@@ -1026,8 +1027,13 @@ def get_provider_status() -> List[Dict[str, Any]]:
             "models": models_desc,
         })
     has_tavily = bool(_get_secret("TAVILY_API_KEY", TAVILY_API_KEY))
+    has_langsearch = bool(_get_secret("LANGSEARCH_API_KEY", LANGSEARCH_API_KEY))
     has_serp = bool(_get_secret("SERPAPI_KEY"))
-    search_sources = [s for cond, s in ((has_tavily, "Tavily"), (has_serp, "SerpAPI")) if cond]
+    search_sources = [
+        s
+        for cond, s in ((has_tavily, "Tavily"), (has_langsearch, "LangSearch"), (has_serp, "SerpAPI"))
+        if cond
+    ]
     search_sources.extend(["Google News", "Wikipedia", "DuckDuckGo"])
     items.append({
         "name": "Web Search",
@@ -1266,6 +1272,13 @@ def stream_reply_events(
                         latency_ms=total_ms,
                         status_code=status,
                         error=safe_msg,
+                    )
+                    shared_store.log_event(
+                        level="WARN" if status == 429 else "ERROR",
+                        category="model_failover",
+                        provider=provider,
+                        model=mod_id or default_m,
+                        message=f"Model {target} lỗi (status={status}), chuyển dự phòng: {safe_msg}",
                     )
                     last_exc = LLMError(safe_msg, status=status, retry_after=retry_after)
                     if status == 429:
