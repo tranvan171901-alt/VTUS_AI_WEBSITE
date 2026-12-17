@@ -6,7 +6,7 @@ import re
 import threading
 from typing import Any, Dict, Iterator, List, Tuple
 
-from modules import agent_engine, brain, brain_engine, shared_store, social_search, web_search
+from modules import agent_engine, brain, brain_engine, social_search, web_search
 
 REASONING_MODES: Dict[str, Dict[str, str]] = {
     "fast": {
@@ -82,7 +82,6 @@ def decide_search(
         return False, ""
     if brain.needs_web(cleaned) or (len(cleaned) <= 500 and _EXTENDED_WEB_RE.search(cleaned)):
         return True, "Câu hỏi cần thông tin cập nhật/thực tế"
-    # Kiểm tra câu hỏi nối tiếp từ lượt vừa có tìm kiếm web
     if history and len(cleaned) <= 140 and _FOLLOWUP_RE.search(cleaned):
         for prev in reversed(history[-3:]):
             if prev.get("role") == "assistant" and (prev.get("web_note") or prev.get("sources")):
@@ -94,7 +93,6 @@ def _parse_query_list(raw_text: str, fallback: str, max_queries: int) -> List[st
     if not raw_text:
         return [fallback]
     txt = raw_text.strip()
-    # Thử parse JSON array
     m = re.search(r"\[[\s\S]*?\]", txt)
     if m:
         try:
@@ -105,7 +103,6 @@ def _parse_query_list(raw_text: str, fallback: str, max_queries: int) -> List[st
                     return cleaned[:max_queries]
         except Exception:
             pass
-    # Fallback theo dòng
     lines = []
     for line in txt.splitlines():
         item = re.sub(r"^\s*(?:\d+[\.\)]|[-•*])\s*", "", line).strip(" \"'`")
@@ -124,7 +121,6 @@ def rewrite_search_queries(
     if not q:
         return []
     urls = web_search.extract_urls(q)
-    # Nếu chỉ là 1 URL thuần, giữ nguyên để web_search đọc trực tiếp
     if urls and not re.sub(r"https?://\S+", "", q).strip():
         return [q]
 
@@ -163,7 +159,7 @@ def rewrite_search_queries(
 
 
 def _pick_distinct_council_models(primary_target: str) -> List[str]:
-    """Chọn 2 model mạnh từ 2 nhà cung cấp khác nhau (ưu tiên Groq 120B + Gemini + NVIDIA + OpenRouter)."""
+    """Chọn 2 model mạnh từ 2 nhà cung cấp khác nhau."""
     pool: List[str] = []
     norm = brain._normalize_model_target(primary_target)
     candidates = [
@@ -227,17 +223,11 @@ def run_reasoning_pipeline(
     shared_db_path: Any = None,
     memory_db_path: Any = None,
     knowledge_db_path: Any = None,
+    **_: Any,
 ) -> Iterator[Tuple[str, Any]]:
     """
-    Điều phối pipeline Tìm kiếm + Suy luận của VTUS AI.
-    Yield các sự kiện:
-    - ("step_start", step_id, label)
-    - ("step_done", step_id, label, detail)
-    - ("note", web_note)
-    - ("sources", sources)
-    - ("thought", chunk)
-    - ("chunk", chunk)
-    - ("meta", dict)
+    Điều phối pipeline Tìm kiếm + Suy luận của VTUS AI, khớp các tham số
+    từ app.py (_run_assistant_turn).
     """
     mode = reasoning_mode if reasoning_mode in REASONING_MODES else "balanced"
     s_mode = search_mode if search_mode in SEARCH_MODES else "auto"
@@ -248,13 +238,13 @@ def run_reasoning_pipeline(
     def _stopped() -> bool:
         return bool(stop_event is not None and stop_event.is_set())
 
-    # 1) Tìm kiếm thông tin (nếu cần)
     search_context = ""
     search_sources: List[Dict[str, str]] = []
     queries_used: List[str] = []
     web_note = ""
 
-    # 0) Hợp nhất ngữ cảnh thống nhất (Shared SQLite History + Memory + RAG)
+    # app.py đã lắp ráp sẵn lịch sử, trí nhớ và doc_context thống nhất trước khi gọi;
+    # chỉ gọi CENTRAL_BRAIN.prepare_turn nếu được truyền db_path tùy chỉnh hoặc chạy độc lập.
     eff_history = list(history_slice or [])
     eff_memory = long_term_memory
     eff_persona = persona_instruction
@@ -268,7 +258,7 @@ def run_reasoning_pipeline(
         has_docs=bool(eff_doc_ctx or "=== " in effective_prompt),
     )
 
-    if session_id:
+    if session_id and (shared_db_path is not None or not eff_history):
         ctx_packet, intent, pre_actions = brain_engine.CENTRAL_BRAIN.prepare_turn(
             raw_query=raw_user_query,
             session_id=session_id,
@@ -287,7 +277,7 @@ def run_reasoning_pipeline(
         )
         if ctx_packet.history_messages:
             eff_history = ctx_packet.history_messages
-        if ctx_packet.memory_context:
+        if ctx_packet.memory_context and not eff_memory:
             eff_memory = ctx_packet.memory_context
         if ctx_packet.persona_instruction and not eff_persona:
             eff_persona = ctx_packet.persona_instruction
@@ -306,7 +296,6 @@ def run_reasoning_pipeline(
         )
         pre_actions = agent_engine.detect_agent_pre_actions(raw_user_query)
 
-    # Cập nhật lại quyết định tìm kiếm nếu lịch sử SQLite vừa nạp thêm có web_note/sources
     if not will_search and eff_history:
         will_search, search_reason = decide_search(
             raw_user_query,
@@ -335,7 +324,6 @@ def run_reasoning_pipeline(
         doc_detail = "\n".join(f"- {c}" for c in citations) if citations else "Đã nạp ngữ cảnh từ kho tài liệu."
         yield ("step_done", "docs", "Đã truy xuất ngữ cảnh tài liệu (RAG)", doc_detail)
 
-    # 1.5) Thực thi công cụ Agent tiền xử lý (Calculator / Python Sandbox / Social Search)
     tool_context_parts: List[str] = []
     if pre_actions.get("math_result"):
         m_res = pre_actions["math_result"]
@@ -447,6 +435,10 @@ def run_reasoning_pipeline(
     base_parts: List[str] = []
     if continuity_note:
         base_parts.append(continuity_note)
+    if session_title:
+        base_parts.append(f"Chủ đề phiên: {session_title}")
+    if active_word_title:
+        base_parts.append(f"Tiêu đề tài liệu Word đang mở: {active_word_title}")
     if plan.guidance_block:
         base_parts.append(plan.guidance_block)
     if tool_context_parts:
@@ -469,11 +461,8 @@ def run_reasoning_pipeline(
         doc_context=eff_doc_ctx,
     )
 
-    # Dùng history_slice thống nhất từ Shared Store cho mọi nhánh bên dưới
     history_slice = eff_history
 
-    # 2) Điều phối suy luận theo chế độ
-    # Nếu có ảnh/PDF scan -> chỉ Gemini xử lý multimodal nên chạy đường chuẩn với reasoning_effort=high
     if mode == "council" and not has_media:
         council_models = _pick_distinct_council_models(selected_model)
         if len(council_models) >= 2:
@@ -563,7 +552,6 @@ def run_reasoning_pipeline(
             else:
                 yield ("step_done", "council", "Chuyển về chế độ đơn model dự phòng", "Không đủ model phản hồi song song.")
 
-    # Chế độ Suy luận sâu + Tự kiểm chứng chéo (2 bước qua 2 nhà)
     if mode == "deep" and cross_verify and not has_media:
         yield ("step_start", "draft", "Phân tích & lập luận nháp")
         try:
@@ -637,7 +625,6 @@ def run_reasoning_pipeline(
             yield ("meta", {"model_used": brain.format_target_label(draft_model), "mode": mode, "queries": queries_used})
             return
 
-    # Luồng chuẩn (Fast / Balanced / Deep single-pass): stream thought + text trực tiếp
     used_model = selected_model
     collected_chunks: List[str] = []
     for kind, payload in brain.stream_reply_events(
@@ -728,4 +715,3 @@ def run_reasoning_pipeline(
             "queries": queries_used,
         },
     )
-
