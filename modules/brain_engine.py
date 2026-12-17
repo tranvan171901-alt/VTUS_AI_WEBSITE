@@ -17,7 +17,14 @@ from dataclasses import asdict, dataclass, field
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from modules import brain, model_router, web_search
+from modules import (
+    agent_engine,
+    brain,
+    model_router,
+    shared_store,
+    unified_context,
+    web_search,
+)
 
 
 @dataclass
@@ -248,3 +255,58 @@ def pick_recovery_model(failed_model: str, *, has_media: bool = False) -> Option
         if cand != failed_model and brain._KEYS.get(prov, lambda: False)():
             return cand
     return None
+
+
+class UnifiedBrainEngine:
+    """
+    Bộ não trung tâm VTUS AI (Unified AI Brain):
+    - Tập trung Unified Context từ Shared SQLite Store cho mọi model (Gemini, Groq, NVIDIA, OpenRouter)
+    - Điều phối suy luận + công cụ Agent + kiểm tra kết quả + lưu lịch sử thống nhất.
+    """
+
+    def prepare_turn(
+        self,
+        *,
+        raw_query: str,
+        session_id: str = "",
+        user_key: str = "default",
+        fallback_history: Optional[List[Dict[str, Any]]] = None,
+        legacy_memory_text: str = "",
+        profile: Optional[Dict[str, str]] = None,
+        doc_context: str = "",
+        active_word_title: str = "",
+        session_title: str = "",
+        media_parts: Optional[List[Dict[str, Any]]] = None,
+        is_word_mode: bool = False,
+        will_search: bool = False,
+        shared_db_path: Any = None,
+        memory_db_path: Any = None,
+        knowledge_db_path: Any = None,
+    ) -> Tuple[unified_context.UnifiedContextPacket, IntentAnalysis, Dict[str, Any]]:
+        ctx_packet = unified_context.assemble_unified_context(
+            query=raw_query,
+            session_id=session_id,
+            user_key=user_key,
+            fallback_history=fallback_history,
+            legacy_memory_text=legacy_memory_text,
+            profile=profile,
+            doc_context=doc_context,
+            active_word_title=active_word_title,
+            session_title=session_title,
+            shared_db_path=shared_db_path,
+            memory_db_path=memory_db_path,
+            knowledge_db_path=knowledge_db_path,
+        )
+        intent = analyze_intent(
+            raw_query,
+            history=ctx_packet.history_messages,
+            has_docs=bool(ctx_packet.doc_context),
+            media_parts=media_parts,
+            is_word_mode=is_word_mode,
+            will_search=will_search,
+        )
+        pre_actions = agent_engine.detect_agent_pre_actions(raw_query)
+        return ctx_packet, intent, pre_actions
+
+
+CENTRAL_BRAIN = UnifiedBrainEngine()
