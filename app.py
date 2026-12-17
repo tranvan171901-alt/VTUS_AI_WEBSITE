@@ -174,6 +174,7 @@ def _fix_latex_format(text: str) -> str:
         text,
         flags=re.DOTALL,
     )
+    text = re.sub(r"(?m)^\s*undefined\s*$", "", text)
     return text
 
 
@@ -1474,7 +1475,6 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
     if file_status:
         st.session_state.flash_notes.append(f":material/attach_file: {file_status}")
 
-    # Truy xuất ngữ cảnh tài liệu từ Knowledge Engine (RAG bền vững) và phiên hiện tại
     retrieved_doc_ctx = ""
     if not attached_docs:
         kb_res = knowledge_engine.query_knowledge(
@@ -1599,7 +1599,6 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
     doc_title = (st.session_state.get("word_doc_title") or "").strip() or "Tài liệu VTUS AI"
 
     with st.container(border=True):
-        # Header của khung Word
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
             st.subheader("Xem trước tài liệu Word", icon=":material/description:", anchor=False)
             with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
@@ -1675,7 +1674,6 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                     st.error(f"Không đọc được file Word: {exc}")
             return
 
-        # Thanh công cụ tài liệu Word
         ctrl_cols = st.columns([0.44, 0.34, 0.22], vertical_alignment="bottom", gap="small")
         with ctrl_cols[0]:
             new_title = st.text_input(
