@@ -13,6 +13,7 @@ Kho lưu trữ dùng chung bằng SQLite cho toàn bộ VTUS AI:
 from contextlib import contextmanager
 from datetime import datetime
 import hashlib
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -20,6 +21,7 @@ import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional
 import uuid
+import zipfile
 
 from modules import config, storage
 from modules.security import redact_secrets
@@ -510,6 +512,96 @@ def search_messages(
     return [dict(r) for r in rows]
 
 
+_BACKUP_TARGETS: tuple[str, ...] = (
+    "vtus_shared.db",
+    "memory.db",
+    "knowledge.db",
+    "learning.db",
+    "profile.json",
+    "long_term_memory.json",
+    "model_registry.json",
+    "router_metrics.json",
+)
+
+
+def _checkpoint_sqlite(db_file: Path) -> None:
+    if not db_file.is_file():
+        return
+    try:
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def export_backup_zip(data_dir: Path | None = None) -> bytes:
+    """Đóng gói toàn bộ dữ liệu SQLite (lịch sử, trí nhớ, RAG, học tập, cấu hình) thành file ZIP dự phòng."""
+    base = (data_dir or config.DATA_DIR).resolve()
+    buf = io.BytesIO()
+    with _DB_LOCK:
+        for name in _BACKUP_TARGETS:
+            if name.endswith(".db"):
+                _checkpoint_sqlite(base / name)
+        manifest = {
+            "app": "VTUS AI",
+            "created_at": _now_iso(),
+            "files": [],
+        }
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name in _BACKUP_TARGETS:
+                fpath = base / name
+                if fpath.is_file():
+                    zf.write(fpath, arcname=name)
+                    manifest["files"].append(name)
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    return buf.getvalue()
+
+
+def restore_backup_zip(raw_zip: bytes, data_dir: Path | None = None) -> Dict[str, Any]:
+    """Phục hồi dữ liệu từ file ZIP sao lưu (kiểm tra an toàn tên file, chống path traversal)."""
+    if not raw_zip:
+        return {"ok": False, "restored": [], "error": "Tệp sao lưu rỗng."}
+    base = (data_dir or config.DATA_DIR).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    allowed = set(_BACKUP_TARGETS)
+    restored: List[str] = []
+
+    try:
+        with _DB_LOCK:
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                for member in zf.infolist():
+                    clean_name = Path(member.filename).name
+                    if member.filename != clean_name or clean_name not in allowed:
+                        continue
+                    target = (base / clean_name).resolve()
+                    if target.parent != base:
+                        continue
+                    data = zf.read(member.filename)
+                    # Xóa file WAL/SHM cũ trước khi ghi đè .db
+                    if clean_name.endswith(".db"):
+                        for suffix in ("-wal", "-shm"):
+                            wal_p = base / f"{clean_name}{suffix}"
+                            if wal_p.exists():
+                                try:
+                                    wal_p.unlink()
+                                except OSError:
+                                    pass
+                    tmp = target.with_suffix(target.suffix + ".restore.tmp")
+                    tmp.write_bytes(data)
+                    tmp.replace(target)
+                    restored.append(clean_name)
+        if not restored:
+            return {"ok": False, "restored": [], "error": "Không tìm thấy tệp dữ liệu VTUS AI hợp lệ trong bản sao lưu."}
+        return {"ok": True, "restored": restored, "error": None}
+    except zipfile.BadZipFile:
+        return {"ok": False, "restored": [], "error": "File tải lên không phải định dạng ZIP hợp lệ."}
+    except Exception as exc:
+        return {"ok": False, "restored": restored, "error": redact_secrets(str(exc))}
+
+
 def log_event(
     *,
     level: str = "INFO",
@@ -584,3 +676,93 @@ def list_recent_events(
                     (u_key, max(1, limit)),
                 ).fetchall()
     return [dict(r) for r in rows]
+
+
+_BACKUP_TARGETS: tuple[str, ...] = (
+    "vtus_shared.db",
+    "memory.db",
+    "knowledge.db",
+    "learning.db",
+    "profile.json",
+    "long_term_memory.json",
+    "model_registry.json",
+    "router_metrics.json",
+)
+
+
+def _checkpoint_sqlite(db_file: Path) -> None:
+    if not db_file.is_file():
+        return
+    try:
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def export_backup_zip(data_dir: Path | None = None) -> bytes:
+    """Đóng gói toàn bộ dữ liệu SQLite (lịch sử, trí nhớ, RAG, học tập, cấu hình) thành file ZIP dự phòng."""
+    base = (data_dir or config.DATA_DIR).resolve()
+    buf = io.BytesIO()
+    with _DB_LOCK:
+        for name in _BACKUP_TARGETS:
+            if name.endswith(".db"):
+                _checkpoint_sqlite(base / name)
+        manifest = {
+            "app": "VTUS AI",
+            "created_at": _now_iso(),
+            "files": [],
+        }
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name in _BACKUP_TARGETS:
+                fpath = base / name
+                if fpath.is_file():
+                    zf.write(fpath, arcname=name)
+                    manifest["files"].append(name)
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    return buf.getvalue()
+
+
+def restore_backup_zip(raw_zip: bytes, data_dir: Path | None = None) -> Dict[str, Any]:
+    """Phục hồi dữ liệu từ file ZIP sao lưu (kiểm tra an toàn tên file, chống path traversal)."""
+    if not raw_zip:
+        return {"ok": False, "restored": [], "error": "Tệp sao lưu rỗng."}
+    base = (data_dir or config.DATA_DIR).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    allowed = set(_BACKUP_TARGETS)
+    restored: List[str] = []
+
+    try:
+        with _DB_LOCK:
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                for member in zf.infolist():
+                    clean_name = Path(member.filename).name
+                    if member.filename != clean_name or clean_name not in allowed:
+                        continue
+                    target = (base / clean_name).resolve()
+                    if target.parent != base:
+                        continue
+                    data = zf.read(member.filename)
+                    # Xóa file WAL/SHM cũ trước khi ghi đè .db
+                    if clean_name.endswith(".db"):
+                        for suffix in ("-wal", "-shm"):
+                            wal_p = base / f"{clean_name}{suffix}"
+                            if wal_p.exists():
+                                try:
+                                    wal_p.unlink()
+                                except OSError:
+                                    pass
+                    tmp = target.with_suffix(target.suffix + ".restore.tmp")
+                    tmp.write_bytes(data)
+                    tmp.replace(target)
+                    restored.append(clean_name)
+        if not restored:
+            return {"ok": False, "restored": [], "error": "Không tìm thấy tệp dữ liệu VTUS AI hợp lệ trong bản sao lưu."}
+        return {"ok": True, "restored": restored, "error": None}
+    except zipfile.BadZipFile:
+        return {"ok": False, "restored": [], "error": "File tải lên không phải định dạng ZIP hợp lệ."}
+    except Exception as exc:
+        return {"ok": False, "restored": restored, "error": redact_secrets(str(exc))}

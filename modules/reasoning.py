@@ -6,7 +6,14 @@ import re
 import threading
 from typing import Any, Dict, Iterator, List, Tuple
 
-from modules import agent_engine, brain, brain_engine, social_search, web_search
+from modules import (
+    agent_engine,
+    brain,
+    brain_engine,
+    knowledge_engine,
+    social_search,
+    web_search,
+)
 
 REASONING_MODES: Dict[str, Dict[str, str]] = {
     "fast": {
@@ -39,16 +46,42 @@ SEARCH_MODES: Dict[str, str] = {
 }
 
 _EXTENDED_WEB_RE = re.compile(
-    r"so sánh|khác nhau|đánh giá|review|top \d+|tốt nhất|nên mua|cấu hình|thông số"
-    r"|chứng khoán|cổ phiếu|vn-?index|crypto|bitcoin|eth|vàng|bất động sản"
-    r"|ai là|là ai|ở đâu|khi nào|bao nhiêu|lịch sử|tiểu sử|luật|thông tư|nghị định"
-    r"|lỗi|fix|docs|documentation|phiên bản|release|changelog|benchmark|bảng giá"
-    r"|tra cứu|tìm kiếm trên mạng|search web|trên internet",
+    r"chứng khoán|cổ phiếu|vn-?index|crypto|bitcoin|eth\b|giá vàng|bảng giá|tỷ giá"
+    r"|thời tiết|tin tức|release|changelog|benchmark"
+    r"|tra cứu|tìm kiếm trên mạng|search web|trên internet"
+    r"|(?:model|mô hình)\s+ai.*mới nhất|phiên bản\s+mới\s+nhất",
+    re.IGNORECASE,
+)
+
+_NO_WEB_RE = re.compile(
+    r"\b(?:không\s+cần\s+(?:tìm|search|tra\s*cứu|web|internet)"
+    r"|đừng\s+(?:tìm|search|tra|lên\s+mạng)|không\s+tra\s*cứu"
+    r"|tự\s+trả\s+lời\s+không\s+cần\s+web)\b",
+    re.IGNORECASE,
+)
+
+_CASUAL_OR_SIMPLE_RE = re.compile(
+    r"^(?:"
+    r"(?:xin\s+chào|chào(?:\s+bạn|\s+ad|\s+bot)?|hi+|hello+|hey+|alo+)"
+    r"|bạn\s+là\s+ai(?:\s+vậy|\s+thế|\s+đồ\s+\w+)?[?!.]*"
+    r"|[\d\s+\-*/().^×÷%=]+\s*(?:bằng\s+mấy|là\s+bao\s+nhiêu|\?)*"
+    r"|tính\s+[\d\s+\-*/().^×÷%]+"
+    r")$",
+    re.IGNORECASE,
+)
+
+_REPORT_REQUEST_RE = re.compile(
+    r"\b(?:viết|soạn|lập|tạo)\b.{0,24}\b(?:báo cáo|luận văn|đề án|tiểu luận|kế hoạch|bài viết)\b",
+    re.IGNORECASE,
+)
+
+_FRESH_DATA_CUE_RE = re.compile(
+    r"\b(?:mới nhất|hiện nay|hôm nay|tuần này|tháng này|năm\s+202[4-9]|tin tức|cập nhật|thị trường|số liệu\s+mới|tìm\s+web|tra\s+cứu)\b",
     re.IGNORECASE,
 )
 
 _FOLLOWUP_RE = re.compile(
-    r"^(?:còn|thế còn|vậy|chi tiết hơn|nói rõ hơn|nguồn|link|dẫn chứng|tại sao lại|cập nhật|so với)\b",
+    r"^(?:còn|thế còn|chi tiết hơn|nói rõ hơn|nguồn|link|dẫn chứng|cập nhật thêm)\b",
     re.IGNORECASE,
 )
 
@@ -71,12 +104,18 @@ def decide_search(
     cleaned = (raw_query or "").strip()
     if not cleaned:
         return False, ""
+    if _NO_WEB_RE.search(cleaned):
+        return False, ""
     if web_search.extract_urls(cleaned):
         return True, "Phát hiện URL trong câu hỏi"
     if mode in ("always", "deep_research"):
         return True, "Chế độ tìm kiếm chủ động"
-    lower = cleaned.lower()
+    lower = cleaned.lower().strip(" ?!.,")
     if lower in _CASUAL_SHORT or len(cleaned) <= 3:
+        return False, ""
+    if _CASUAL_OR_SIMPLE_RE.match(cleaned):
+        return False, ""
+    if _REPORT_REQUEST_RE.search(cleaned) and not _FRESH_DATA_CUE_RE.search(cleaned):
         return False, ""
     if has_docs and len(cleaned) < 80 and not brain.needs_web(cleaned):
         return False, ""
@@ -238,6 +277,9 @@ def run_reasoning_pipeline(
     def _stopped() -> bool:
         return bool(stop_event is not None and stop_event.is_set())
 
+    include_sources = not brain.user_forbids_links(raw_user_query)
+    is_report_like = bool(is_word_mode or _REPORT_REQUEST_RE.search(raw_user_query))
+    max_source_links = 6 if (deep_research or is_report_like) else 3
     search_context = ""
     search_sources: List[Dict[str, str]] = []
     queries_used: List[str] = []
@@ -309,11 +351,15 @@ def run_reasoning_pipeline(
         reasoning_mode=mode,
         cross_verify=cross_verify,
         will_search=will_search,
+        raw_query=raw_user_query,
     )
 
     if mode in ("deep", "council") or intent.complexity_score >= 0.5 or will_search or pre_actions.get("want_social_search"):
         plan_step = plan.steps[0]
-        yield ("step_done", "plan", plan_step.label, plan_step.detail)
+        plan_detail = plan_step.detail
+        if len(plan.subtasks) > 1:
+            plan_detail += "\n\n" + "\n".join(f"- {sub}" for sub in plan.subtasks)
+        yield ("step_done", "plan", plan_step.label, plan_detail)
 
     if eff_doc_ctx and eff_doc_ctx.strip():
         citations = [
@@ -381,13 +427,25 @@ def run_reasoning_pipeline(
 
         res = web_search.search_web(
             raw_user_query,
-            max_results=6 if deep_research else 4,
-            deep_read=deep_research or mode == "deep",
+            max_results=max_source_links,
+            deep_read=deep_research or mode == "deep" or is_report_like,
             queries=queries_used,
         )
         if res.get("ok"):
+            search_sources = [s for s in (res.get("results") or []) if isinstance(s, dict)][:max_source_links]
             search_context = str(res.get("context_text") or "").strip()
-            search_sources = [s for s in (res.get("results") or []) if isinstance(s, dict)]
+            try:
+                hybrid_res = knowledge_engine.hybrid_knowledge_and_web_context(
+                    raw_user_query,
+                    user_key=user_key,
+                    web_results=search_sources,
+                    db_path=knowledge_db_path,
+                )
+                hybrid_txt = str((hybrid_res or {}).get("combined_text") or "").strip() if isinstance(hybrid_res, dict) else ""
+                if hybrid_txt:
+                    search_context = (search_context + "\n\n" + hybrid_txt).strip() if search_context else hybrid_txt
+            except Exception:
+                pass
             web_note = (
                 f"Đã tổng hợp {len(search_sources)} nguồn Internet"
                 + (f" ({len(queries_used)} truy vấn)" if len(queries_used) > 1 else "")
@@ -395,7 +453,7 @@ def run_reasoning_pipeline(
             detail_lines = [f"**Lý do:** {search_reason}"]
             if queries_used:
                 detail_lines.append("**Truy vấn:** " + " · ".join(f"`{q}`" for q in queries_used))
-            for idx, src in enumerate(search_sources[:5], start=1):
+            for idx, src in enumerate(search_sources[:max_source_links], start=1):
                 title = src.get("title") or "Nguồn"
                 url = src.get("url") or ""
                 detail_lines.append(f"{idx}. [{title}]({url})" if url else f"{idx}. {title}")
@@ -407,8 +465,8 @@ def run_reasoning_pipeline(
 
         if web_note:
             yield ("note", web_note)
-        if search_sources:
-            yield ("sources", search_sources)
+        if search_sources and include_sources:
+            yield ("sources", search_sources[:max_source_links])
         if _stopped():
             return
 
@@ -427,8 +485,8 @@ def run_reasoning_pipeline(
             for it in soc_items[:4]:
                 if it.get("url") and not any(s.get("url") == it["url"] for s in search_sources):
                     search_sources.append({"title": f"[{it.get('platform')}] {it.get('title')}", "url": it["url"]})
-            if search_sources:
-                yield ("sources", search_sources)
+            if search_sources and include_sources:
+                yield ("sources", search_sources[:max_source_links])
         else:
             yield ("step_done", "social", "Không có thêm kết quả cộng đồng", str(soc_res.get("error") or ""))
 
@@ -450,6 +508,8 @@ def run_reasoning_pipeline(
             "Nếu người dùng yêu cầu sửa, bổ sung, viết lại hoặc định dạng tài liệu này, "
             "hãy trả về TOÀN BỘ nội dung tài liệu Word hoàn chỉnh sau khi chỉnh sửa bằng Markdown chuẩn."
         )
+    if not include_sources:
+        base_parts.append("Yêu cầu từ người dùng: KHÔNG chèn URL, link hoặc mục 'Nguồn tham khảo' vào câu trả lời.")
     base_inst = "\n\n".join(base_parts)
 
     system_prompt = brain.build_system_instruction(
@@ -528,6 +588,10 @@ def run_reasoning_pipeline(
                     system_instruction=system_prompt,
                     temperature=min(temperature, 0.4),
                     reasoning_effort="high",
+                    use_grounding=False,
+                    allow_auto_web=False,
+                    include_sources=include_sources,
+                    max_source_links=max_source_links,
                 ):
                     if _stopped():
                         return
@@ -541,13 +605,33 @@ def run_reasoning_pipeline(
 
                 labels = " + ".join(brain.format_target_label(m) for m in drafts)
                 yield ("step_done", "synth", "Đã tổng hợp kết quả Hội đồng AI", f"Tổng hợp bởi {brain.format_target_label(used_synth)}")
-                yield ("meta", {"model_used": f"Hội đồng AI ({labels})", "mode": mode, "queries": queries_used})
+                yield (
+                    "meta",
+                    {
+                        "model_used": f"Hội đồng AI ({labels})",
+                        "mode": mode,
+                        "task_type": intent.task_type,
+                        "queries": queries_used,
+                        "search_used": will_search,
+                        "self_eval_score": 95,
+                    },
+                )
                 return
             elif len(drafts) == 1:
                 only_m, only_txt = next(iter(drafts.items()))
                 yield ("step_done", "council", "1 thành viên hội đồng phản hồi", brain.format_target_label(only_m))
                 yield ("chunk", only_txt)
-                yield ("meta", {"model_used": brain.format_target_label(only_m), "mode": mode, "queries": queries_used})
+                yield (
+                    "meta",
+                    {
+                        "model_used": brain.format_target_label(only_m),
+                        "mode": mode,
+                        "task_type": intent.task_type,
+                        "queries": queries_used,
+                        "search_used": will_search,
+                        "self_eval_score": 90,
+                    },
+                )
                 return
             else:
                 yield ("step_done", "council", "Chuyển về chế độ đơn model dự phòng", "Không đủ model phản hồi song song.")
@@ -598,6 +682,10 @@ def run_reasoning_pipeline(
                 system_instruction=system_prompt,
                 temperature=min(temperature, 0.35),
                 reasoning_effort="high",
+                use_grounding=False,
+                allow_auto_web=False,
+                include_sources=include_sources,
+                max_source_links=max_source_links,
             ):
                 if _stopped():
                     return
@@ -615,7 +703,10 @@ def run_reasoning_pipeline(
                 {
                     "model_used": f"{brain.format_target_label(draft_model)} → {brain.format_target_label(used_verifier)}",
                     "mode": mode,
+                    "task_type": intent.task_type,
                     "queries": queries_used,
+                    "search_used": will_search,
+                    "self_eval_score": 95,
                 },
             )
             return
@@ -634,8 +725,11 @@ def run_reasoning_pipeline(
         system_instruction=system_prompt,
         temperature=temperature,
         media_parts=media_parts,
-        use_grounding=will_search and not search_context,
+        use_grounding=bool(will_search and not search_context),
         reasoning_effort=effort,
+        allow_auto_web=will_search,
+        max_source_links=max_source_links,
+        include_sources=include_sources,
     ):
         if _stopped():
             return
@@ -644,18 +738,28 @@ def run_reasoning_pipeline(
             yield ("model", brain.format_target_label(used_model))
         elif kind == "thought":
             yield ("thought", payload)
+        elif kind == "grounding_sources" and isinstance(payload, list):
+            for src in payload:
+                if isinstance(src, dict) and src.get("url") and not any(s.get("url") == src["url"] for s in search_sources):
+                    search_sources.append(src)
+            if search_sources and include_sources and will_search:
+                yield ("sources", search_sources[:max_source_links])
         elif kind == "text":
             txt_chunk = str(payload)
             collected_chunks.append(txt_chunk)
             yield ("chunk", txt_chunk)
 
     full_text = "".join(collected_chunks).strip()
-    val = brain_engine.validate_response(
+    eval_res = brain_engine.self_evaluate_response(
         full_text,
         intent,
+        raw_query=raw_user_query,
         has_search_sources=bool(search_sources),
+        forbids_links=not include_sources,
+        memory_context=eff_memory,
     )
-    if not val.ok and not _stopped():
+    final_score = eval_res.score
+    if not eval_res.ok and not _stopped():
         recovery_model = brain_engine.pick_recovery_model(used_model, has_media=has_media)
         if recovery_model:
             yield (
@@ -665,7 +769,7 @@ def run_reasoning_pipeline(
             )
             repair_prompt = (
                 f"{effective_prompt}\n\n"
-                f"[Kiểm tra nội bộ: {val.repair_instruction}]\n"
+                f"[Tự đánh giá nội bộ: {eval_res.repair_instruction}]\n"
                 f"Bản nháp trước (chưa đạt):\n{full_text[:1500]}"
             )
             recovered_chunks: List[str] = []
@@ -679,8 +783,11 @@ def run_reasoning_pipeline(
                     system_instruction=system_prompt,
                     temperature=min(temperature, 0.5),
                     media_parts=media_parts,
-                    use_grounding=will_search and not search_context,
+                    use_grounding=bool(will_search and not search_context),
                     reasoning_effort="high",
+                    allow_auto_web=will_search,
+                    max_source_links=max_source_links,
+                    include_sources=include_sources,
                 ):
                     if _stopped():
                         return
@@ -692,11 +799,23 @@ def run_reasoning_pipeline(
                     elif kind == "text":
                         recovered_chunks.append(str(payload))
                         yield ("chunk", payload)
+                recovered_text = "".join(recovered_chunks).strip()
+                if recovered_text:
+                    re_eval = brain_engine.self_evaluate_response(
+                        recovered_text,
+                        intent,
+                        raw_query=raw_user_query,
+                        has_search_sources=bool(search_sources),
+                        forbids_links=not include_sources,
+                        memory_context=eff_memory,
+                    )
+                    final_score = max(final_score, re_eval.score)
+                all_issues = eval_res.issues + eval_res.contradictions
                 yield (
                     "step_done",
                     "recover",
                     "Đã tự động kiểm tra và hoàn thiện kết quả",
-                    f"Phát hiện: {'; '.join(val.issues)}. Đã bổ sung qua {brain.format_target_label(used_model)}.",
+                    f"Phát hiện: {'; '.join(all_issues)}. Đã bổ sung qua {brain.format_target_label(used_model)}.",
                 )
             except Exception as exc:
                 yield (
@@ -713,5 +832,7 @@ def run_reasoning_pipeline(
             "mode": mode,
             "task_type": intent.task_type,
             "queries": queries_used,
+            "search_used": will_search,
+            "self_eval_score": final_score,
         },
     )

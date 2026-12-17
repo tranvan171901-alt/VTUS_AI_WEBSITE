@@ -500,3 +500,64 @@ def query_knowledge(
         "hits": hits,
         "context_text": "\n\n---\n\n".join(blocks),
     }
+
+
+def hybrid_knowledge_and_web_context(
+    query: str,
+    *,
+    user_key: str = "default",
+    web_results: Optional[List[Dict[str, Any]]] = None,
+    top_k_internal: int = 4,
+    max_internal_chars: int = 4500,
+    db_path: Path | None = None,
+) -> Dict[str, Any]:
+    """
+    Kết hợp tri thức nội bộ (RAG) với kết quả tìm kiếm Internet mới nhất,
+    gắn rõ nhãn nguồn gốc và thời điểm cập nhật cho từng khối dữ liệu.
+    """
+    internal = query_knowledge(
+        query,
+        user_key=user_key,
+        top_k=top_k_internal,
+        max_chars=max_internal_chars,
+        db_path=db_path,
+    )
+    sections: List[str] = []
+    if internal.get("ok") and internal.get("context_text"):
+        sections.append(
+            "[TRI THỨC NỘI BỘ (Tài liệu người dùng cung cấp)]\n"
+            + str(internal["context_text"])
+        )
+
+    ext_blocks: List[str] = []
+    seen_urls: set[str] = set()
+    for idx, item in enumerate(web_results or [], start=1):
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or item.get("href") or "").strip()
+        if url and url in seen_urls:
+            continue
+        if url:
+            seen_urls.add(url)
+        title = str(item.get("title") or "Nguồn Internet").strip()
+        pub = str(item.get("published_date") or "Không rõ ngày").strip()
+        snippet = str(item.get("snippet") or item.get("body") or "").strip()
+        if not snippet and not title:
+            continue
+        ext_blocks.append(
+            f"[Internet {idx} · Ngày: {pub}] {title}\n"
+            + (f"URL: {url}\n" if url else "")
+            + f"Nội dung: {snippet[:550]}"
+        )
+    if ext_blocks:
+        sections.append(
+            "[DỮ LIỆU BÊN NGOÀI (Internet có thời điểm cập nhật)]\n"
+            + "\n\n---\n\n".join(ext_blocks)
+        )
+
+    return {
+        "ok": bool(sections),
+        "internal_hits": internal.get("hits") or [],
+        "external_count": len(ext_blocks),
+        "combined_text": "\n\n====================\n\n".join(sections),
+    }

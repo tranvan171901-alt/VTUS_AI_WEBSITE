@@ -19,6 +19,7 @@ from modules import (
     config,
     doc_generator,
     knowledge_engine,
+    learning_engine,
     memory_engine,
     model_router,
     personalization,
@@ -373,6 +374,26 @@ def _render_thinking_replay(msg: dict) -> None:
                 st.markdown(_fix_latex_format(thought[:4000]) + ("\n\n...(đã rút gọn)" if len(thought) > 4000 else ""))
 
 
+def _handle_message_feedback(fb_key: str, msg: dict, user_key: str, session_id: str) -> None:
+    raw_val = st.session_state.get(fb_key)
+    if raw_val not in (0, 1):
+        return
+    rating = 1 if raw_val == 1 else -1
+    msg["feedback"] = rating
+    learning_engine.record_feedback(
+        message_id=str(msg.get("id") or fb_key),
+        rating=rating,
+        user_key=user_key,
+        session_id=session_id,
+        reply_preview=str(msg.get("content") or "")[:240],
+        model_used=str(msg.get("model_used") or ""),
+        task_type=str(msg.get("task_type") or ""),
+        reasoning_mode=str(st.session_state.get("reasoning_mode") or ""),
+        search_used=bool(msg.get("search_used", False)),
+        self_eval_score=int(msg.get("self_eval_score", 100) or 100),
+    )
+
+
 def _render_message_content(msg: dict, msg_key: str = "") -> None:
     if msg.get("role") == "assistant":
         _render_thinking_replay(msg)
@@ -426,6 +447,16 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
                     type="secondary",
                     on_click="ignore",
                 )
+            fb_key = f"fb_{uid}"
+            if fb_key not in st.session_state and msg.get("feedback") in (1, -1):
+                st.session_state[fb_key] = 1 if msg.get("feedback") == 1 else 0
+            st.feedback(
+                "thumbs",
+                key=fb_key,
+                persist_state="session",
+                on_change=_handle_message_feedback,
+                args=(fb_key, msg, _current_user_key(), str(st.session_state.get("active_session_id") or "")),
+            )
 
         meta_bits: list[str] = []
         if msg.get("model_used"):
@@ -541,6 +572,7 @@ def _run_assistant_turn(
     web_note_text = ""
     model_used_label = ""
     completed_steps: list[dict[str, str]] = []
+    turn_meta: dict[str, Any] = {}
 
     with st.chat_message("assistant"):
         note_ph = st.empty()
@@ -612,6 +644,7 @@ def _run_assistant_turn(
                         last_draw = now
                 elif kind == "meta":
                     meta = ev[1] if isinstance(ev[1], dict) else {}
+                    turn_meta.update(meta)
                     if meta.get("model_used"):
                         model_used_label = str(meta["model_used"])
                 elif kind == "error":
@@ -648,9 +681,13 @@ def _run_assistant_turn(
             error_text = "Mô hình chưa trả về nội dung."
             body_ph.markdown(error_text)
         else:
-            if collected_sources and "**Nguồn tham khảo:**" not in text:
+            if (
+                collected_sources
+                and not brain.user_forbids_links(raw_user_query)
+                and "**Nguồn tham khảo:**" not in text
+            ):
                 links_md = []
-                for src in collected_sources[:5]:
+                for src in collected_sources[:6]:
                     s_title = (src.get("title") or "").strip()
                     s_url = (src.get("url") or "").strip()
                     if s_title and s_url:
@@ -678,6 +715,12 @@ def _run_assistant_turn(
             record["web_note"] = web_note_text
         if model_used_label:
             record["model_used"] = model_used_label
+        if turn_meta.get("task_type"):
+            record["task_type"] = str(turn_meta["task_type"])
+        if "search_used" in turn_meta:
+            record["search_used"] = bool(turn_meta["search_used"])
+        if isinstance(turn_meta.get("self_eval_score"), int):
+            record["self_eval_score"] = turn_meta["self_eval_score"]
         if completed_steps:
             record["steps"] = completed_steps
         if thought_text.strip():
@@ -807,6 +850,7 @@ def _open_memory_knowledge_dialog() -> None:
             st.dataframe(
                 df_mem,
                 hide_index=True,
+                height=250,
                 alt="Danh sách trí nhớ đa tầng đang lưu cho người dùng",
             )
         else:
@@ -921,7 +965,7 @@ def _open_memory_knowledge_dialog() -> None:
                     for p in projs
                 ]
             )
-            st.dataframe(df_proj, hide_index=True, alt="Danh sách dự án và tiến độ công việc")
+            st.dataframe(df_proj, hide_index=True, height=250, alt="Danh sách dự án và tiến độ công việc")
         else:
             st.info("Chưa có dự án nào được lưu trong Project Memory.")
 
@@ -989,7 +1033,7 @@ def _open_memory_knowledge_dialog() -> None:
                     for d in docs
                 ]
             )
-            st.dataframe(df_docs, hide_index=True, alt="Danh sách tài liệu đã lập chỉ mục trong Knowledge Base")
+            st.dataframe(df_docs, hide_index=True, height=250, alt="Danh sách tài liệu đã lập chỉ mục trong Knowledge Base")
 
             with st.container(horizontal=True, vertical_alignment="bottom"):
                 rag_q = st.text_input("Thử truy vấn RAG", placeholder="Nhập câu hỏi kiểm tra tìm kiếm tài liệu...", key="rag_test_q")
@@ -1044,8 +1088,8 @@ def _open_model_manager_dialog() -> None:
     with brain._STATE_LOCK:
         cd_snapshot = dict(brain._COOLDOWN)
 
-    tab_models, tab_providers, tab_add, tab_logs = st.tabs(
-        ["Model đang hoạt động", "Nhà cung cấp & Quota", "Thêm Model mới", "Nhật ký & An toàn"]
+    tab_models, tab_providers, tab_add, tab_logs, tab_learn = st.tabs(
+        ["Model đang hoạt động", "Nhà cung cấp & Quota", "Thêm Model mới", "Nhật ký & An toàn", "Học tập & Sao lưu"]
     )
 
     with tab_models:
@@ -1071,6 +1115,7 @@ def _open_model_manager_dialog() -> None:
         st.dataframe(
             df_rows,
             hide_index=True,
+            height=250,
             alt="Bảng theo dõi các model AI, độ ổn định, độ trễ và token tiêu thụ",
         )
 
@@ -1126,6 +1171,7 @@ def _open_model_manager_dialog() -> None:
         st.dataframe(
             df_prov,
             hide_index=True,
+            height=250,
             alt="Bảng tổng hợp trạng thái và giới hạn sử dụng của 4 nhà cung cấp AI",
         )
         st.caption(
@@ -1208,10 +1254,102 @@ def _open_model_manager_dialog() -> None:
             st.dataframe(
                 df_ev,
                 hide_index=True,
+                height=250,
                 alt="Nhật ký lỗi, chuyển model dự phòng và thực thi công cụ đã che bí mật",
             )
         else:
             st.info("Chưa có sự kiện lỗi hoặc chuyển model nào được ghi nhận.")
+
+    with tab_learn:
+        u_key = _current_user_key()
+        fb_stats = learning_engine.get_feedback_stats(user_key=u_key)
+        c1, c2, c3, c4 = st.columns(4, gap="small")
+        c1.metric("Tổng phản hồi", fb_stats.get("total", 0))
+        c2.metric("Hài lòng", fb_stats.get("positive", 0))
+        c3.metric("Chưa đạt", fb_stats.get("negative", 0))
+        c4.metric("Điểm tự đánh giá TB", f"{fb_stats.get('avg_self_eval', 100)}/100")
+
+        with st.container(horizontal=True, vertical_alignment="center"):
+            if st.button("Phân tích phản hồi & Tạo đề xuất", type="primary", icon=":material/auto_fix_high:", key="learn_analyze_btn"):
+                learning_engine.analyze_and_propose_improvements(user_key=u_key)
+                st.rerun(scope="fragment")
+
+        with st.form("add_lesson_form", border=True):
+            st.markdown("**Thêm kinh nghiệm phản hồi mới (cần duyệt trước khi áp dụng)**")
+            lc1, lc2 = st.columns([0.7, 0.3], gap="small")
+            with lc1:
+                les_title = st.text_input("Tiêu đề ngắn", placeholder="Ví dụ: Luôn giải thích ngắn gọn trước khi đưa code", key="les_title_in")
+                les_txt = st.text_input("Quy tắc/kinh nghiệm", placeholder="Ví dụ: Không mở đầu dài dòng, trả lời thẳng trọng tâm.", key="les_text_in")
+            with lc2:
+                les_cat = st.selectbox("Nhóm", options=["prompt", "routing", "workflow"], key="les_cat_in")
+            if st.form_submit_button("Thêm vào hàng chờ duyệt", icon=":material/add:", key="les_add_btn"):
+                if not les_title.strip() or not les_txt.strip():
+                    st.error("Vui lòng nhập đầy đủ tiêu đề và nội dung kinh nghiệm.")
+                else:
+                    learning_engine.add_lesson(
+                        title=les_title.strip(),
+                        lesson_text=les_txt.strip(),
+                        category=les_cat,
+                        user_key=u_key,
+                        status="pending",
+                    )
+                    st.rerun(scope="fragment")
+
+        lessons = learning_engine.list_lessons(user_key=u_key)
+        if lessons:
+            st.markdown("**Kinh nghiệm phản hồi (chỉ mục 'approved' mới được nạp vào hệ thống)**")
+            for idx, les in enumerate(lessons[:10]):
+                with st.container(border=True):
+                    st.markdown(f"**[{les['status']}] {les['title']}** (`{les['category']}`)")
+                    st.caption(les["lesson_text"])
+                    with st.container(horizontal=True):
+                        if les["status"] != "approved" and st.button("Duyệt", key=f"app_les_{les['id']}_{idx}", type="primary"):
+                            learning_engine.set_lesson_status(les["id"], "approved", user_key=u_key)
+                            st.rerun(scope="fragment")
+                        if les["status"] != "rejected" and st.button("Từ chối", key=f"rej_les_{les['id']}_{idx}"):
+                            learning_engine.set_lesson_status(les["id"], "rejected", user_key=u_key)
+                            st.rerun(scope="fragment")
+                        if st.button("Xóa", key=f"del_les_{les['id']}_{idx}"):
+                            learning_engine.delete_lesson(les["id"], user_key=u_key)
+                            st.rerun(scope="fragment")
+
+        proposals = learning_engine.list_proposals(user_key=u_key)
+        if proposals:
+            st.markdown("**Đề xuất cải tiến chờ kiểm duyệt**")
+            for idx, prop in enumerate(proposals[:6]):
+                with st.container(border=True):
+                    st.markdown(f"**[{prop['status']}] {prop['summary']}** (`{prop['target']}`)")
+                    st.caption(prop["rationale"])
+                    with st.container(horizontal=True):
+                        if prop["status"] != "approved" and st.button("Chấp thuận", key=f"app_prop_{prop['id']}_{idx}", type="primary"):
+                            learning_engine.set_proposal_status(prop["id"], "approved", user_key=u_key)
+                            st.rerun(scope="fragment")
+                        if prop["status"] != "rejected" and st.button("Bỏ qua", key=f"rej_prop_{prop['id']}_{idx}"):
+                            learning_engine.set_proposal_status(prop["id"], "rejected", user_key=u_key)
+                            st.rerun(scope="fragment")
+
+        st.divider()
+        st.markdown("**Sao lưu & Phục hồi dữ liệu SQLite + Lịch sử (.zip)**")
+        bc1, bc2 = st.columns(2, gap="small")
+        with bc1:
+            st.download_button(
+                "Tải bản sao lưu (.zip)",
+                data=shared_store.export_backup_zip(DATA_DIR),
+                file_name=f"vtus_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.zip",
+                mime="application/zip",
+                icon=":material/download:",
+                key="dl_backup_zip_btn",
+                on_click="ignore",
+            )
+        with bc2:
+            backup_up = st.file_uploader("Chọn file sao lưu .zip để khôi phục", type=["zip"], key="restore_zip_uploader")
+            if backup_up is not None and st.button("Khôi phục từ .zip", type="secondary", icon=":material/restore:", key="restore_zip_btn"):
+                r_res = shared_store.restore_backup_zip(backup_up.getvalue(), DATA_DIR)
+                if r_res.get("ok"):
+                    st.success(f"Đã khôi phục {r_res.get('restored_count', 0)} file dữ liệu.")
+                    st.rerun()
+                else:
+                    st.error(r_res.get("error") or "Không thể khôi phục file sao lưu.")
 
 
 _init_session_state()

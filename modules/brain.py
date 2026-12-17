@@ -286,7 +286,7 @@ def build_system_instruction(
     doc_context: str = "",
 ) -> str:
     parts: List[str] = [
-        "Bạn là VTUS AI — trợ lý AI cá nhân thông minh, trung thực, sắc bén trong suy luận và tra cứu thông tin."
+        "Bạn là VTUS AI — một trợ lý AI thông minh, trung thực, giao tiếp tự nhiên và giải quyết vấn đề thực tế."
     ]
     if base_instruction.strip():
         parts.append(base_instruction.strip())
@@ -307,23 +307,30 @@ def build_system_instruction(
         parts.append(
             f"{_SEARCH_HEADER}\n"
             f"{search_context.strip()}\n"
-            "Nguyên tắc tra cứu: Ưu tiên tổng hợp chính xác số liệu, mốc thời gian và dẫn chứng từ các nguồn ở trên "
-            "(trích dẫn dạng [1], [2] tương ứng [Nguồn 1], [Nguồn 2] nếu hữu ích). "
-            "Tuyệt đối không tự bịa URL, số liệu hoặc sự kiện ngoài nguồn khi chưa xác minh."
+            "Nguyên tắc tra cứu & trung thực dữ liệu:\n"
+            "- Ưu tiên tài liệu chính thức của nhà cung cấp, đối chiếu mốc thời gian và số liệu từ các nguồn trên.\n"
+            "- Phân biệt rõ: dữ kiện đã xác minh từ nguồn, phần suy luận/phân tích, và điều chưa có dữ liệu xác nhận.\n"
+            "- Tuyệt đối KHÔNG tự bịa URL, giá API, tên model, phiên bản hoặc sự kiện không có trong nguồn."
+        )
+    else:
+        parts.append(
+            "Nguyên tắc trung thực dữ liệu: Không bịa đặt giá API, tên model mới, phiên bản phần mềm hoặc số liệu thời sự. "
+            "Với thông tin thay đổi theo thời gian nhưng chưa được tra cứu Internet, hãy nói rõ giới hạn thay vì đoán hoặc lấy dữ liệu cũ làm hiện tại."
         )
     if reasoning_mode == "deep":
         parts.append(
             "Chế độ Suy luận sâu: Phân tích bản chất vấn đề, tách các khía cạnh/ràng buộc, "
-            "tự kiểm tra các giả định và trường hợp biên trước khi kết luận. Trình bày cấu trúc rõ ràng, đi thẳng vào trọng tâm."
+            "tự kiểm tra giả định, phát hiện chỗ thiếu dữ liệu và kiểm tra trường hợp biên trước khi kết luận."
         )
     elif reasoning_mode == "fast":
         parts.append("Chế độ Nhanh: Trả lời ngắn gọn, súc tích, đi thẳng vào kết quả chính.")
 
     if _STYLE_MARK not in base_instruction:
         parts.append(
-            f"{_STYLE_MARK} Tự nhiên, mạch lạc, logic bằng tiếng Việt (trừ khi được yêu cầu ngôn ngữ khác). "
-            "Khi viết mã nguồn luôn đặt trong code block có tên ngôn ngữ. "
-            "Nếu thông tin chưa chắc chắn hoặc thiếu dữ kiện, hãy nêu rõ giới hạn thay vì suy đoán."
+            f"{_STYLE_MARK} Tự nhiên như trợ lý thực sự, đi thẳng vào câu trả lời. "
+            "KHÔNG mở đầu sáo rỗng hay lặp lại câu chào mẫu (như 'Xin chào! Tôi là VTUS AI...'), không lạm dụng emoji. "
+            "Điều chỉnh độ dài phù hợp với câu hỏi (câu hỏi đơn giản trả lời ngắn gọn; thiếu thông tin quan trọng thì hỏi lại ngắn gọn). "
+            "Khi viết mã nguồn luôn đặt trong code block có tên ngôn ngữ. Trả lời bằng tiếng Việt trừ khi được yêu cầu ngôn ngữ khác."
         )
         parts.append(f"Ngày hiện tại: {datetime.now():%d/%m/%Y}.")
     return "\n\n".join(parts)
@@ -331,11 +338,27 @@ def build_system_instruction(
 
 _WEB_RE = re.compile(
     r"hôm nay|hiện (?:nay|tại|giờ)|mới nhất|gần đây|tin tức|tỷ giá|tỉ giá|giá bao nhiêu"
-    r"|giá vàng|giá xăng|giá bitcoin|giá cổ phiếu|thời tiết|năm nay|tuần này|tháng này"
-    r"|cập nhật|thông tư|nghị định|luật|phiên bản mới|ra mắt|bảng xếp hạng|kết quả|lịch thi đấu"
-    r"|\b20\d{2}\b|latest|today|news|price|current|release|version|https?://",
+    r"|giá vàng|giá xăng|giá bitcoin|giá cổ phiếu|thời tiết|tuần này|tháng này"
+    r"|cập nhật|thông tư|nghị định|phiên bản mới|ra mắt|bảng xếp hạng|lịch thi đấu"
+    r"|latest|today|news|current price|release notes|https?://",
     re.IGNORECASE,
 )
+
+_CASUAL_SKIP_WEB_RE = re.compile(
+    r"^\s*(?:xin\s+chào|chào(?:\s+bạn|\s+ad|\s+ai)?|hi|hello|hey|alo|ok|oke|cảm\s+ơn|thanks?"
+    r"|bạn\s+là\s+ai.*|mày\s+là\s+ai.*|bạn\s+tên\s+gì.*|bạn\s+làm\s+được\s+gì.*"
+    r"|[\d\s+\-*/().^×÷%=]+\s*(?:bằng\s+(?:mấy|bao\s+nhiêu)|là\s+(?:mấy|bao\s+nhiêu))?)\s*[?!.]*\s*$",
+    re.IGNORECASE,
+)
+
+_NO_LINKS_RE = re.compile(
+    r"\b(?:không\s+cần\s+(?:nguồn|link|trích\s+dẫn)|không\s+chèn\s+(?:link|nguồn)|đừng\s+gửi\s+link|no\s+links?|no\s+sources?)\b",
+    re.IGNORECASE,
+)
+
+
+def user_forbids_links(prompt: str) -> bool:
+    return bool(_NO_LINKS_RE.search(prompt or ""))
 
 
 def needs_web(prompt: str) -> bool:
@@ -344,7 +367,10 @@ def needs_web(prompt: str) -> bool:
         return False
     if mode == "always":
         return True
-    return len(prompt or "") <= 600 and bool(_WEB_RE.search(prompt or ""))
+    cleaned = (prompt or "").strip()
+    if not cleaned or len(cleaned) > 600 or _CASUAL_SKIP_WEB_RE.match(cleaned):
+        return False
+    return bool(_WEB_RE.search(cleaned))
 
 
 _needs_web = needs_web
@@ -783,7 +809,8 @@ class GeminiClient(BaseModelClient):
         self,
         messages: List[Dict[str, Any]],
         use_grounding: bool = False,
-    ) -> Iterator[Tuple[str, str]]:
+        emit_links: bool = True,
+    ) -> Iterator[Tuple[str, Any]]:
         self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
         url = self.STREAM_ENDPOINT.format(model=self.model)
         configs = (
@@ -794,6 +821,7 @@ class GeminiClient(BaseModelClient):
         for ground_flag, thinking_flag in configs:
             payload = self._build_payload(messages, ground_flag, include_thinking=thinking_flag)
             collected_links: List[str] = []
+            collected_items: List[Dict[str, str]] = []
             emitted_any = False
             with _post_json(url, headers=self._headers(), payload=payload, params={"alt": "sse"}, stream=True) as resp:
                 if resp.status_code == 400 and (ground_flag or thinking_flag):
@@ -834,8 +862,11 @@ class GeminiClient(BaseModelClient):
                             entry = f"- [{title}]({uri})"
                             if entry not in collected_links:
                                 collected_links.append(entry)
-            if collected_links:
-                yield ("text", "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(collected_links[:6]))
+                                collected_items.append({"title": str(title), "url": str(uri)})
+            if collected_items:
+                yield ("grounding_sources", collected_items)
+            if emit_links and collected_links:
+                yield ("text", "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(collected_links[:3]))
             if emitted_any or not ground_flag:
                 return
 
@@ -1009,7 +1040,11 @@ def get_provider_status() -> List[Dict[str, Any]]:
     now = time.monotonic()
     items: List[Dict[str, Any]] = []
     gemini_keys = _get_gemini_keys() or ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
-    gemini_desc = f"{GEMINI_MODEL_1} ({len(gemini_keys)} key)" if len(gemini_keys) > 1 else GEMINI_MODEL_1
+    gemini_desc = (
+        f"{GEMINI_MODEL_1} ({len(gemini_keys)} key — chỉ tăng quota nếu khác project)"
+        if len(gemini_keys) > 1
+        else GEMINI_MODEL_1
+    )
     specs = [
         ("Groq", f"groq:{GROQ_MODEL_2}", "groq", f"{GROQ_MODEL_2} / {GROQ_MODEL_1}"),
         ("NVIDIA NIM", f"nvidia:{NVIDIA_MODEL_1}", "nvidia", f"{NVIDIA_MODEL_1} / {NVIDIA_MODEL_2}"),
@@ -1124,6 +1159,9 @@ def stream_reply_events(
     use_grounding: bool = False,
     reasoning_effort: str = "medium",
     max_tokens: int | None = None,
+    allow_auto_web: bool | None = None,
+    max_source_links: int = 3,
+    include_sources: bool = True,
 ) -> Iterator[Tuple[str, Any]]:
     cleaned = (prompt or "").strip()
     if not cleaned and not media_parts:
@@ -1132,7 +1170,12 @@ def stream_reply_events(
 
     clean_q, doc_ctx = _split_attached_docs(cleaned)
     has_preloaded_search = _SEARCH_HEADER in (system_instruction or "")
-    want_web = bool(use_grounding or (not media_parts and not has_preloaded_search and needs_web(clean_q)))
+    auto_web_allowed = True if allow_auto_web is None else bool(allow_auto_web)
+    want_web = bool(
+        use_grounding
+        or (auto_web_allowed and not media_parts and not has_preloaded_search and needs_web(clean_q))
+    )
+    should_emit_links = bool(include_sources and not user_forbids_links(clean_q))
     extra_links: List[str] = []
     effective_sys = system_instruction
 
@@ -1161,7 +1204,7 @@ def stream_reply_events(
             run_sys = _strip_search_block(effective_sys)
         else:
             if want_web and not tavily_loaded:
-                search_ctx, extra_links = web_search(clean_q, max_results=4)
+                search_ctx, extra_links = web_search(clean_q, max_results=max(3, max_source_links))
                 tavily_loaded = True
                 if search_ctx:
                     effective_sys = build_system_instruction(
@@ -1200,14 +1243,26 @@ def stream_reply_events(
                 )
                 emitted_text = False
                 tail_buf = ""
+                grounding_items: List[Dict[str, str]] = []
                 call_started = time.monotonic()
                 ttft_ms: float | None = None
                 try:
                     yield ("model", target)
-                    for kind, chunk in client.stream_events(messages, use_grounding=use_gemini_google):
+                    if provider == "gemini":
+                        ev_iter = client.stream_events(
+                            messages,
+                            use_grounding=use_gemini_google,
+                            emit_links=False,
+                        )
+                    else:
+                        ev_iter = client.stream_events(messages, use_grounding=use_gemini_google)
+
+                    for kind, chunk in ev_iter:
                         if not chunk:
                             continue
-                        if kind == "thought":
+                        if kind == "grounding_sources" and isinstance(chunk, list):
+                            grounding_items.extend(chunk)
+                        elif kind == "thought":
                             yield ("thought", chunk)
                         elif kind == "text":
                             if not emitted_text:
@@ -1229,8 +1284,22 @@ def stream_reply_events(
                             prompt_tokens=client.last_usage.get("prompt_tokens", 0),
                             completion_tokens=client.last_usage.get("completion_tokens", 0),
                         )
-                        if not use_gemini_google and extra_links and "**Nguồn tham khảo:**" not in tail_buf:
-                            yield ("text", "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:4]))
+                        if grounding_items:
+                            yield ("grounding_sources", grounding_items[:max_source_links])
+                        if should_emit_links and max_source_links > 0 and "**Nguồn tham khảo:**" not in tail_buf:
+                            if use_gemini_google and grounding_items:
+                                g_links = [
+                                    f"- [{g['title']}]({g['url']})"
+                                    for g in grounding_items[:max_source_links]
+                                    if g.get("url")
+                                ]
+                                if g_links:
+                                    yield ("text", "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(g_links))
+                            elif not use_gemini_google and extra_links:
+                                yield (
+                                    "text",
+                                    "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(extra_links[:max_source_links]),
+                                )
                         return
                     # Stream kết thúc nhưng không có nội dung text
                     total_ms = (time.monotonic() - call_started) * 1000.0

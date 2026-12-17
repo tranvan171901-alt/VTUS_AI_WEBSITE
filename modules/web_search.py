@@ -736,17 +736,43 @@ def _search_single_query(
     collected: list[dict[str, Any]] = []
     tavily_answer = ""
 
-    # 1) Ưu tiên Tavily trước, sau đó tới LangSearch
-    tavily_items, tavily_answer = _tavily_search(
-        refined, max_results=max_results, search_depth=search_depth, time_range=time_range,
-    )
-    collected.extend(tavily_items)
-
-    if len(collected) < max_results:
-        langsearch_items = _langsearch_search(
-            refined, max_results=max_results, deep_mode=deep_mode, time_range=time_range,
+    # 1) Ưu tiên Tavily; ở chế độ deep_mode (báo cáo/nghiên cứu sâu) kết hợp song song cả 2 key Tavily + LangSearch
+    if deep_mode:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_tav = pool.submit(
+                _tavily_search,
+                refined,
+                max_results=max_results,
+                search_depth=search_depth,
+                time_range=time_range,
+            )
+            f_ls = pool.submit(
+                _langsearch_search,
+                refined,
+                max_results=max_results,
+                deep_mode=True,
+                time_range=time_range,
+            )
+            try:
+                tavily_items, tavily_answer = f_tav.result()
+                collected.extend(tavily_items)
+            except Exception:
+                pass
+            try:
+                collected.extend(f_ls.result() or [])
+            except Exception:
+                pass
+    else:
+        tavily_items, tavily_answer = _tavily_search(
+            refined, max_results=max_results, search_depth=search_depth, time_range=time_range,
         )
-        collected.extend(langsearch_items)
+        collected.extend(tavily_items)
+
+        if len(collected) < max_results:
+            langsearch_items = _langsearch_search(
+                refined, max_results=max_results, deep_mode=deep_mode, time_range=time_range,
+            )
+            collected.extend(langsearch_items)
 
     # 2) Nếu chưa đủ hoặc đang ở chế độ nghiên cứu sâu / có ý định thời gian -> gọi song song nguồn miễn phí bổ sung
     if deep_mode or len(collected) < 2 or time_range:

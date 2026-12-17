@@ -14,6 +14,7 @@ Agent & Tool Engine cho VTUS AI:
 
 import ast
 from dataclasses import asdict, dataclass, field
+import json
 import math
 import operator
 import re
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import uuid
 
 from modules import (
     doc_generator,
@@ -510,3 +512,132 @@ def detect_agent_pre_actions(raw_query: str) -> Dict[str, Any]:
         actions["sandbox_result"] = DEFAULT_REGISTRY.execute("python_sandbox", code=m_py.group(1))
 
     return actions
+
+
+# ----------------------------------------------------------------------
+# 5. Multi-Step Agent Executor (Phase 5: Loop Guard + Verification)
+# ----------------------------------------------------------------------
+class MultiStepAgentExecutor:
+    """
+    Bộ thực thi Agent nhiều bước có kiểm soát:
+    - Chạy tuần tự danh sách bước công cụ qua ToolRegistry
+    - Chống vòng lặp vô hạn bằng max_steps và chống gọi trùng (tool + args)
+    - Theo dõi tiến độ qua TaskState / TaskStepState
+    - Kiểm tra điều kiện xác nhận cho hành động có tác động bên ngoài
+    """
+
+    def __init__(
+        self,
+        registry: Optional[ToolRegistry] = None,
+        *,
+        max_steps: int = 6,
+    ) -> None:
+        self.registry = registry or DEFAULT_REGISTRY
+        self.max_steps = max(1, min(int(max_steps or 6), 15))
+
+    def run_plan(
+        self,
+        goal: str,
+        planned_steps: List[Dict[str, Any]],
+        *,
+        confirmed: bool = False,
+        user_key: str = "default",
+        session_id: str = "",
+    ) -> Dict[str, Any]:
+        state = TaskState(
+            task_id=uuid.uuid4().hex[:12],
+            goal=(goal or "").strip()[:240],
+            status="running",
+        )
+        seen_signatures: set[str] = set()
+        results: List[Dict[str, Any]] = []
+        skipped_duplicates: List[str] = []
+        loop_guarded = False
+
+        for idx, step_cfg in enumerate(planned_steps):
+            if idx >= self.max_steps:
+                loop_guarded = True
+                shared_store.log_event(
+                    level="WARN",
+                    category="agent_loop_guard",
+                    message=f"Đã chạm giới hạn {self.max_steps} bước cho tác vụ '{state.goal[:80]}'.",
+                    user_key=user_key,
+                    session_id=session_id,
+                )
+                break
+
+            tool_name = str(step_cfg.get("tool") or "").strip()
+            args = dict(step_cfg.get("args") or {})
+            step_id = str(step_cfg.get("step_id") or f"step_{idx + 1}")
+            try:
+                sig = f"{tool_name}:{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
+            except Exception:
+                sig = f"{tool_name}:{repr(args)}"
+
+            if sig in seen_signatures:
+                skipped_duplicates.append(step_id)
+                continue
+            seen_signatures.add(sig)
+
+            t0 = time.monotonic()
+            res = self.registry.execute(
+                tool_name,
+                confirmed=confirmed,
+                user_key=user_key,
+                session_id=session_id,
+                **args,
+            )
+            dur_ms = round((time.monotonic() - t0) * 1000.0, 1)
+
+            if res.get("status") == "confirmation_required":
+                step_status = "awaiting_confirmation"
+                state.pending_confirmations.append(
+                    {
+                        "step_id": step_id,
+                        "tool": tool_name,
+                        "args": args,
+                        "message": res.get("message", ""),
+                    }
+                )
+            elif res.get("ok", True):
+                step_status = "done"
+            else:
+                step_status = "error"
+
+            out_summary = str(res.get("error") or res.get("message") or res.get("stdout") or "")[:240]
+            state.steps.append(
+                TaskStepState(
+                    step_id=step_id,
+                    tool_name=tool_name,
+                    status=step_status,
+                    input_summary=str(args)[:180],
+                    output_summary=out_summary,
+                    duration_ms=dur_ms,
+                )
+            )
+            if isinstance(res.get("bytes"), (bytes, bytearray)) and res.get("filename"):
+                state.artifacts.append(
+                    {
+                        "filename": res.get("filename"),
+                        "mime": res.get("mime", ""),
+                        "size_bytes": res.get("size_bytes", len(res["bytes"])),
+                    }
+                )
+            results.append({"step_id": step_id, "tool": tool_name, "status": step_status, "result": res})
+
+        if state.pending_confirmations:
+            state.status = "awaiting_confirmation"
+        elif any(s.status == "error" for s in state.steps):
+            state.status = "partial_error"
+        else:
+            state.status = "completed"
+
+        return {
+            "ok": state.status == "completed",
+            "status": state.status,
+            "loop_guarded": loop_guarded,
+            "skipped_duplicates": skipped_duplicates,
+            "completed_steps": sum(1 for s in state.steps if s.status == "done"),
+            "results": results,
+            "state": state.to_dict(),
+        }

@@ -13,6 +13,7 @@ Thực hiện chu trình 10 bước có kiểm soát:
 7. Phát hiện thiếu sót & phục hồi bằng phương án/model thay thế khi cần
 """
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from modules import (
     agent_engine,
     brain,
+    learning_engine,
     model_router,
     shared_store,
     unified_context,
@@ -59,6 +61,7 @@ class ExecutionPlan:
     steps: List[PlanStep]
     execution_strategy: str  # "fast_direct" | "standard" | "structured_deliverable" | "deep_verify" | "council"
     guidance_block: str = ""
+    subtasks: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -66,6 +69,19 @@ class ValidationResult:
     ok: bool
     issues: List[str] = field(default_factory=list)
     repair_instruction: str = ""
+
+
+@dataclass
+class SelfEvalResult:
+    """Kết quả tự đánh giá câu trả lời ở Giai đoạn 5."""
+
+    ok: bool
+    score: int
+    issues: List[str] = field(default_factory=list)
+    contradictions: List[str] = field(default_factory=list)
+    missing_info_noted: bool = False
+    repair_instruction: str = ""
+    metrics: Dict[str, Any] = field(default_factory=dict)
 
 
 _CODE_DELIVERABLE_RE = re.compile(
@@ -129,12 +145,46 @@ def analyze_intent(
     )
 
 
+_UNVERIFIED_URL_RE = re.compile(r"https?://[^\s)\]>]+", re.IGNORECASE)
+_FAKE_SOURCE_SECTION_RE = re.compile(
+    r"(?:^|\n)\s*\*{0,2}\s*nguồn\s+tham\s+khảo\b[:\s*]*",
+    re.IGNORECASE,
+)
+
+
+def _decompose_subtasks(raw_query: str, intent: IntentAnalysis) -> List[str]:
+    """Chia yêu cầu phức tạp thành danh sách nhiệm vụ con ngắn gọn."""
+    q = (raw_query or "").strip()
+    if not q:
+        return []
+    parts = [
+        p.strip(" -•*\t\r\n")
+        for p in re.split(r"(?:\n+|;\s*|\b(?:đồng thời|sau đó|và hãy)\b)", q, flags=re.IGNORECASE)
+        if len(p.strip()) >= 8
+    ]
+    if len(parts) > 1:
+        return parts[:5]
+    subtasks: List[str] = []
+    if intent.needs_web:
+        subtasks.append("Thu thập và đối chiếu dữ liệu cập nhật từ nguồn đáng tin cậy")
+    if intent.has_docs:
+        subtasks.append("Trích xuất bằng chứng từ tài liệu/kho kiến thức đã tải lên")
+    if intent.expects_code:
+        subtasks.append("Thiết kế cấu trúc mã nguồn đầy đủ, xử lý lỗi và ví dụ kiểm thử")
+    elif intent.expects_complete_deliverable:
+        subtasks.append("Lập dàn ý và hoàn thiện sản phẩm đầu ra đầy đủ")
+    if not subtasks:
+        subtasks.append(f"Xử lý trực tiếp nhiệm vụ: {intent.summary}")
+    return subtasks[:5]
+
+
 def build_execution_plan(
     intent: IntentAnalysis,
     *,
     reasoning_mode: str,
     cross_verify: bool = False,
     will_search: bool = False,
+    raw_query: str = "",
 ) -> ExecutionPlan:
     steps: List[PlanStep] = [
         PlanStep(
@@ -175,14 +225,139 @@ def build_execution_plan(
         )
     if intent.task_type == "deep_reasoning":
         guidance_parts.append(
-            "Yêu cầu suy luận sâu: Tách rõ giả định, lập luận từng bước, kiểm tra trường hợp biên trước khi kết luận."
+            "Yêu cầu suy luận sâu: Tách rõ giả định, lập luận từng bước, kiểm tra trường hợp biên và nêu rõ nếu thiếu dữ kiện trước khi kết luận."
         )
 
+    subtasks = _decompose_subtasks(raw_query, intent)
     return ExecutionPlan(
         intent=intent,
         steps=steps,
         execution_strategy=strategy,
         guidance_block="\n".join(guidance_parts),
+        subtasks=subtasks,
+    )
+
+
+def self_evaluate_response(
+    response_text: str,
+    intent: IntentAnalysis,
+    *,
+    raw_query: str = "",
+    has_search_sources: bool = False,
+    forbids_links: bool = False,
+    memory_context: str = "",
+) -> SelfEvalResult:
+    """
+    Tự đánh giá câu trả lời ở Giai đoạn 5:
+    - Độ đầy đủ & tính hoàn chỉnh của sản phẩm
+    - Chống lặp vô tận / loop nội dung
+    - Phát hiện chèn nguồn/URL khi chưa chạy tìm kiếm hoặc khi người dùng cấm
+    - Phát hiện mâu thuẫn đơn giản với ràng buộc/trí nhớ
+    """
+    txt = (response_text or "").strip()
+    issues: List[str] = []
+    contradictions: List[str] = []
+    penalty = 0
+
+    if not txt:
+        return SelfEvalResult(
+            ok=False,
+            score=0,
+            issues=["Mô hình trả về nội dung rỗng."],
+            repair_instruction="Hãy tạo câu trả lời đầy đủ, đi thẳng vào yêu cầu của người dùng.",
+            metrics={"length": 0},
+        )
+
+    lower = txt.lower()
+
+    # 1. Tính đầy đủ theo loại nhiệm vụ
+    if intent.is_word_mode:
+        for phrase in _STUB_PHRASES:
+            if phrase in lower:
+                issues.append(f"Nội dung có dấu hiệu từ chối/viết dở dang ('{phrase}').")
+                penalty += 35
+                break
+        if len(txt) < 180:
+            issues.append("Nội dung tài liệu Word quá ngắn so với yêu cầu.")
+            penalty += 30
+    elif intent.expects_complete_deliverable and len(txt) < 160:
+        issues.append("Sản phẩm đầu ra quá ngắn, chưa hoàn chỉnh.")
+        penalty += 30
+
+    if intent.expects_code and not intent.is_word_mode and "```" not in txt and len(txt) < 400:
+        if any(k in lower for k in ("code", "script", "hàm", "chương trình")):
+            issues.append("Thiếu khối mã nguồn (code block) hoàn chỉnh.")
+            penalty += 30
+
+    if has_search_sources and len(txt) < 60:
+        issues.append("Chưa tổng hợp đủ thông tin từ các nguồn đã tra cứu.")
+        penalty += 30
+
+    # 2. Kiểm tra lặp câu / vòng lặp suy luận
+    non_empty_lines = [ln.strip() for ln in txt.splitlines() if len(ln.strip()) >= 32]
+    if non_empty_lines:
+        most_common_line, repeat_count = Counter(non_empty_lines).most_common(1)[0]
+        if repeat_count >= 4:
+            issues.append(f"Phát hiện nội dung bị lặp lại {repeat_count} lần ('{most_common_line[:45]}...').")
+            penalty += 35
+
+    # 3. Kiểm tra tự bịa URL / mục Nguồn tham khảo khi không tra cứu hoặc người dùng không muốn link
+    found_urls = _UNVERIFIED_URL_RE.findall(txt)
+    if forbids_links and (found_urls or _FAKE_SOURCE_SECTION_RE.search(txt)):
+        contradictions.append("Người dùng yêu cầu không chèn nguồn/link nhưng câu trả lời vẫn chứa liên kết.")
+        penalty += 35
+    elif not has_search_sources and not intent.direct_urls:
+        if _FAKE_SOURCE_SECTION_RE.search(txt) or (not intent.expects_code and len(found_urls) >= 2):
+            contradictions.append(
+                "Chèn mục 'Nguồn tham khảo' hoặc URL ngoài dù chưa thực hiện tra cứu Internet cho lượt này."
+            )
+            penalty += 30
+
+    # 4. Kiểm tra mâu thuẫn tên/thông tin với trí nhớ nếu có khai báo rõ
+    mem_name = re.search(r"Tên người dùng\s*:\s*([^\n,;]+)", memory_context or "", re.IGNORECASE)
+    if mem_name and "tên bạn là" in lower:
+        expected_name = mem_name.group(1).strip().lower()
+        if expected_name and expected_name not in lower:
+            contradictions.append("Nhắc tên người dùng không khớp với trí nhớ đã lưu.")
+            penalty += 25
+
+    missing_info_noted = any(
+        cue in lower
+        for cue in (
+            "chưa có thông tin",
+            "chưa thể xác minh",
+            "không chắc chắn",
+            "thiếu dữ liệu",
+            "bạn vui lòng cung cấp thêm",
+        )
+    )
+
+    all_issues = issues + contradictions
+    score = max(0, min(100, 100 - penalty))
+    if not all_issues:
+        return SelfEvalResult(
+            ok=True,
+            score=score,
+            missing_info_noted=missing_info_noted,
+            metrics={"length": len(txt), "url_count": len(found_urls)},
+        )
+
+    repair_parts = [
+        "Bản trả lời trước chưa đạt kiểm tra chất lượng (" + "; ".join(all_issues) + ")."
+    ]
+    if forbids_links:
+        repair_parts.append("Tuyệt đối KHÔNG chèn URL hay mục Nguồn tham khảo.")
+    elif not has_search_sources and contradictions:
+        repair_parts.append("Không chèn URL tự suy diễn hoặc mục Nguồn tham khảo khi chưa có tra cứu web.")
+    repair_parts.append("Hãy sửa lại ngắn gọn, trung thực, mạch lạc và đầy đủ theo đúng yêu cầu.")
+    return SelfEvalResult(
+        ok=False,
+        score=score,
+        issues=issues,
+        contradictions=contradictions,
+        missing_info_noted=missing_info_noted,
+        repair_instruction=" ".join(repair_parts),
+        metrics={"length": len(txt), "url_count": len(found_urls)},
     )
 
 
@@ -192,45 +367,17 @@ def validate_response(
     *,
     has_search_sources: bool = False,
 ) -> ValidationResult:
-    """Kiểm tra chất lượng câu trả lời trước khi trả cho người dùng."""
-    txt = (response_text or "").strip()
-    issues: List[str] = []
-
-    if not txt:
-        return ValidationResult(
-            ok=False,
-            issues=["Mô hình trả về nội dung rỗng."],
-            repair_instruction="Hãy tạo câu trả lời đầy đủ, đi thẳng vào yêu cầu của người dùng.",
-        )
-
-    lower = txt.lower()
-    if intent.is_word_mode:
-        for phrase in _STUB_PHRASES:
-            if phrase in lower:
-                issues.append(f"Nội dung có dấu hiệu từ chối/viết dở dang ('{phrase}').")
-                break
-        if len(txt) < 180:
-            issues.append("Nội dung tài liệu Word quá ngắn so với yêu cầu.")
-
-    elif intent.expects_complete_deliverable and len(txt) < 160:
-        issues.append("Sản phẩm đầu ra quá ngắn, chưa hoàn chỉnh.")
-
-    if intent.expects_code and not intent.is_word_mode and "```" not in txt and len(txt) < 400:
-        # Cho phép câu trả lời hỏi đáp ngắn về lý thuyết, chỉ bắt nếu có vẻ bị thiếu code
-        if any(k in lower for k in ("code", "script", "hàm", "chương trình")):
-            issues.append("Thiếu khối mã nguồn (code block) hoàn chỉnh.")
-
-    if has_search_sources and len(txt) < 60:
-        issues.append("Chưa tổng hợp đủ thông tin từ các nguồn đã tra cứu.")
-
-    if not issues:
-        return ValidationResult(ok=True)
-
-    repair = (
-        "Bản trả lời trước chưa đạt yêu cầu (" + "; ".join(issues) + "). "
-        "Hãy viết lại HOÀN CHỈNH, chi tiết, đúng cấu trúc thực tế và tuyệt đối không viết tắt/bỏ dở."
+    """Wrapper tương thích ngược cho self_evaluate_response."""
+    ev = self_evaluate_response(
+        response_text,
+        intent,
+        has_search_sources=has_search_sources,
     )
-    return ValidationResult(ok=False, issues=issues, repair_instruction=repair)
+    return ValidationResult(
+        ok=ev.ok,
+        issues=ev.issues + ev.contradictions,
+        repair_instruction=ev.repair_instruction,
+    )
 
 
 def pick_recovery_model(failed_model: str, *, has_media: bool = False) -> Optional[str]:
@@ -306,6 +453,17 @@ class UnifiedBrainEngine:
             will_search=will_search,
         )
         pre_actions = agent_engine.detect_agent_pre_actions(raw_query)
+        try:
+            learned_hints = learning_engine.get_approved_behavioral_hints(user_key=user_key)
+        except Exception:
+            learned_hints = ""
+        if learned_hints:
+            ctx_packet.working_notes = (
+                (ctx_packet.working_notes + "\n\n" if ctx_packet.working_notes else "")
+                + "[KINH NGHIỆM ĐÃ DUYỆT]\n"
+                + learned_hints
+            )
+            pre_actions["learned_hints"] = learned_hints
         return ctx_packet, intent, pre_actions
 
 
