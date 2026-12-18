@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import json
 import re
 import threading
@@ -10,6 +11,7 @@ from modules import (
     agent_engine,
     brain,
     brain_engine,
+    image_generator,
     knowledge_engine,
     social_search,
     web_search,
@@ -47,9 +49,17 @@ SEARCH_MODES: Dict[str, str] = {
 
 _EXTENDED_WEB_RE = re.compile(
     r"chứng khoán|cổ phiếu|vn-?index|crypto|bitcoin|eth\b|giá vàng|bảng giá|tỷ giá"
-    r"|thời tiết|tin tức|release|changelog|benchmark"
+    r"|thời tiết|tin tức|release|changelog|benchmark|leaderboard"
     r"|tra cứu|tìm kiếm trên mạng|search web|trên internet"
-    r"|(?:model|mô hình)\s+ai.*mới nhất|phiên bản\s+mới\s+nhất",
+    r"|\b(?:ai|llm|chatbot|mô hình|model)\b.{0,30}\b(?:mạnh nhất|tốt nhất|mới nhất|hàng đầu|đứng đầu|xếp hạng|top|leaderboard|benchmark)\b"
+    r"|phiên bản\s+mới\s+nhất",
+    re.IGNORECASE,
+)
+
+_GLOBAL_TECH_QUERY_RE = re.compile(
+    r"\b(?:ai|llm|gpt|chatgpt|gemini|claude|grok|deepseek|llama|qwen|mistral|nvidia|groq|openrouter"
+    r"|benchmark|leaderboard|lmarena|lmsys|artificial\s*analysis|mô hình|model|mạnh nhất|frontier"
+    r"|api|sdk|python|streamlit|cloudflare|release|changelog)\b",
     re.IGNORECASE,
 )
 
@@ -163,8 +173,16 @@ def rewrite_search_queries(
     if urls and not re.sub(r"https?://\S+", "", q).strip():
         return [q]
 
+    cur_year = datetime.now().year
+    is_global_tech = bool(_GLOBAL_TECH_QUERY_RE.search(q))
+    is_fresh_ai_ranking = is_global_tech and bool(
+        _FRESH_DATA_CUE_RE.search(q)
+        or re.search(r"\b(?:mạnh nhất|tốt nhất|hàng đầu|đứng đầu|xếp hạng|top|leaderboard|benchmark)\b", q, re.IGNORECASE)
+    )
+
     need_llm_rewrite = (
         deep_research
+        or is_fresh_ai_ranking
         or len(q) > 110
         or bool(_FOLLOWUP_RE.search(q))
         or "so sánh" in q.lower()
@@ -181,20 +199,30 @@ def rewrite_search_queries(
             hist_snippets.append(f"{role}: {content}")
     hist_ctx = "\n".join(hist_snippets)
 
-    target_count = 3 if deep_research else 2
+    target_count = 3 if (deep_research or is_fresh_ai_ranking) else 2
     sys_prompt = (
         "Bạn là bộ tối ưu từ khóa tìm kiếm web. "
         "Hãy chuyển câu hỏi của người dùng thành danh sách ngắn các truy vấn tìm kiếm súc tích, "
-        "chính xác để tra Google/Tavily. "
+        f"ưu tiên gắn năm hiện tại ({cur_year}) nếu hỏi về xếp hạng/mới nhất/hiện nay để tra Google/Tavily chính xác. "
         f"Trả về DUY NHẤT một JSON array gồm tối đa {target_count} chuỗi ngắn (không giải thích thêm)."
     )
     user_p = (
         (f"Ngữ cảnh hội thoại gần đây:\n{hist_ctx}\n\n" if hist_ctx else "")
         + f"Câu hỏi hiện tại: {q}\n\n"
-        "Lưu ý: Nếu câu hỏi về kỹ thuật/lập trình/AI quốc tế, có thể kèm 1 truy vấn tiếng Anh và 1 truy vấn tiếng Việt."
+        f"Năm hiện tại là {cur_year}. Nếu câu hỏi về AI/công nghệ/xếp hạng model toàn cầu, hãy tạo ít nhất 1-2 truy vấn tiếng Anh kèm năm {cur_year} (như Artificial Analysis / LMArena leaderboard {cur_year})."
     )
     raw = brain.call_fast_json_or_text(user_p, system_instruction=sys_prompt, temperature=0.1, max_tokens=220)
-    return _parse_query_list(raw, fallback=q, max_queries=target_count)
+    parsed = _parse_query_list(raw, fallback=q, max_queries=target_count)
+    if is_fresh_ai_ranking:
+        yr_str = str(cur_year)
+        if not any(yr_str in x and any(ord(c) < 128 for c in x) for x in parsed):
+            seeded = [
+                f"top strongest frontier AI LLM models leaderboard {cur_year}",
+                f"LMArena Artificial Analysis best AI models {cur_year}",
+                q,
+            ]
+            return seeded[:target_count]
+    return parsed
 
 
 def _pick_distinct_council_models(primary_target: str) -> List[str]:
@@ -276,6 +304,66 @@ def run_reasoning_pipeline(
 
     def _stopped() -> bool:
         return bool(stop_event is not None and stop_event.is_set())
+
+    # Lệnh tạo hình ảnh qua Cloudflare Workers AI (xử lý trực tiếp, không tìm web thừa)
+    if not has_media and image_generator.is_image_generation_request(raw_user_query):
+        yield ("step_start", "image", "Tạo hình ảnh qua Cloudflare Workers AI")
+        img_res = image_generator.generate_image_cloudflare(
+            raw_user_query,
+            user_key=user_key,
+            session_id=session_id,
+        )
+        if _stopped():
+            return
+        if img_res.get("ok"):
+            yield ("image_result", img_res)
+            dim_note = (
+                f"{img_res.get('width', 0)}×{img_res.get('height', 0)} px"
+                if img_res.get("width") and img_res.get("height")
+                else "PNG"
+            )
+            detail_txt = (
+                f"**Model:** `{img_res['model_used']}`\n\n"
+                f"**Kích thước:** {dim_note} · {img_res.get('latency_ms', 0)} ms\n\n"
+                f"**Prompt xử lý:** `{img_res.get('refined_prompt', '')}`"
+            )
+            yield ("step_done", "image", f"Đã tạo ảnh PNG ({dim_note})", detail_txt)
+            lbl = f"Cloudflare ({img_res['model_used']})"
+            yield ("model", lbl)
+            yield (
+                "chunk",
+                f"Đã tạo xong hình ảnh theo mô tả bằng `{img_res['model_used']}` ({dim_note}).\n\n"
+                f"- **Mô tả:** {img_res.get('original_prompt', '')}\n"
+                f"- **Prompt tối ưu:** `{img_res.get('refined_prompt', '')}`",
+            )
+            yield (
+                "meta",
+                {
+                    "model_used": lbl,
+                    "mode": mode,
+                    "task_type": "image_generation",
+                    "queries": [],
+                    "search_used": False,
+                    "self_eval_score": 100,
+                },
+            )
+            return
+        err_msg = str(img_res.get("error") or "Lỗi không xác định.")
+        yield ("step_done", "image", "Không thể tạo hình ảnh", err_msg)
+        yield ("model", "Cloudflare Workers AI")
+        yield ("chunk", f"Không thể tạo hình ảnh lúc này: {err_msg}")
+        yield (
+            "meta",
+            {
+                "model_used": "Cloudflare Workers AI",
+                "mode": mode,
+                "task_type": "image_generation",
+                "queries": [],
+                "search_used": False,
+                "self_eval_score": 100,
+            },
+        )
+        return
 
     include_sources = not brain.user_forbids_links(raw_user_query)
     is_report_like = bool(is_word_mode or _REPORT_REQUEST_RE.search(raw_user_query))
@@ -514,6 +602,12 @@ def run_reasoning_pipeline(
         )
     if not include_sources:
         base_parts.append("Yêu cầu từ người dùng: KHÔNG chèn URL, link hoặc mục 'Nguồn tham khảo' vào câu trả lời.")
+    if will_search and _GLOBAL_TECH_QUERY_RE.search(raw_user_query):
+        cur_yr = datetime.now().year
+        base_parts.append(
+            f"Lưu ý dữ liệu thời sự công nghệ ({cur_yr}): Đối chiếu nguồn mới nhất năm {cur_yr} (như bảng xếp hạng LMArena, Artificial Analysis, tài liệu chính thức OpenAI, Google DeepMind, Anthropic, xAI, DeepSeek). "
+            f"KHÔNG dùng bảng xếp hạng cũ năm 2023–2024 (như GPT-3.5, GPT-4 đời đầu, Gemini 1.0/1.5, Claude 2) làm kết luận 'mạnh nhất hiện nay'; luôn nêu rõ thời điểm/ngày công bố của dữ liệu."
+        )
     base_inst = "\n\n".join(base_parts)
 
     system_prompt = brain.build_system_instruction(

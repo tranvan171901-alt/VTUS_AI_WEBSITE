@@ -10,7 +10,7 @@ Cấu hình tập trung duy nhất cho VTUS AI.
 import os
 from pathlib import Path
 import re
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 try:
     from dotenv import load_dotenv
@@ -102,10 +102,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 SESSIONS_DIR = DATA_DIR / "sessions"
 LOGS_DIR = DATA_DIR / "logs"
+IMAGES_DIR = DATA_DIR / "generated_images"
 SHARED_DB = DATA_DIR / "vtus_shared.db"
 DATA_DIR.mkdir(exist_ok=True)
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
+IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 
 # --- API Keys (đọc từ biến môi trường / Streamlit Secrets) ---
 GROQ_API_KEY = _get_secret("GROQ_API_KEY")
@@ -117,6 +119,59 @@ TAVILY_API_KEY = _get_secret("TAVILY_API_KEY")
 LANGSEARCH_API_KEY = _get_secret("LANGSEARCH_API_KEY")
 SERPAPI_KEY = _get_secret("SERPAPI_KEY")
 SEARCH_API_KEY = TAVILY_API_KEY or LANGSEARCH_API_KEY or SERPAPI_KEY
+
+# --- Cloudflare Workers AI (Tạo hình ảnh) ---
+CLOUDFLARE_IMAGE_MODEL = _get_secret("CLOUDFLARE_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell")
+CLOUDFLARE_IMAGE_FALLBACK_MODELS: Tuple[str, ...] = (
+    "@cf/black-forest-labs/flux-1-schnell",
+    "@cf/bytedance/stable-diffusion-xl-lightning",
+    "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+)
+
+
+def get_cloudflare_image_credentials() -> Tuple[str, str, str]:
+    """Đọc động (token, account_id, custom_worker_url) từ env hoặc st.secrets (không lưu cứng key)."""
+    token = ""
+    for k in (
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_API_KEY",
+        "CLOUDFLARE_KEY",
+        "CF_API_TOKEN",
+        "CF_API_KEY",
+        "CLOUDFLARE_WORKERS_AI_TOKEN",
+    ):
+        v = _get_secret(k)
+        if v:
+            token = v
+            break
+
+    account_id = ""
+    for k in ("CLOUDFLARE_ACCOUNT_ID", "CF_ACCOUNT_ID", "ACCOUNT_ID"):
+        v = _get_secret(k)
+        if v:
+            account_id = v
+            break
+
+    custom_url = ""
+    for k in ("CLOUDFLARE_IMAGE_URL", "CLOUDFLARE_WORKER_URL", "CLOUDFLARE_ENDPOINT"):
+        v = _get_secret(k)
+        if v:
+            custom_url = v
+            break
+
+    # Hỗ trợ trường hợp user gán nhầm nguyên URL endpoint vào CLOUDFLARE_ACCOUNT_ID
+    if account_id.startswith(("http://", "https://")) and not custom_url:
+        custom_url = account_id
+        account_id = ""
+
+    return token, account_id, custom_url
+
+
+def _get_cloudflare_token() -> str:
+    return get_cloudflare_image_credentials()[0]
+
+
+CLOUDFLARE_API_TOKEN = _get_cloudflare_token()
 
 # --- Tên các mô hình AI mặc định ---
 GEMINI_MODEL_1 = _get_secret("GEMINI_MODEL_1", "gemini-2.5-flash")
@@ -187,6 +242,7 @@ ALLOWED_UPLOAD_TYPES = [
 def all_configured_secrets() -> List[str]:
     """Trả về danh sách các secret đã cấu hình (chỉ dùng nội bộ để che log)."""
     vals: List[str] = []
+    cf_tok, _, _ = get_cloudflare_image_credentials()
     for candidate in (
         GROQ_API_KEY,
         NVIDIA_API_KEY,
@@ -194,6 +250,8 @@ def all_configured_secrets() -> List[str]:
         TAVILY_API_KEY,
         LANGSEARCH_API_KEY,
         SERPAPI_KEY,
+        CLOUDFLARE_API_TOKEN,
+        cf_tok,
         *GEMINI_API_KEYS,
     ):
         if candidate and candidate not in vals:

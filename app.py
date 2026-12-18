@@ -18,6 +18,7 @@ from modules import (
     brain,
     config,
     doc_generator,
+    image_generator,
     knowledge_engine,
     learning_engine,
     memory_engine,
@@ -456,6 +457,34 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
     if content:
         st.markdown(_fix_latex_format(content))
 
+    gen_imgs = msg.get("generated_images") or []
+    if isinstance(gen_imgs, list) and gen_imgs:
+        uid_img = msg.get("id") or msg_key or str(abs(hash(content)))
+        for idx_img, img_meta in enumerate(gen_imgs):
+            if not isinstance(img_meta, dict):
+                continue
+            img_bytes = image_generator.load_generated_image_bytes(img_meta)
+            img_fn = str(img_meta.get("filename") or f"vtus_ai_{uid_img}_{idx_img}.png")
+            cap = (
+                f"{img_meta.get('model_used') or 'Cloudflare'} · "
+                f"{img_meta.get('width') or '?'}×{img_meta.get('height') or '?'} px"
+            )
+            if img_bytes:
+                alt_desc = str(img_meta.get("original_prompt") or "Hình ảnh tạo bởi VTUS AI")[:140]
+                st.image(img_bytes, caption=cap, width="content", alt=alt_desc)
+                st.download_button(
+                    label=f"Tải ảnh PNG ({img_fn})",
+                    data=img_bytes,
+                    file_name=img_fn,
+                    mime="image/png",
+                    icon=":material/download:",
+                    key=f"dl_img_{uid_img}_{idx_img}",
+                    type="primary",
+                    on_click="ignore",
+                )
+            else:
+                st.caption(f":material/image_not_supported: Ảnh đã tạo `{img_fn}` (không còn file cục bộ trên máy chủ).")
+
     if msg.get("role") == "assistant" and content.strip() and not _is_error_message(content):
         uid = msg.get("id") or msg_key or str(abs(hash(content)))
         with st.container(horizontal=True, vertical_alignment="center"):
@@ -624,6 +653,8 @@ def _run_assistant_turn(
     model_used_label = ""
     completed_steps: list[dict[str, str]] = []
     turn_meta: dict[str, Any] = {}
+    generated_images_meta: list[dict[str, Any]] = []
+    generated_images_bytes: dict[str, bytes] = {}
 
     with st.chat_message("assistant"):
         note_ph = st.empty()
@@ -669,6 +700,14 @@ def _run_assistant_turn(
                         note_ph.caption(f":material/public: {web_note_text}")
                 elif kind == "sources":
                     collected_sources = list(ev[1] or [])
+                elif kind == "image_result":
+                    img_payload = ev[1] if isinstance(ev[1], dict) else {}
+                    img_meta = img_payload.get("meta") if isinstance(img_payload.get("meta"), dict) else None
+                    if img_meta:
+                        generated_images_meta.append(img_meta)
+                        raw_b = img_payload.get("image_bytes")
+                        if isinstance(raw_b, (bytes, bytearray)) and img_meta.get("image_id"):
+                            generated_images_bytes[str(img_meta["image_id"])] = bytes(raw_b)
                 elif kind == "model":
                     model_used_label = str(ev[1] or "")
                 elif kind == "thought":
@@ -747,6 +786,22 @@ def _run_assistant_turn(
                     text += "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(links_md)
             reply = text
             body_ph.markdown(_fix_latex_format(reply))
+            for idx_g, gm in enumerate(generated_images_meta):
+                gid = str(gm.get("image_id") or idx_g)
+                gb = generated_images_bytes.get(gid) or image_generator.load_generated_image_bytes(gm)
+                if gb:
+                    alt_desc = str(gm.get("original_prompt") or "Hình ảnh tạo bởi VTUS AI")[:140]
+                    st.image(gb, caption=f"{gm.get('model_used') or 'Cloudflare'}", width="content", alt=alt_desc)
+                    st.download_button(
+                        label="Tải ảnh PNG",
+                        data=gb,
+                        file_name=str(gm.get("filename") or f"vtus_ai_{gid}.png"),
+                        mime="image/png",
+                        icon=":material/download:",
+                        key=f"dl_live_img_{gid}_{idx_g}",
+                        type="primary",
+                        on_click="ignore",
+                    )
             if worker_error is not None:
                 safe_err = redact_secrets(str(worker_error), config.all_configured_secrets())
                 note = f"Phản hồi bị ngắt giữa chừng: {safe_err}"
@@ -776,6 +831,8 @@ def _run_assistant_turn(
             record["steps"] = completed_steps
         if thought_text.strip():
             record["thought"] = thought_text.strip()[:6000]
+        if generated_images_meta:
+            record["generated_images"] = generated_images_meta
         if is_word_request:
             doc_title, doc_body = extract_word_title_and_body(reply)
             record["is_word"] = True

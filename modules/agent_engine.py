@@ -27,6 +27,7 @@ import uuid
 
 from modules import (
     doc_generator,
+    image_generator,
     knowledge_engine,
     memory_engine,
     shared_store,
@@ -379,6 +380,10 @@ def _tool_export_document(
     }
 
 
+def _tool_generate_image(prompt: str, user_key: str = "default", session_id: str = "") -> Dict[str, Any]:
+    return image_generator.generate_image_cloudflare(prompt, user_key=user_key, session_id=session_id)
+
+
 def _tool_external_action_placeholder(action: str, detail: str = "") -> Dict[str, Any]:
     return {
         "ok": True,
@@ -453,6 +458,14 @@ def build_default_registry() -> ToolRegistry:
             description="Tạo file Word (.docx), Excel (.xlsx) hoặc PDF (.pdf) thực tế.",
             handler=_tool_export_document,
             category="document",
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="generate_image",
+            description="Tạo hình ảnh PNG thực tế từ mô tả bằng Cloudflare Workers AI.",
+            handler=_tool_generate_image,
+            category="media",
         )
     )
     reg.register(

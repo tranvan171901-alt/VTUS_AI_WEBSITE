@@ -353,6 +353,7 @@ _WEB_RE = re.compile(
     r"hôm nay|hiện (?:nay|tại|giờ)|mới nhất|gần đây|tin tức|tỷ giá|tỉ giá|giá bao nhiêu"
     r"|giá vàng|giá xăng|giá bitcoin|giá cổ phiếu|thời tiết|tuần này|tháng này"
     r"|cập nhật|thông tư|nghị định|phiên bản mới|ra mắt|bảng xếp hạng|lịch thi đấu"
+    r"|\b(?:ai|llm|chatbot|mô hình|model)\b.{0,30}\b(?:mạnh nhất|tốt nhất|hàng đầu|đứng đầu|xếp hạng|top|leaderboard|benchmark)\b"
     r"|latest|today|news|current price|release notes|https?://",
     re.IGNORECASE,
 )
@@ -1089,6 +1090,23 @@ def get_provider_status() -> List[Dict[str, Any]]:
         "configured": True,
         "cooldown_s": 0,
         "models": " + ".join(search_sources),
+    })
+    cf_tok, cf_acc, cf_url = config.get_cloudflare_image_credentials()
+    cf_ready = bool(cf_tok and (cf_acc or cf_url))
+    items.append({
+        "name": "Cloudflare Images",
+        "provider": "cloudflare",
+        "configured": bool(cf_tok),
+        "cooldown_s": 0,
+        "models": (
+            config.CLOUDFLARE_IMAGE_MODEL
+            if cf_ready
+            else (
+                "Đã có token · thiếu CLOUDFLARE_ACCOUNT_ID (sẽ thử tự tra cứu)"
+                if cf_tok
+                else "Chưa gắn CLOUDFLARE_API_TOKEN"
+            )
+        ),
     })
     return items
 

@@ -68,6 +68,16 @@ _CREDIBLE_DOMAIN_HINTS = (
     "cafef.vn", "vneconomy.vn", "wikipedia.org", "github.com",
     "docs.python.org", "docs.streamlit.io", "arxiv.org",
     "reuters.com", "bbc.com",
+    "lmarena.ai", "lmsys.org", "artificialanalysis.ai",
+    "openai.com", "anthropic.com", "deepmind.google", "ai.google.dev",
+    "x.ai", "groq.com", "huggingface.co", "deepseek.com", "developers.cloudflare.com",
+)
+
+_GLOBAL_TECH_QUERY_RE = re.compile(
+    r"\b(?:ai|llm|gpt|chatgpt|gemini|claude|grok|deepseek|llama|qwen|mistral|nvidia|groq|openrouter"
+    r"|benchmark|leaderboard|lmarena|lmsys|artificial\s*analysis|mô hình|model|mạnh nhất|frontier"
+    r"|api|sdk|python|streamlit|cloudflare|flux|stable\s*diffusion|release|changelog)\b",
+    re.IGNORECASE,
 )
 
 # ======================================================================
@@ -117,6 +127,10 @@ def detect_time_range(query: str) -> str | None:
             if re.search(pat, q, re.IGNORECASE):
                 return label
     if _TIME_INTENT_STRONG.search(q):
+        # Với câu hỏi xếp hạng công nghệ/AI ("AI mạnh nhất hiện nay", "model mới nhất"),
+        # mở rộng khung 30 ngày ('month') để không bỏ sót bảng xếp hạng & phát hành lớn trong tháng.
+        if _GLOBAL_TECH_QUERY_RE.search(q):
+            return "month"
         return "week"
     return None
 
@@ -452,7 +466,8 @@ def _tavily_search(
 
     try:
         data: dict[str, Any] = {}
-        if prefer_vn_domains and is_vietnamese_query(query):
+        is_global_tech = bool(_GLOBAL_TECH_QUERY_RE.search(query))
+        if prefer_vn_domains and is_vietnamese_query(query) and not is_global_tech:
             data = _call({**base, "include_domains": _VN_TRUSTED_DOMAINS})
         if not (data.get("results") or []):
             data = _call({**base, "exclude_domains": _EXCLUDED_SOCIAL_DOMAINS})
@@ -711,7 +726,21 @@ def _score_result(
             else:
                 score -= 1.5
     elif time_range:
-        score -= 0.6
+        score -= 1.2
+
+    cur_year = datetime.now(timezone.utc).year
+    cur_y_str = str(cur_year)
+    prev_y_str = str(cur_year - 1)
+    combined_txt = f"{title} {body[:600]}"
+    if time_range or _TIME_INTENT_STRONG.search(query):
+        if cur_y_str in combined_txt:
+            score += 2.4
+        elif prev_y_str in combined_txt:
+            score += 0.6
+        # Phạt mạnh kết quả nhắc năm cũ (2021-2024) khi đang hỏi "hiện nay" / "mới nhất"
+        stale_years = [str(y) for y in range(2020, cur_year - 1) if str(y) in combined_txt]
+        if stale_years and cur_y_str not in combined_txt:
+            score -= 2.5 * len(stale_years)
 
     if len(body) > 150:
         score += 0.5
