@@ -461,6 +461,10 @@ def run_reasoning_pipeline(
         else:
             err = str(res.get("error") or "Không có kết quả").strip()
             web_note = f"Tra cứu web chưa có kết quả ({err})"
+            tool_context_parts.append(
+                f"[Trạng thái Web Search]: Đã thử tìm kiếm trực tuyến với truy vấn ({', '.join(queries_used) or raw_user_query}) "
+                f"nhưng chưa thu được nguồn đạt độ tin cậy ({err}). Không bịa đặt số liệu mới và không nói hệ thống thiếu kết nối Internet."
+            )
             yield ("step_done", "search", "Tra cứu web không có kết quả", err)
 
         if web_note:
@@ -519,6 +523,7 @@ def run_reasoning_pipeline(
         persona_instruction=eff_persona,
         reasoning_mode=mode,
         doc_context=eff_doc_ctx,
+        search_mode=s_mode,
     )
 
     history_slice = eff_history
@@ -581,6 +586,7 @@ def run_reasoning_pipeline(
                     f"{word_extra}"
                 )
                 used_synth = selected_model
+                synth_chunks: List[str] = []
                 for kind, payload in brain.stream_reply_events(
                     prompt=synth_prompt,
                     history=None,
@@ -601,8 +607,17 @@ def run_reasoning_pipeline(
                     elif kind == "thought":
                         yield ("thought", payload)
                     elif kind == "text":
+                        synth_chunks.append(str(payload))
                         yield ("chunk", payload)
 
+                synth_eval = brain_engine.self_evaluate_response(
+                    "".join(synth_chunks).strip(),
+                    intent,
+                    raw_query=raw_user_query,
+                    has_search_sources=bool(search_sources),
+                    forbids_links=not include_sources,
+                    memory_context=eff_memory,
+                )
                 labels = " + ".join(brain.format_target_label(m) for m in drafts)
                 yield ("step_done", "synth", "Đã tổng hợp kết quả Hội đồng AI", f"Tổng hợp bởi {brain.format_target_label(used_synth)}")
                 yield (
@@ -613,12 +628,20 @@ def run_reasoning_pipeline(
                         "task_type": intent.task_type,
                         "queries": queries_used,
                         "search_used": will_search,
-                        "self_eval_score": 95,
+                        "self_eval_score": synth_eval.score,
                     },
                 )
                 return
             elif len(drafts) == 1:
                 only_m, only_txt = next(iter(drafts.items()))
+                only_eval = brain_engine.self_evaluate_response(
+                    only_txt,
+                    intent,
+                    raw_query=raw_user_query,
+                    has_search_sources=bool(search_sources),
+                    forbids_links=not include_sources,
+                    memory_context=eff_memory,
+                )
                 yield ("step_done", "council", "1 thành viên hội đồng phản hồi", brain.format_target_label(only_m))
                 yield ("chunk", only_txt)
                 yield (
@@ -629,7 +652,7 @@ def run_reasoning_pipeline(
                         "task_type": intent.task_type,
                         "queries": queries_used,
                         "search_used": will_search,
-                        "self_eval_score": 90,
+                        "self_eval_score": only_eval.score,
                     },
                 )
                 return
@@ -675,6 +698,7 @@ def run_reasoning_pipeline(
                 )
             )
             used_verifier = verifier
+            verify_chunks: List[str] = []
             for kind, payload in brain.stream_reply_events(
                 prompt=verify_prompt,
                 history=None,
@@ -695,8 +719,17 @@ def run_reasoning_pipeline(
                 elif kind == "thought":
                     yield ("thought", payload)
                 elif kind == "text":
+                    verify_chunks.append(str(payload))
                     yield ("chunk", payload)
 
+            verify_eval = brain_engine.self_evaluate_response(
+                "".join(verify_chunks).strip(),
+                intent,
+                raw_query=raw_user_query,
+                has_search_sources=bool(search_sources),
+                forbids_links=not include_sources,
+                memory_context=eff_memory,
+            )
             yield ("step_done", "verify", "Đã kiểm chứng & hoàn thiện", f"Kiểm chứng bởi {brain.format_target_label(used_verifier)}")
             yield (
                 "meta",
@@ -706,7 +739,7 @@ def run_reasoning_pipeline(
                     "task_type": intent.task_type,
                     "queries": queries_used,
                     "search_used": will_search,
-                    "self_eval_score": 95,
+                    "self_eval_score": verify_eval.score,
                 },
             )
             return

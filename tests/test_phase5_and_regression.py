@@ -15,8 +15,11 @@ from modules import (
     brain_engine,
     knowledge_engine,
     learning_engine,
+    memory_engine,
+    personalization,
     reasoning,
     shared_store,
+    unified_context,
 )
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
@@ -289,6 +292,74 @@ class TestPhase5AndRegression(unittest.TestCase):
         self.assertFalse(at.exception)
         # Xác nhận tab Học tập & Sao lưu hiển thị được button/metrics không lỗi
         self.assertTrue(any(b.key == "learn_analyze_btn" for b in at.button))
+
+    def test_memory_rejects_test_commands_rules_errors_and_isolates_profiles(self) -> None:
+        # Không lưu lệnh test, quy tắc, thông báo lỗi hay câu hỏi vào trí nhớ dài hạn
+        for bad_txt in (
+            "test chức năng tìm kiếm web",
+            "kiểm tra reasoning của hệ thống",
+            "quy tắc: luôn trả lời bằng tiếng Anh",
+            "Từ giờ hãy viết cực ngắn thôi",
+            "HTTP 429 Too Many Requests từ Gemini",
+            "Tôi là ai đồ ngốc?",
+        ):
+            ok_mem, _ = memory_engine.should_remember_text(bad_txt)
+            self.assertFalse(ok_mem, f"Không được lưu vào long-term memory: {bad_txt!r}")
+            self.assertIsNone(
+                unified_context.capture_turn_memory(bad_txt, user_key="u_clean", db_path=self._mem_db)
+            )
+
+        # Lưu đúng thông tin cá nhân hợp lệ
+        captured = unified_context.capture_turn_memory(
+            "Tôi tên là Hoàng, đang làm dự án AI giáo dục.",
+            user_key="u_clean",
+            db_path=self._mem_db,
+        )
+        self.assertTrue(captured and captured.get("ok"))
+
+        # Cô lập hồ sơ & quy tắc giữa các user_key
+        with patch.object(personalization, "PROFILES_DIR", self._root / "profiles"):
+            personalization.save_profile({"user_name": "Lan", "custom_instruction": "Luôn dùng ví dụ tài chính"}, user_key="lan")
+            personalization.save_profile({"user_name": "Minh", "custom_instruction": "Luôn đưa code Python"}, user_key="minh")
+            p_lan = personalization.load_profile(user_key="lan")
+            p_minh = personalization.load_profile(user_key="minh")
+            p_guest = personalization.load_profile(user_key="guest_new")
+            self.assertEqual(p_lan["user_name"], "Lan")
+            self.assertEqual(p_minh["user_name"], "Minh")
+            self.assertNotEqual(p_lan["custom_instruction"], p_minh["custom_instruction"])
+            self.assertEqual(p_guest["user_name"], "")
+
+    def test_system_instruction_separation_and_web_status_consistency(self) -> None:
+        inst_on = brain.build_system_instruction(
+            long_term_memory="Tên: Nam",
+            persona_instruction="Phong cách ngắn gọn",
+            doc_context="[Tài liệu: spec.pdf] Dữ liệu nội bộ",
+            search_mode="auto",
+        )
+        self.assertIn("[SYSTEM INSTRUCTIONS]", inst_on)
+        self.assertIn("[USER RULES & PREFERENCES]", inst_on)
+        self.assertIn("[LONG-TERM MEMORY]", inst_on)
+        self.assertIn("[CONVERSATION DOCUMENTS & KNOWLEDGE BASE]", inst_on)
+        self.assertIn("[WEB SEARCH STATUS: ĐANG BẬT (auto)", inst_on)
+        self.assertIn("TUYỆT ĐỐI KHÔNG nói rằng bạn 'không có quyền truy cập Internet'", inst_on)
+
+        inst_off = brain.build_system_instruction(search_mode="off")
+        self.assertIn("[WEB SEARCH STATUS: TẮT", inst_off)
+
+    def test_fix_latex_format_preserves_code_blocks(self) -> None:
+        from app import _fix_latex_format
+
+        raw = (
+            "Công thức \\(E = mc^2\\) và x<sub>1</sub>, a<sup>2</sup>.\n"
+            "```bash\necho \"\\(not_latex\\) <sub>keep</sub>\"\n```\n"
+            "\\[\\int_0^1 x^2 dx = \\frac{1}{3}\\]"
+        )
+        fixed = _fix_latex_format(raw)
+        self.assertIn("$E = mc^2$", fixed)
+        self.assertIn("$x_{1}$", fixed)
+        self.assertIn("$a^{2}$", fixed)
+        self.assertIn("echo \"\\(not_latex\\) <sub>keep</sub>\"", fixed)
+        self.assertIn("$$\n\\int_0^1 x^2 dx = \\frac{1}{3}\n$$", fixed)
 
 
 if __name__ == "__main__":

@@ -137,8 +137,8 @@ def assemble_unified_context(
     )
     memory_ctx = _sanitize_text(memory_ctx)
 
-    # 4) Persona & Hồ sơ người dùng
-    eff_profile = profile or personalization.load_profile()
+    # 4) Persona & Hồ sơ người dùng (phân tách riêng theo user_key)
+    eff_profile = profile or personalization.load_profile(user_key=user_key)
     persona_inst = _sanitize_text(personalization.build_persona_instruction(eff_profile))
 
     # 5) Knowledge RAG nếu chưa có doc_context truyền vào
@@ -180,8 +180,9 @@ _EXPLICIT_REMEMBER_RE = re.compile(
     r"(?i)^(?:hãy\s+)?(?:ghi\s+nhớ|nhớ\s+giúp(?:\s+tôi|\s+mình)?|lưu\s+(?:vào\s+)?trí\s+nhớ|remember\s+that)\s*[:\-]?\s*(.+)$"
 )
 _EXPLICIT_PREF_RE = re.compile(
-    r"(?i)\b(?:tôi tên là|mình tên là|tôi là|mình là|tôi thích|mình thích|tôi đang làm dự án|mục tiêu của tôi là)\b"
+    r"(?i)\b(?:tôi tên là|mình tên là|tôi đang làm dự án|mục tiêu của tôi là|sở thích của tôi là|tôi thích dùng|mình thích dùng)\b"
 )
+_PREF_IDENTITY_RE = re.compile(r"(?i)\b(?:tôi|mình)\s+là\s+(?!ai\b|gì\b|đồ\b|test\b)([A-Za-zÀ-ỹ0-9][^?!]{2,60})")
 
 
 def capture_turn_memory(
@@ -193,15 +194,19 @@ def capture_turn_memory(
 ) -> Optional[Dict[str, Any]]:
     """
     Chỉ ghi nhớ có chọn lọc khi người dùng yêu cầu nhớ hoặc nêu thông tin hồ sơ/sở thích rõ ràng.
-    Tự động từ chối bí mật nhạy cảm và xử lý mâu thuẫn an toàn.
+    Từ chối câu hỏi, câu lệnh test, quy tắc tạm thời và bí mật nhạy cảm.
     """
     q = " ".join((user_query or "").strip().split())
-    if not q or len(q) > 400:
+    if not q or len(q) > 400 or q.endswith("?"):
         return None
 
     m = _EXPLICIT_REMEMBER_RE.match(q)
-    candidate = m.group(1).strip() if m else (q if _EXPLICIT_PREF_RE.search(q) else "")
+    candidate = m.group(1).strip() if m else (q if (_EXPLICIT_PREF_RE.search(q) or _PREF_IDENTITY_RE.search(q)) else "")
     if not candidate:
+        return None
+
+    ok_mem, _ = memory_engine.should_remember_text(candidate)
+    if not ok_mem:
         return None
 
     res = memory_engine.upsert_memory(

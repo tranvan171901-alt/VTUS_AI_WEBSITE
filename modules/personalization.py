@@ -9,6 +9,18 @@ from typing import Any, Dict, List
 from modules import storage
 
 PROFILE_FILE = Path(__file__).resolve().parent.parent / "data" / "profile.json"
+PROFILES_DIR = Path(__file__).resolve().parent.parent / "data" / "profiles"
+
+
+def _profile_path_for(user_key: str | None = None) -> Path:
+    safe = storage._sanitize_user_key(user_key)
+    if safe == "default":
+        return PROFILE_FILE
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    target = (PROFILES_DIR / f"{safe}.json").resolve()
+    if target.parent != PROFILES_DIR.resolve():
+        return PROFILE_FILE
+    return target
 
 PERSONA_PRESETS: Dict[str, Dict[str, str]] = {
     "personal": {
@@ -53,9 +65,12 @@ DEFAULT_PROFILE: Dict[str, str] = {
 }
 
 
-def load_profile() -> Dict[str, str]:
-    raw = storage._read_json_safe(PROFILE_FILE, {})
+def load_profile(user_key: str | None = None) -> Dict[str, str]:
+    path = _profile_path_for(user_key)
+    raw = storage._read_json_safe(path, {})
     profile = dict(DEFAULT_PROFILE)
+    if storage._sanitize_user_key(user_key) != "default" and not path.exists():
+        profile["user_name"] = ""
     if isinstance(raw, dict):
         for k in DEFAULT_PROFILE:
             if k in raw and isinstance(raw[k], str):
@@ -65,14 +80,16 @@ def load_profile() -> Dict[str, str]:
     return profile
 
 
-def save_profile(profile: Dict[str, str]) -> Dict[str, str]:
+def save_profile(profile: Dict[str, str], user_key: str | None = None) -> Dict[str, str]:
     clean = dict(DEFAULT_PROFILE)
+    if storage._sanitize_user_key(user_key) != "default":
+        clean["user_name"] = ""
     for k in DEFAULT_PROFILE:
         if k in profile and isinstance(profile[k], str):
             clean[k] = profile[k].strip()
     if clean["persona"] not in PERSONA_PRESETS:
         clean["persona"] = "personal"
-    storage._atomic_write_json(PROFILE_FILE, clean)
+    storage._atomic_write_json(_profile_path_for(user_key), clean)
     return clean
 
 

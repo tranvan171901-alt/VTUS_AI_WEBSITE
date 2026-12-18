@@ -284,27 +284,31 @@ def build_system_instruction(
     persona_instruction: str = "",
     reasoning_mode: str = "balanced",
     doc_context: str = "",
+    search_mode: str = "auto",
 ) -> str:
+    s_mode = (search_mode or "auto").strip().lower()
     parts: List[str] = [
-        "Bạn là VTUS AI — một trợ lý AI thông minh, trung thực, giao tiếp tự nhiên và giải quyết vấn đề thực tế."
+        "[SYSTEM INSTRUCTIONS]\n"
+        "Bạn là VTUS AI — một trợ lý AI đa mô hình thông minh, trung thực, giao tiếp tự nhiên và giải quyết vấn đề thực tế."
     ]
     if base_instruction.strip():
-        parts.append(base_instruction.strip())
+        parts.append(f"[TASK CONTEXT & EXECUTION RULES]\n{base_instruction.strip()}")
     if persona_instruction.strip():
-        parts.append(f"Vai trò & phong cách ưu tiên:\n{persona_instruction.strip()}")
+        parts.append(f"[USER RULES & PREFERENCES]\n{persona_instruction.strip()}")
     if long_term_memory and long_term_memory.strip():
         parts.append(
-            "Hồ sơ & trí nhớ dài hạn của người dùng (luôn ưu tiên tuân thủ):\n"
+            "[LONG-TERM MEMORY]\n"
             f"{long_term_memory.strip()}"
         )
     if doc_context and doc_context.strip():
         parts.append(
-            "Ngữ cảnh trích xuất từ tài liệu trong phiên trò chuyện:\n"
+            "[CONVERSATION DOCUMENTS & KNOWLEDGE BASE]\n"
             f"{doc_context.strip()}\n"
             "Nguyên tắc tài liệu: Chỉ khẳng định thông tin có thật trong tài liệu; nếu thiếu dữ liệu, nói rõ phần nào không có."
         )
     if search_context and search_context.strip():
         parts.append(
+            f"[WEB SEARCH STATUS: ĐANG BẬT ({s_mode}) · ĐÃ TRUY XUẤT]\n"
             f"{_SEARCH_HEADER}\n"
             f"{search_context.strip()}\n"
             "Nguyên tắc tra cứu & trung thực dữ liệu:\n"
@@ -313,10 +317,19 @@ def build_system_instruction(
             "- Tuyệt đối KHÔNG tự bịa URL, giá API, tên model, phiên bản hoặc sự kiện không có trong nguồn."
         )
     else:
-        parts.append(
-            "Nguyên tắc trung thực dữ liệu: Không bịa đặt giá API, tên model mới, phiên bản phần mềm hoặc số liệu thời sự. "
-            "Với thông tin thay đổi theo thời gian nhưng chưa được tra cứu Internet, hãy nói rõ giới hạn thay vì đoán hoặc lấy dữ liệu cũ làm hiện tại."
-        )
+        if s_mode == "off":
+            parts.append(
+                "[WEB SEARCH STATUS: TẮT (theo lựa chọn của người dùng)]\n"
+                "Nguyên tắc trung thực dữ liệu: Không bịa đặt giá API, tên model mới, phiên bản phần mềm hoặc số liệu thời sự. "
+                "Nếu cần dữ liệu trực tuyến mới nhất, hãy nhắc người dùng bật chế độ Tìm kiếm Internet."
+            )
+        else:
+            parts.append(
+                f"[WEB SEARCH STATUS: ĐANG BẬT ({s_mode}) — Công cụ tìm kiếm Internet của VTUS AI đang hoạt động]\n"
+                "TUYỆT ĐỐI KHÔNG nói rằng bạn 'không có quyền truy cập Internet' hay 'không kết nối được mạng'. "
+                "Lượt hỏi này chưa cần chạy truy vấn tìm kiếm hoặc chưa thu được kết quả xác thực; "
+                "vì vậy KHÔNG được tự bịa đặt giá API, tên model mới hay số liệu thời gian thực chưa xác minh—hãy nêu rõ giới hạn dữ liệu và đề xuất bật 'Luôn tìm' nếu người dùng muốn tra cứu web ngay."
+            )
     if reasoning_mode == "deep":
         parts.append(
             "Chế độ Suy luận sâu: Phân tích bản chất vấn đề, tách các khía cạnh/ràng buộc, "
@@ -1401,6 +1414,8 @@ def generate_reply_with_meta(
     media_parts: List[Dict[str, Any]] | None = None,
     reasoning_effort: str = "medium",
     max_tokens: int | None = None,
+    allow_auto_web: bool = False,
+    include_sources: bool = False,
 ) -> Tuple[str, str]:
     chunks: List[str] = []
     used_model = model_name
@@ -1413,6 +1428,8 @@ def generate_reply_with_meta(
         media_parts=media_parts,
         reasoning_effort=reasoning_effort,
         max_tokens=max_tokens,
+        allow_auto_web=allow_auto_web,
+        include_sources=include_sources,
     ):
         if kind == "model":
             used_model = str(payload)

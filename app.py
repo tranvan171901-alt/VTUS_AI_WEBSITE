@@ -54,6 +54,39 @@ st.set_page_config(
     layout="wide",
 )
 
+st.html(
+    """
+    <style>
+    .stChatMessage .stMarkdown {
+        overflow-wrap: anywhere;
+    }
+    .stChatMessage .stMarkdown table {
+        display: block;
+        width: max-content;
+        max-width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        border-collapse: collapse;
+    }
+    .stChatMessage .stMarkdown pre,
+    .stChatMessage .katex-display {
+        max-width: 100%;
+        overflow-x: auto;
+        overflow-y: hidden;
+        -webkit-overflow-scrolling: touch;
+    }
+    @media (max-width: 640px) {
+        .stChatMessage .stMarkdown th,
+        .stChatMessage .stMarkdown td {
+            white-space: nowrap;
+            font-size: 0.88rem;
+            padding: 0.35rem 0.5rem;
+        }
+    }
+    </style>
+    """
+)
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 SESSIONS_DIR = DATA_DIR / "sessions"
@@ -192,6 +225,10 @@ _GREEK_TO_LATEX = {
 _HTML_SUB_MATH_RE = re.compile(
     r"(?<![A-Za-zÀ-ỹ0-9_])([α-ωΑ-ΩA-Za-z])\s*<sub>\s*([A-Za-z0-9+\-_=,]+)\s*</sub>"
 )
+_HTML_SUP_MATH_RE = re.compile(
+    r"(?<![A-Za-zÀ-ỹ0-9_])([α-ωΑ-ΩA-Za-z0-9)])\s*<sup>\s*([A-Za-z0-9+\-_=,]+)\s*</sup>"
+)
+_FENCED_CODE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
 
 
 def _replace_html_sub(match: re.Match[str]) -> str:
@@ -201,21 +238,35 @@ def _replace_html_sub(match: re.Match[str]) -> str:
     return f"${latex_base}_{{{sub}}}$"
 
 
+def _replace_html_sup(match: re.Match[str]) -> str:
+    base = match.group(1)
+    sup = match.group(2).strip()
+    latex_base = _GREEK_TO_LATEX.get(base, base)
+    return f"${latex_base}^{{{sup}}}$"
+
+
+def _fix_latex_prose(segment: str) -> str:
+    segment = _HTML_SUB_MATH_RE.sub(_replace_html_sub, segment)
+    segment = _HTML_SUP_MATH_RE.sub(_replace_html_sup, segment)
+    segment = re.sub(r"\\\[\s*(.*?)\s*\\\]", r"\n$$\n\1\n$$\n", segment, flags=re.DOTALL)
+    segment = re.sub(r"\\\(\s*(.*?)\s*\\\)", r"$\1$", segment, flags=re.DOTALL)
+    segment = re.sub(r"(?m)^\s*undefined\s*$", "", segment)
+    return segment
+
+
 def _fix_latex_format(text: str) -> str:
     if not text:
         return text
 
-    # Chuyển ký hiệu toán học dùng thẻ <sub> (ví dụ ε<sub>b</sub>, δ<sub>b</sub>) sang LaTeX
-    text = _HTML_SUB_MATH_RE.sub(_replace_html_sub, text)
+    parts = _FENCED_CODE_SPLIT_RE.split(text)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+        else:
+            out.append(_fix_latex_prose(part))
 
-    # Đổi \[ ... \] thành $$ ... $$ và \( ... \) thành $ ... $
-    text = re.sub(r"\\\[\s*(.*?)\s*\\\]", r"\n$$\n\1\n$$\n", text, flags=re.DOTALL)
-    text = re.sub(r"\\\(\s*(.*?)\s*\\\)", r"$\1$", text, flags=re.DOTALL)
-
-    # Xóa dòng 'undefined' thừa nếu có
-    text = re.sub(r"(?m)^\s*undefined\s*$", "", text)
-
-    cleaned = re.sub(r"\n{3,}", "\n\n", text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(out))
     return cleaned.strip()
 
 
@@ -361,16 +412,16 @@ def _render_thinking_replay(msg: dict) -> None:
         return
     elapsed = msg.get("elapsed")
     sec_label = f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "xong"
-    with st.status(f"Đã suy luận trong {sec_label}", type="compact", state="complete"):
+    with st.status(f"Đã suy luận trong {sec_label}", type="compact", state="complete", expanded=False):
         for step in steps:
             if not isinstance(step, dict):
                 continue
-            with st.status(step.get("label") or "Bước xử lý", type="step", state="complete"):
+            with st.status(step.get("label") or "Bước xử lý", type="step", state="complete", expanded=False):
                 detail = (step.get("detail") or "").strip()
                 if detail:
                     st.markdown(_fix_latex_format(detail))
         if thought:
-            with st.status("Quá trình tư duy của mô hình", type="step", state="complete"):
+            with st.status("Quá trình tư duy của mô hình", type="step", state="complete", expanded=False):
                 st.markdown(_fix_latex_format(thought[:4000]) + ("\n\n...(đã rút gọn)" if len(thought) > 4000 else ""))
 
 
@@ -511,14 +562,14 @@ def _run_assistant_turn(
     reasoning_mode = str(st.session_state.get("reasoning_mode", "balanced"))
     search_mode = str(st.session_state.get("search_mode", "auto"))
     cross_verify = bool(st.session_state.get("cross_verify", False))
-    profile = st.session_state.get("user_profile") or personalization.load_profile()
+    user_key = _current_user_key()
+    profile = st.session_state.get("user_profile") or personalization.load_profile(user_key=user_key)
     persona_inst = personalization.build_persona_instruction(profile)
 
     active_word_md = (st.session_state.get("word_doc_markdown") or "").strip()
     is_word_edit = wants_word_edit(raw_user_query, has_active_doc=bool(active_word_md))
     is_word_request = wants_word_file(raw_user_query) or is_word_edit
     wants_pdf_export = bool(re.search(r"\b(?:xuất|tạo|làm)\s+(?:file\s+)?pdf\b", raw_user_query, re.IGNORECASE))
-    user_key = _current_user_key()
     session_id = str(session.get("id") or "")
     session_title = str(session.get("title") or "")
     active_word_title = str(st.session_state.get("word_doc_title") or "")
@@ -576,7 +627,7 @@ def _run_assistant_turn(
 
     with st.chat_message("assistant"):
         note_ph = st.empty()
-        thinking_status = st.status(":shimmer[VTUS AI đang phân tích...]", type="compact", expanded=True)
+        thinking_status = st.status(":shimmer[VTUS AI đang phân tích...]", type="compact", expanded=False)
         step_widgets: dict[str, Any] = {}
         thought_step = None
         thought_ph = None
@@ -601,13 +652,13 @@ def _run_assistant_turn(
                 if kind == "step_start":
                     _, step_id, step_label = ev
                     step_widgets[step_id] = thinking_status.status(
-                        f":shimmer[{step_label}]", type="step", expanded=True
+                        f":shimmer[{step_label}]", type="step", expanded=False
                     )
                 elif kind == "step_done":
                     _, step_id, step_label, step_detail = ev
                     sw = step_widgets.get(step_id)
                     if sw is None:
-                        sw = thinking_status.status(step_label, type="step")
+                        sw = thinking_status.status(step_label, type="step", expanded=False)
                     if step_detail:
                         sw.markdown(_fix_latex_format(step_detail))
                     sw.update(label=step_label, state="complete", expanded=False)
@@ -624,7 +675,7 @@ def _run_assistant_turn(
                     thought_text += str(ev[1] or "")
                     if thought_step is None:
                         thought_step = thinking_status.status(
-                            ":shimmer[Quá trình tư duy của mô hình]", type="step", expanded=True
+                            ":shimmer[Quá trình tư duy của mô hình]", type="step", expanded=False
                         )
                         thought_ph = thought_step.empty()
                     now = time.monotonic()
@@ -779,7 +830,7 @@ def _init_session_state() -> None:
         st.session_state._mem_legacy_synced = True
 
     if "user_profile" not in st.session_state:
-        st.session_state.user_profile = personalization.load_profile()
+        st.session_state.user_profile = personalization.load_profile(user_key=u_key)
 
     st.session_state.setdefault("pending_prompt", None)
     st.session_state.setdefault("visible_suggestions", _pick_suggestions(4))
@@ -1442,12 +1493,27 @@ with st.sidebar:
         st.session_state.search_mode = picked_s
 
     with st.expander("Cá nhân hóa & Trí nhớ", icon=":material/psychology:", expanded=False):
-        ws_user = st.text_input(
-            "Mã người dùng (phân tách dữ liệu)",
-            value=_current_user_key(),
-            key="ws_user_key_in",
-            help="Mỗi mã người dùng có lịch sử, trí nhớ và kho tài liệu RAG riêng biệt.",
-        )
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            ws_user = st.text_input(
+                "Mã người dùng (phân tách dữ liệu)",
+                value=_current_user_key(),
+                key="ws_user_key_in",
+                help="Mỗi mã người dùng có lịch sử, hồ sơ, trí nhớ và kho tài liệu RAG riêng biệt.",
+            )
+            if st.button("Chuyển", key="switch_user_key_btn", icon=":material/switch_account:"):
+                new_ukey = storage._sanitize_user_key(ws_user)
+                if new_ukey != _current_user_key():
+                    st.session_state.active_user_key = new_ukey
+                    st.session_state.user_profile = personalization.load_profile(user_key=new_ukey)
+                    st.session_state.long_term_memory = str(storage.load_memory(user_key=new_ukey) or "").strip()
+                    loaded = shared_store.list_sessions(user_key=new_ukey)
+                    st.session_state.sessions, st.session_state.active_session_id = _ensure_startup_empty_session(loaded)
+                    st.session_state._mem_legacy_synced = False
+                    st.session_state.pending_mem_conflict = None
+                    for _wk in ("prof_name", "prof_persona", "prof_style", "prof_custom", "mem_input_box", "ws_user_key_in"):
+                        st.session_state.pop(_wk, None)
+                    st.rerun()
+
         prof = dict(st.session_state.user_profile)
         p_name = st.text_input("Tên của bạn", value=prof.get("user_name", ""), key="prof_name")
         persona_keys = list(personalization.PERSONA_PRESETS.keys())
@@ -1485,21 +1551,30 @@ with st.sidebar:
             new_ukey = storage._sanitize_user_key(ws_user)
             ukey_changed = new_ukey != _current_user_key()
             st.session_state.active_user_key = new_ukey
-            saved_prof = personalization.save_profile({
-                "user_name": p_name,
-                "persona": p_persona,
-                "response_style": p_style,
-                "custom_instruction": p_custom,
-            })
+            if ukey_changed:
+                # Khi đổi mã người dùng: nạp dữ liệu riêng của tài khoản mới, tránh ghi đè dữ liệu tài khoản cũ sang
+                st.session_state.user_profile = personalization.load_profile(user_key=new_ukey)
+                st.session_state.long_term_memory = str(storage.load_memory(user_key=new_ukey) or "").strip()
+                loaded = shared_store.list_sessions(user_key=new_ukey)
+                st.session_state.sessions, st.session_state.active_session_id = _ensure_startup_empty_session(loaded)
+                st.session_state._mem_legacy_synced = False
+                st.session_state.pending_mem_conflict = None
+                for _wk in ("prof_name", "prof_persona", "prof_style", "prof_custom", "mem_input_box", "ws_user_key_in"):
+                    st.session_state.pop(_wk, None)
+                st.rerun()
+            saved_prof = personalization.save_profile(
+                {
+                    "user_name": p_name,
+                    "persona": p_persona,
+                    "response_style": p_style,
+                    "custom_instruction": p_custom,
+                },
+                user_key=new_ukey,
+            )
             st.session_state.user_profile = saved_prof
             st.session_state.long_term_memory = memory_input.strip()
             if hasattr(storage, "save_memory"):
                 storage.save_memory(st.session_state.long_term_memory, user_key=new_ukey)
-            if ukey_changed:
-                loaded = shared_store.list_sessions(user_key=new_ukey)
-                st.session_state.sessions, st.session_state.active_session_id = _ensure_startup_empty_session(loaded)
-                st.session_state._mem_legacy_synced = False
-                st.rerun()
             st.toast("Đã lưu cá nhân hóa và trí nhớ dài hạn!", icon=":material/check_circle:")
 
     if st.button(
@@ -2022,6 +2097,8 @@ with st.container(horizontal=True, horizontal_alignment="distribute", vertical_a
                 icon=":material/public:",
                 color="blue",
             )
+        else:
+            st.badge("Web: Tắt", icon=":material/public_off:", color="gray")
 
     with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
         word_toggle_label = "Đóng khung Word" if word_open else (

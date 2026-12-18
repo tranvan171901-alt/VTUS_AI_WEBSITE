@@ -72,6 +72,18 @@ _SLOT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _NEGATION_RE = re.compile(r"(?i)\b(?:không|chẳng|chưa|đừng|ngừng|bỏ|not|never|no longer|don't|do not)\b")
 
+_TEST_CMD_RE = re.compile(
+    r"(?i)^(?:test|kiểm\s*tra|chạy\s*thử|debug|ping|thử\s+nghiệm|demo)\b"
+    r"|\b(?:câu\s+lệnh\s+test|unit\s*test|test\s+case)\b"
+)
+_RULE_DIRECTIVE_RE = re.compile(
+    r"(?i)^(?:quy\s+tắc|system\s*instruction|nội\s*quy|luật|chỉ\s*dẫn\s*hệ\s*thống)\s*[:\-]"
+    r"|^(?:từ\s+giờ|từ\s+nay|luôn\s+luôn|tuyệt\s+đối\s+(?:không|đừng)|hãy\s+(?:luôn|đừng|không))\b"
+)
+_ERROR_ARTIFACT_RE = re.compile(
+    r"(?i)(?:^đã xảy ra lỗi|tất cả model đã thử|^http\s+(?:401|403|404|429|500|503)\b|mô hình chưa trả về)"
+)
+
 
 @contextmanager
 def _connect(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
@@ -132,7 +144,7 @@ def is_sensitive_content(text: str) -> bool:
 
 
 def should_remember_text(text: str) -> Tuple[bool, str]:
-    """Bộ lọc có chọn lọc: không lưu rác hội thoại hoặc thông tin nhạy cảm."""
+    """Bộ lọc có chọn lọc: không lưu rác hội thoại, lệnh test, quy tắc tạm thời, lỗi hệ thống hoặc bí mật."""
     t = " ".join((text or "").strip().split())
     if not t or len(t) < 10:
         return False, "Nội dung quá ngắn, không cần ghi nhớ lâu dài."
@@ -140,6 +152,14 @@ def should_remember_text(text: str) -> Tuple[bool, str]:
         return False, "Chỉ là câu xã giao thông thường."
     if is_sensitive_content(t):
         return False, "Phát hiện thông tin nhạy cảm (API key/mật khẩu/số thẻ); hệ thống từ chối tự động lưu."
+    if _TEST_CMD_RE.search(t):
+        return False, "Đây là câu lệnh kiểm thử/debug, không lưu vào trí nhớ dài hạn."
+    if _RULE_DIRECTIVE_RE.search(t):
+        return False, "Quy tắc/chỉ dẫn nên đặt ở mục Vai trò & Chỉ dẫn riêng thay vì trộn vào trí nhớ dài hạn."
+    if _ERROR_ARTIFACT_RE.search(t):
+        return False, "Không lưu thông báo lỗi hoặc kết quả hỏng vào trí nhớ dài hạn."
+    if t.endswith("?") and len(t) < 120:
+        return False, "Không tự lưu câu hỏi thông thường vào trí nhớ dài hạn."
     return True, ""
 
 
