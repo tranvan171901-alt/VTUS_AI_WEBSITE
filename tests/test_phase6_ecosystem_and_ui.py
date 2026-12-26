@@ -214,9 +214,14 @@ class TestPhase6EcosystemAndUI(unittest.TestCase):
                     mascot_id=mascot,
                     effects_enabled=True,
                 )
-                self.assertIn("<svg", html_out)
+                self.assertIn("data:image/png;base64,", html_out)
+                self.assertNotIn("<svg", html_out)
                 self.assertNotIn("<script>", html_out)
                 self.assertIn("&lt;script&gt;", html_out)
+        hero = ui_theme.render_command_hero_html(mascot_id="iron_core")
+        self.assertIn("data:image/png;base64,", hero)
+        self.assertNotIn("<svg", hero)
+        self.assertIn("vtus-hero-corner", hero)
 
     def test_app_phase6_futuristic_ui_and_agent_tab_smoke(self) -> None:
         at = AppTest.from_file(APP_PATH, default_timeout=15).run()

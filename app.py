@@ -1551,25 +1551,22 @@ with st.sidebar:
     if callable(has_key_fn) and not has_key_fn(selected_model):
         st.warning("Chưa có API key cho nhà cung cấp này. VTUS AI sẽ tự chuyển sang model dự phòng.")
 
-    sc1, sc2 = st.columns(2, gap="xsmall")
-    with sc1:
-        if st.button(
-            "Model & Agent",
-            icon=":material/hub:",
-            key="open_model_manager_btn",
-            width="stretch",
-            type="secondary",
-        ):
-            _open_model_manager_dialog()
-    with sc2:
-        if st.button(
-            "Trí nhớ & RAG",
-            icon=":material/database:",
-            key="open_memory_kb_btn",
-            width="stretch",
-            type="secondary",
-        ):
-            _open_memory_knowledge_dialog()
+    if st.button(
+        "Model & Agent",
+        icon=":material/hub:",
+        key="open_model_manager_btn",
+        width="stretch",
+        type="secondary",
+    ):
+        _open_model_manager_dialog()
+    if st.button(
+        "Trí nhớ & Kho kiến thức",
+        icon=":material/database:",
+        key="open_memory_kb_btn",
+        width="stretch",
+        type="secondary",
+    ):
+        _open_memory_knowledge_dialog()
 
     reasoning_labels = {k: v["label"] for k, v in reasoning.REASONING_MODES.items()}
     reasoning_keys = list(reasoning_labels.keys())
@@ -2206,7 +2203,8 @@ word_open = bool(st.session_state.get("word_pane_open", False))
 word_fullscreen = bool(st.session_state.get("word_fullscreen", False)) and word_open
 has_word_doc = bool((st.session_state.get("word_doc_markdown") or "").strip())
 
-with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+hdr_left, hdr_right = st.columns([0.66, 0.34], vertical_alignment="center")
+with hdr_left:
     with st.container(horizontal=True, vertical_alignment="center", gap="small"):
         st.header(
             current_session["title"] if current_session["messages"] else "VTUS AI",
@@ -2223,7 +2221,8 @@ with st.container(horizontal=True, horizontal_alignment="distribute", vertical_a
         else:
             st.badge("Web: Tắt", icon=":material/public_off:", color="gray")
 
-    with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
+with hdr_right:
+    with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center", gap="xsmall"):
         word_toggle_label = "Đóng khung Word" if word_open else (
             "Mở khung Word (có tài liệu)" if has_word_doc else "Mở khung Word"
         )
@@ -2236,7 +2235,7 @@ with st.container(horizontal=True, horizontal_alignment="distribute", vertical_a
         )
         if word_open:
             st.button(
-                "Thu gọn toàn màn hình" if word_fullscreen else "Word toàn màn hình",
+                "Thu gọn" if word_fullscreen else "Toàn màn hình",
                 icon=":material/fullscreen_exit:" if word_fullscreen else ":material/fullscreen:",
                 key="top_toggle_fullscreen",
                 type="secondary",
