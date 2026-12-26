@@ -311,6 +311,48 @@ class TestPhase8PersonalizationAndAvatar(unittest.TestCase):
         tab_labels = [t.label for t in at.tabs]
         self.assertIn("Sở thích & Đề xuất", tab_labels)
 
+    def test_15_dynamic_wallpapers_theme_matching_and_rotation(self) -> None:
+        wps = ui_theme.get_available_wallpapers()
+        self.assertEqual(len(wps), 3)
+
+        dark_html = ui_theme.render_dynamic_wallpaper_html(
+            enabled=True,
+            preset="all",
+            theme_type="dark",
+            interval_s=12,
+            overlay_opacity=0.56,
+            reduced_motion=False,
+        )
+        self.assertIn("data:image/jpeg;base64,", dark_html)
+        self.assertIn("@keyframes vtusWpCycle_3_12", dark_html)
+        self.assertIn("#080D18", dark_html)
+        self.assertIn("rgba(12, 20, 36, 0.78)", dark_html)
+
+        light_html = ui_theme.render_dynamic_wallpaper_html(
+            enabled=True,
+            preset="all",
+            theme_type="light",
+            interval_s=12,
+            overlay_opacity=0.56,
+            reduced_motion=False,
+        )
+        self.assertIn("#F7FAFF", light_html)
+        self.assertIn("rgba(255, 255, 255, 0.88)", light_html)
+
+        static_html = ui_theme.render_dynamic_wallpaper_html(
+            enabled=True, preset="robot_cyan", theme_type="dark", reduced_motion=True
+        )
+        self.assertNotIn("@keyframes", static_html)
+        self.assertEqual(static_html.count('class="vtus-wp-slide"'), 1)
+
+        off_html = ui_theme.render_dynamic_wallpaper_html(enabled=False)
+        self.assertEqual(off_html, "")
+
+        # Đổi start_offset phải đổi thứ tự slide đầu tiên
+        off0 = ui_theme.render_dynamic_wallpaper_html(enabled=True, preset="all", start_offset=0, reduced_motion=True)
+        off1 = ui_theme.render_dynamic_wallpaper_html(enabled=True, preset="all", start_offset=1, reduced_motion=True)
+        self.assertNotEqual(off0, off1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,10 +61,33 @@ st.set_page_config(
     layout="wide",
 )
 
+def _get_active_theme_type() -> str:
+    try:
+        ctx_theme = getattr(st, "context", None)
+        t_obj = getattr(ctx_theme, "theme", None) if ctx_theme is not None else None
+        t_val = getattr(t_obj, "type", None) if t_obj is not None else None
+        if isinstance(t_val, str) and t_val.lower() in ("light", "dark"):
+            return t_val.lower()
+    except Exception:
+        pass
+    return "dark"
+
+
 st.html(
     ui_theme.build_futuristic_css(
         effects_enabled=bool(st.session_state.get("ui_effects_enabled", True)),
         reduced_motion=bool(st.session_state.get("ui_reduced_motion", False)),
+    )
+)
+st.html(
+    ui_theme.render_dynamic_wallpaper_html(
+        enabled=bool(st.session_state.get("ui_wallpaper_enabled", True)),
+        preset=str(st.session_state.get("ui_wallpaper_preset", "all")),
+        theme_type=_get_active_theme_type(),
+        interval_s=int(st.session_state.get("ui_wallpaper_interval", 14)),
+        overlay_opacity=float(st.session_state.get("ui_wallpaper_opacity", 0.56)),
+        reduced_motion=bool(st.session_state.get("ui_reduced_motion", False)),
+        start_offset=int(st.session_state.get("ui_wallpaper_offset", 0)),
     )
 )
 
@@ -916,6 +939,11 @@ def _init_session_state() -> None:
     st.session_state.setdefault("ui_mascot", "iron_core")
     st.session_state.setdefault("ui_effects_enabled", True)
     st.session_state.setdefault("ui_reduced_motion", False)
+    st.session_state.setdefault("ui_wallpaper_enabled", True)
+    st.session_state.setdefault("ui_wallpaper_preset", "all")
+    st.session_state.setdefault("ui_wallpaper_interval", 14)
+    st.session_state.setdefault("ui_wallpaper_opacity", 0.56)
+    st.session_state.setdefault("ui_wallpaper_offset", 0)
 
     # Trạng thái khung Word & thanh kéo chia đôi
     st.session_state.setdefault("word_pane_open", False)
@@ -932,15 +960,7 @@ def _init_session_state() -> None:
 def _get_vtus_chat_avatar() -> Any:
     """Trả về avatar VTUS AI dạng PNG bytes tự đổi màu theo theme sáng/tối & nhân vật đang chọn."""
     mascot_id = str(st.session_state.get("ui_mascot", "iron_core"))
-    theme_type = "dark"
-    try:
-        ctx_theme = getattr(st, "context", None)
-        t_obj = getattr(ctx_theme, "theme", None) if ctx_theme is not None else None
-        t_val = getattr(t_obj, "type", None) if t_obj is not None else None
-        if isinstance(t_val, str) and t_val.lower() in ("light", "dark"):
-            theme_type = t_val.lower()
-    except Exception:
-        theme_type = "dark"
+    theme_type = _get_active_theme_type()
     raw = ui_theme.get_chat_avatar_png_bytes(mascot_id=mascot_id, theme_type=theme_type)
     return raw if raw else ":material/smart_toy:"
 
@@ -1782,6 +1802,37 @@ with st.sidebar:
         )
         st.toggle("Hiệu ứng LED & Kính mờ", key="ui_effects_enabled")
         st.toggle("Giảm chuyển động", key="ui_reduced_motion")
+        st.toggle("Hình nền động (Giáp năng lượng & Robot)", key="ui_wallpaper_enabled")
+        if st.session_state.get("ui_wallpaper_enabled", True):
+            st.selectbox(
+                "Bộ hình nền",
+                options=list(ui_theme.WALLPAPER_PRESETS.keys()),
+                format_func=lambda k: ui_theme.WALLPAPER_PRESETS[k],
+                key="ui_wallpaper_preset",
+            )
+            st.slider(
+                "Tốc độ đổi hình nền (giây)",
+                min_value=8,
+                max_value=40,
+                step=2,
+                key="ui_wallpaper_interval",
+            )
+            st.slider(
+                "Độ dịu nền (dễ đọc chữ)",
+                min_value=0.35,
+                max_value=0.90,
+                step=0.03,
+                key="ui_wallpaper_opacity",
+            )
+            if st.session_state.get("ui_wallpaper_preset", "all") == "all":
+                if st.button(
+                    "Đổi hình nền kế tiếp",
+                    icon=":material/wallpaper:",
+                    width="stretch",
+                    key="next_wallpaper_btn",
+                ):
+                    st.session_state.ui_wallpaper_offset = int(st.session_state.get("ui_wallpaper_offset", 0)) + 1
+                    st.rerun()
         st.slider(
             "Độ sáng tạo (Temperature)",
             min_value=0.0,

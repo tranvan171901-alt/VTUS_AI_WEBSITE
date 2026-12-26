@@ -16,7 +16,8 @@ import base64
 from functools import lru_cache
 import html
 import io
-from typing import Dict, Tuple
+from pathlib import Path
+from typing import Dict, List, Tuple
 
 try:
     from PIL import Image, ImageDraw, ImageFilter
@@ -27,6 +28,21 @@ except Exception:
     ImageDraw = None  # type: ignore[assignment]
     ImageFilter = None  # type: ignore[assignment]
     HAS_PIL = False
+
+WALLPAPERS_DIR = Path(__file__).resolve().parent.parent / "assets" / "wallpapers"
+
+WALLPAPER_CATALOG: List[Dict[str, str]] = [
+    {"id": "exo_helmet", "file": "vtus_exo_helmet.jpg", "label": "Giáp năng lượng HUD"},
+    {"id": "robot_cyan", "file": "vtus_robot_cyan.jpg", "label": "Robot VTUS-01"},
+    {"id": "sentinel_bridge", "file": "vtus_sentinel_bridge.jpg", "label": "Cầu chỉ huy Sentinel"},
+]
+
+WALLPAPER_PRESETS: Dict[str, str] = {
+    "all": "Tự động luân phiên (Giáp & Robot)",
+    "exo_helmet": "Chỉ Giáp năng lượng HUD",
+    "robot_cyan": "Chỉ Robot VTUS-01",
+    "sentinel_bridge": "Chỉ Cầu chỉ huy Sentinel",
+}
 
 MASCOT_OPTIONS: Dict[str, str] = {
     "iron_core": "Aegis Core (Giáp năng lượng)",
@@ -211,6 +227,195 @@ def _mascot_img_tag(mascot_id: str, accent_hex: str, size: int = 48, alt: str = 
     )
 
 
+@lru_cache(maxsize=12)
+def _load_wallpaper_data_uri(filename: str) -> str:
+    """Nạp ảnh nền 16:9 từ assets/wallpapers thành data-URI base64 (cache trong RAM)."""
+    path = (WALLPAPERS_DIR / filename).resolve()
+    if path.parent != WALLPAPERS_DIR.resolve() or not path.is_file():
+        return ""
+    try:
+        raw = path.read_bytes()
+        b64 = base64.b64encode(raw).decode("ascii")
+        mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+        return f"data:{mime};base64,{b64}"
+    except Exception:
+        return ""
+
+
+def get_available_wallpapers() -> List[Dict[str, str]]:
+    """Liệt kê các hình nền thực sự tồn tại trong thư mục assets/wallpapers."""
+    return [w for w in WALLPAPER_CATALOG if (WALLPAPERS_DIR / w["file"]).is_file()]
+
+
+def render_dynamic_wallpaper_html(
+    *,
+    enabled: bool = True,
+    preset: str = "all",
+    theme_type: str = "dark",
+    interval_s: int = 14,
+    overlay_opacity: float = 0.56,
+    reduced_motion: bool = False,
+    start_offset: int = 0,
+) -> str:
+    """
+    Sinh lớp hình nền động toàn màn hình (pure CSS crossfade, KHÔNG cần JS)
+    tương thích hoàn toàn với Dark Mode & Light Mode:
+    - Tự động chuyển cảnh mượt giữa giáp năng lượng công nghệ & robot VTUS AI.
+    - Negative animation-delay giúp khung hình đầu hiển thị ngay lập tức, không nháy đen.
+    - Khi tắt hiệu ứng/bật Giảm chuyển động vẫn giữ nền tĩnh sắc nét.
+    """
+    if not enabled:
+        return ""
+
+    items = get_available_wallpapers()
+    if not items:
+        return ""
+
+    if preset != "all":
+        filtered = [w for w in items if w["id"] == preset]
+        if filtered:
+            items = filtered
+
+    # Xoay vòng bắt đầu theo start_offset để nút "Đổi nền kế tiếp" đổi ảnh ngay lập tức
+    if len(items) > 1 and start_offset:
+        off = int(start_offset) % len(items)
+        items = items[off:] + items[:off]
+
+    slides: List[Tuple[str, str]] = []
+    for it in items:
+        uri = _load_wallpaper_data_uri(it["file"])
+        if uri:
+            slides.append((it["id"], uri))
+    if not slides:
+        return ""
+
+    is_light = str(theme_type or "dark").lower() == "light"
+    alpha = max(0.28, min(0.92, float(overlay_opacity)))
+    if is_light:
+        # Chế độ sáng: phủ lớp kính sương trắng-xanh nhẹ để chữ tối đọc cực rõ
+        scrim_bg = (
+            f"linear-gradient(135deg, rgba(247,250,255,{min(0.94, alpha + 0.16):.2f}), "
+            f"rgba(232,243,255,{min(0.90, alpha + 0.08):.2f}) 55%, "
+            f"rgba(241,245,249,{min(0.92, alpha + 0.12):.2f}))"
+        )
+        base_bg = "#F7FAFF"
+        img_filter = "brightness(1.12) contrast(0.92) saturate(0.82)"
+    else:
+        # Chế độ tối: phủ lớp gradient navy sâu để giữ trọn độ ngầu & tương phản cyan
+        scrim_bg = (
+            f"linear-gradient(125deg, rgba(8,13,24,{min(0.92, alpha + 0.18):.2f}) 0%, "
+            f"rgba(8,13,24,{alpha:.2f}) 58%, "
+            f"rgba(10,18,34,{max(0.22, alpha - 0.16):.2f}) 100%)"
+        )
+        base_bg = "#080D18"
+        img_filter = "brightness(0.92) contrast(1.06) saturate(1.06)"
+
+    n = len(slides)
+    step_s = max(6, min(60, int(interval_s)))
+    total_s = n * step_s
+    kf_name = f"vtusWpCycle_{n}_{step_s}"
+
+    if n > 1 and not reduced_motion:
+        fade_in = round(min(6.0, 100.0 / (n * 4.5)), 2)
+        hold_end = round(100.0 / n, 2)
+        fade_out = round(min(99.5, hold_end + fade_in), 2)
+        kf_css = f"""
+        @keyframes {kf_name} {{
+            0% {{ opacity: 0; transform: scale(1.0); }}
+            {fade_in}% {{ opacity: 1; transform: scale(1.015); }}
+            {hold_end}% {{ opacity: 1; transform: scale(1.035); }}
+            {fade_out}% {{ opacity: 0; transform: scale(1.045); }}
+            100% {{ opacity: 0; transform: scale(1.0); }}
+        }}
+        """
+        slide_divs = "".join(
+            f'<div class="vtus-wp-slide" style="background-image:url(\'{uri}\');'
+            f'animation:{kf_name} {total_s}s ease-in-out -{idx * step_s}s infinite;'
+            f'filter:{img_filter};"></div>'
+            for idx, (_, uri) in enumerate(slides)
+        )
+    else:
+        kf_css = ""
+        uri0 = slides[0][1]
+        slide_divs = (
+            f'<div class="vtus-wp-slide" style="background-image:url(\'{uri0}\');'
+            f'opacity:1;filter:{img_filter};"></div>'
+        )
+
+    return f"""
+    <style>
+    {kf_css}
+    .vtus-wp-stage {{
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100vh;
+        overflow: hidden;
+        pointer-events: none;
+        z-index: 0;
+        background-color: {base_bg};
+    }}
+    .vtus-wp-slide {{
+        position: absolute;
+        inset: -2%;
+        width: 104%;
+        height: 104%;
+        background-size: cover;
+        background-position: right center;
+        background-repeat: no-repeat;
+        opacity: 0;
+        will-change: opacity, transform;
+    }}
+    .vtus-wp-scrim {{
+        position: absolute;
+        inset: 0;
+        background: {scrim_bg};
+    }}
+    /* Đưa toàn bộ app UI nổi trên lớp nền động mà không cản trở thao tác chuột */
+    .stApp,
+    [data-testid="stAppViewContainer"],
+    [data-testid="stMain"],
+    [data-testid="stHeader"] {{
+        background: transparent !important;
+    }}
+    [data-testid="stAppViewContainer"] {{
+        position: relative;
+        z-index: 1;
+    }}
+    [data-testid="stSidebar"] {{
+        background: {"rgba(248, 251, 255, 0.90)" if is_light else "rgba(10, 16, 30, 0.88)"} !important;
+        backdrop-filter: blur(12px);
+        border-right: 1px solid {"rgba(148,163,184,0.35)" if is_light else "rgba(0,217,255,0.16)"};
+    }}
+    [data-testid="stBottom"] {{
+        background: linear-gradient(to top, {"rgba(247,250,255,0.92)" if is_light else "rgba(8,13,24,0.92)"}, transparent) !important;
+    }}
+    .stChatMessage {{
+        background: {"rgba(255, 255, 255, 0.88)" if is_light else "rgba(12, 20, 36, 0.78)"} !important;
+        border-color: {"rgba(2,132,199,0.22)" if is_light else "rgba(0,217,255,0.20)"} !important;
+        backdrop-filter: blur(10px);
+    }}
+    @media (max-width: 768px) {{
+        .vtus-wp-slide {{
+            background-position: 72% center;
+        }}
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+        .vtus-wp-slide {{
+            animation: none !important;
+        }}
+        .vtus-wp-slide:first-child {{
+            opacity: 1 !important;
+        }}
+    }}
+    </style>
+    <div class="vtus-wp-stage" aria-hidden="true">
+        {slide_divs}
+        <div class="vtus-wp-scrim"></div>
+    </div>
+    """
+
+
 def build_futuristic_css(*, effects_enabled: bool = True, reduced_motion: bool = False) -> str:
     """Sinh CSS Futuristic Dark nhẹ, tối ưu hiệu năng và hỗ trợ chế độ giảm chuyển động."""
     anim_css = ""
@@ -299,6 +504,28 @@ def build_futuristic_css(*, effects_enabled: bool = True, reduced_motion: bool =
     .stApp[data-theme="light"] .stChatMessage {{
         background: rgba(255,255,255,0.9) !important;
         border-color: #CBD5E1 !important;
+    }}
+    [data-theme="light"] .vtus-hero-card,
+    .stApp[data-theme="light"] .vtus-hero-card {{
+        background:
+            radial-gradient(circle at 7% 50%, rgba(2,132,199,0.14), transparent 38%),
+            linear-gradient(135deg, rgba(255,255,255,0.92), rgba(240,247,255,0.90)) !important;
+        color: #0F172A !important;
+        border-color: rgba(2,132,199,0.34) !important;
+    }}
+    [data-theme="light"] .vtus-hero-title,
+    .stApp[data-theme="light"] .vtus-hero-title {{
+        color: #0F172A !important;
+    }}
+    [data-theme="light"] .vtus-hero-sub,
+    .stApp[data-theme="light"] .vtus-hero-sub {{
+        color: #334155 !important;
+    }}
+    [data-theme="light"] .vtus-status-strip,
+    .stApp[data-theme="light"] .vtus-status-strip {{
+        background: rgba(255,255,255,0.92) !important;
+        color: #0F172A !important;
+        border-color: rgba(2,132,199,0.30) !important;
     }}
 
     /* Khung Command Hero có lưới micro-grid + góc HUD công nghệ */
