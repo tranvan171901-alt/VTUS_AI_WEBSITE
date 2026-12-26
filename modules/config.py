@@ -173,6 +173,18 @@ def _get_cloudflare_token() -> str:
 
 CLOUDFLARE_API_TOKEN = _get_cloudflare_token()
 
+
+def get_youtube_api_key() -> str:
+    """Đọc động YouTube Data API v3 key từ env hoặc st.secrets (không lưu cứng key)."""
+    for k in ("YOUTUBE_API_KEY", "YOUTUBE_DATA_API_KEY", "YT_API_KEY", "GOOGLE_YOUTUBE_API_KEY"):
+        v = _get_secret(k)
+        if v:
+            return v
+    return ""
+
+
+YOUTUBE_API_KEY = get_youtube_api_key()
+
 # --- Tên các mô hình AI mặc định ---
 GEMINI_MODEL_1 = _get_secret("GEMINI_MODEL_1", "gemini-2.5-flash")
 GEMINI_DEFAULT_MODEL = GEMINI_MODEL_1
@@ -243,6 +255,7 @@ def all_configured_secrets() -> List[str]:
     """Trả về danh sách các secret đã cấu hình (chỉ dùng nội bộ để che log)."""
     vals: List[str] = []
     cf_tok, _, _ = get_cloudflare_image_credentials()
+    yt_key = get_youtube_api_key()
     for candidate in (
         GROQ_API_KEY,
         NVIDIA_API_KEY,
@@ -252,6 +265,8 @@ def all_configured_secrets() -> List[str]:
         SERPAPI_KEY,
         CLOUDFLARE_API_TOKEN,
         cf_tok,
+        YOUTUBE_API_KEY,
+        yt_key,
         *GEMINI_API_KEYS,
     ):
         if candidate and candidate not in vals:

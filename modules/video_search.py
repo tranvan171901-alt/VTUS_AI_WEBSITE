@@ -13,8 +13,10 @@ Tìm kiếm video công khai thực tế từ YouTube, TikTok, Facebook, Instagr
 - Nếu không có kết quả, trả rõ trạng thái `no_results` và danh sách rỗng.
 """
 
-import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+import html as html_lib
+import json
 import re
 from typing import Any, Dict, List, Optional
 import urllib.parse
@@ -114,7 +116,7 @@ def _enrich_youtube_oembed(url: str) -> Dict[str, str]:
 
 
 def _search_youtube_api_v3(query: str, max_results: int, time_range: Optional[str]) -> List[Dict[str, Any]]:
-    api_key = config._get_secret("YOUTUBE_API_KEY")
+    api_key = config.get_youtube_api_key()
     if not api_key:
         return []
     params: Dict[str, Any] = {
@@ -125,11 +127,23 @@ def _search_youtube_api_v3(query: str, max_results: int, time_range: Optional[st
         "order": "date" if time_range in ("day", "week") else "relevance",
         "key": api_key,
     }
+    if time_range in ("day", "week", "month", "year"):
+        days_map = {"day": 1, "week": 7, "month": 30, "year": 365}
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days_map[time_range])
+        params["publishedAfter"] = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         resp = requests.get("https://www.googleapis.com/youtube/v3/search", params=params, timeout=8)
         if resp.status_code != 200:
             return []
         items = (resp.json() or {}).get("items") or []
+        if not items and "publishedAfter" in params:
+            # Nếu khung thời gian chặt không có video nào, thử lại không lọc publishedAfter
+            # nhưng vẫn giữ nguyên ngày xuất bản thật do YouTube trả về (không bao giờ bịa ngày).
+            fallback_params = {k: v for k, v in params.items() if k != "publishedAfter"}
+            fallback_params["order"] = "relevance"
+            r2 = requests.get("https://www.googleapis.com/youtube/v3/search", params=fallback_params, timeout=8)
+            if r2.status_code == 200:
+                items = (r2.json() or {}).get("items") or []
         vid_ids: List[str] = []
         raw_map: Dict[str, Dict[str, Any]] = {}
         for it in items:
@@ -139,23 +153,28 @@ def _search_youtube_api_v3(query: str, max_results: int, time_range: Optional[st
                 continue
             vid_ids.append(vid)
             raw_map[vid] = {
-                "title": _clean_text(str(sn.get("title") or ""), 180),
-                "channel": str(sn.get("channelTitle") or "").strip(),
+                "title": _clean_text(html_lib.unescape(str(sn.get("title") or "")), 180),
+                "channel": html_lib.unescape(str(sn.get("channelTitle") or "")).strip(),
                 "published_at": sn.get("publishedAt"),
-                "description": _clean_text(str(sn.get("description") or ""), 320),
+                "description": _clean_text(html_lib.unescape(str(sn.get("description") or "")), 320),
             }
-        # Bổ sung thống kê lượt xem/lượt thích thực nếu API cho phép
+        # Bổ sung thống kê lượt xem/lượt thích & thời lượng thực (1 quota unit)
         stats_map: Dict[str, Dict[str, Any]] = {}
+        dur_map: Dict[str, str] = {}
         if vid_ids:
             try:
                 sr = requests.get(
                     "https://www.googleapis.com/youtube/v3/videos",
-                    params={"part": "statistics", "id": ",".join(vid_ids), "key": api_key},
+                    params={"part": "statistics,contentDetails", "id": ",".join(vid_ids), "key": api_key},
                     timeout=6,
                 )
                 if sr.status_code == 200:
                     for sit in (sr.json() or {}).get("items") or []:
-                        stats_map[str(sit.get("id") or "")] = sit.get("statistics") or {}
+                        sid = str(sit.get("id") or "")
+                        stats_map[sid] = sit.get("statistics") or {}
+                        dur = str((sit.get("contentDetails") or {}).get("duration") or "").strip()
+                        if dur:
+                            dur_map[sid] = dur
             except Exception:
                 pass
 
@@ -175,13 +194,15 @@ def _search_youtube_api_v3(query: str, max_results: int, time_range: Optional[st
                     snippet=info["description"],
                     query=query,
                     verified_content=bool(info["published_at"]),
+                    verified_via_api=bool(info["published_at"]),
                     extra={
                         "channel": info["channel"] or None,
                         "video_id": vid,
+                        "duration": dur_map.get(vid) or None,
                         "views": int(st_d["viewCount"]) if str(st_d.get("viewCount") or "").isdigit() else None,
                         "likes": int(st_d["likeCount"]) if str(st_d.get("likeCount") or "").isdigit() else None,
                         "transcript_available": False,
-                        "access_note": "Truy xuất qua YouTube Data API v3 chính thức.",
+                        "access_note": "Truy xuất qua YouTube Data API v3 chính thức (ngày phát hành & chỉ số xác thực; chưa tải transcript).",
                     },
                 )
             )

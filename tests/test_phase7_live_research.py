@@ -263,6 +263,65 @@ class TestPhase7AutonomousResearch(unittest.TestCase):
         self.assertFalse(any(b.key == "refresh_suggestions" for b in at.button))
         self.assertFalse(any("Gợi ý bắt đầu nhanh" in md.value for md in at.markdown))
 
+    def test_16_youtube_api_v3_key_unescape_published_after_and_stats(self) -> None:
+        captured_calls = []
+
+        class _FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self.status_code = 200
+                self._payload = payload
+
+            def json(self) -> dict:
+                return self._payload
+
+        def fake_get(url: str, params=None, timeout=8):
+            captured_calls.append((url, dict(params or {})))
+            if url.endswith("/search"):
+                return _FakeResp(
+                    {
+                        "items": [
+                            {
+                                "id": {"videoId": "abcDEF12345"},
+                                "snippet": {
+                                    "title": "AI &amp; Robotics &#39;2026&#39;",
+                                    "channelTitle": "VTUS &amp; Tech",
+                                    "publishedAt": "2026-12-26T08:00:00Z",
+                                    "description": "Latest &quot;update&quot; summary.",
+                                },
+                            }
+                        ]
+                    }
+                )
+            return _FakeResp(
+                {
+                    "items": [
+                        {
+                            "id": "abcDEF12345",
+                            "statistics": {"viewCount": "12345", "likeCount": "678"},
+                            "contentDetails": {"duration": "PT5M30S"},
+                        }
+                    ]
+                }
+            )
+
+        with (
+            patch("modules.config.get_youtube_api_key", return_value="AIzaSyTestYoutubeKey12345"),
+            patch("modules.video_search.requests.get", side_effect=fake_get),
+        ):
+            items = video_search._search_youtube_api_v3("AI news", max_results=5, time_range="day")
+
+        self.assertEqual(len(items), 1)
+        v = items[0]
+        self.assertEqual(v["title"], "AI & Robotics '2026'")
+        self.assertEqual(v["channel"], "VTUS & Tech")
+        self.assertEqual(v["published_at"], "2026-12-26T08:00:00Z")
+        self.assertEqual(v["views"], 12345)
+        self.assertEqual(v["likes"], 678)
+        self.assertEqual(v["duration"], "PT5M30S")
+        self.assertIn("publishedAfter", captured_calls[0][1])
+        self.assertEqual(captured_calls[0][1]["order"], "date")
+        self.assertEqual(v["verification_status"], "verified")
+
 
 if __name__ == "__main__":
     unittest.main()

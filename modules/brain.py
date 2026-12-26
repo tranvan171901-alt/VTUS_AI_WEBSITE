@@ -1111,6 +1111,14 @@ def get_provider_status() -> List[Dict[str, Any]]:
             )
         ),
     })
+    has_yt = bool(config.get_youtube_api_key())
+    items.append({
+        "name": "YouTube Data API v3",
+        "provider": "youtube",
+        "configured": has_yt,
+        "cooldown_s": 0,
+        "models": "Đã cấu hình (ngày xuất bản, lượt xem, lượt thích xác thực)" if has_yt else "Fallback công khai (chưa gắn YOUTUBE_API_KEY)",
+    })
     return items
 
 

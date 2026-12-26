@@ -283,6 +283,7 @@ def build_verified_source_record(
     snippet: str = "",
     query: str = "",
     verified_content: bool = False,
+    verified_via_api: bool = False,
     now_dt: Optional[datetime] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -297,7 +298,9 @@ def build_verified_source_record(
     relevance = _compute_relevance(title, snippet, query)
     freshness = compute_freshness_label(norm_pub, now_dt=now_dt)
 
-    if verified_content and norm_pub and rel_info["tier"] <= 4:
+    if verified_via_api and norm_pub:
+        v_status = "verified"
+    elif verified_content and norm_pub and rel_info["tier"] <= 4:
         v_status = "verified"
     elif norm_pub and rel_info["tier"] <= 4:
         v_status = "date_verified_partial"
