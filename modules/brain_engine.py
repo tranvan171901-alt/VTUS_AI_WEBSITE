@@ -23,6 +23,7 @@ from modules import (
     brain,
     learning_engine,
     model_router,
+    output_formatter,
     shared_store,
     unified_context,
     web_search,
@@ -320,6 +321,11 @@ def self_evaluate_response(
         if expected_name and expected_name not in lower:
             contradictions.append("Nhắc tên người dùng không khớp với trí nhớ đã lưu.")
             penalty += 25
+
+    # 5. Phát hiện thẻ HTML <br> trần lọt ra ngoài code block
+    if output_formatter.contains_raw_html_br(txt):
+        issues.append("Phát hiện thẻ HTML `<br>` trần ngoài code block.")
+        penalty += 20
 
     missing_info_noted = any(
         cue in lower

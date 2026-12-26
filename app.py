@@ -23,10 +23,13 @@ from modules import (
     learning_engine,
     memory_engine,
     model_router,
+    orchestrator,
+    output_formatter,
     personalization,
     reasoning,
     shared_store,
     storage,
+    ui_theme,
     unified_context,
 )
 from modules.security import redact_secrets
@@ -50,42 +53,16 @@ except Exception:  # noqa: BLE001
     get_script_run_ctx = None  # type: ignore[assignment]
 
 st.set_page_config(
-    page_title="VTUS AI — Trợ lý Suy luận & Soạn thảo Word",
+    page_title="VTUS AI — Trung tâm Điều phối Đa Mô Hình & Word",
     page_icon=":material/bolt:",
     layout="wide",
 )
 
 st.html(
-    """
-    <style>
-    .stChatMessage .stMarkdown {
-        overflow-wrap: anywhere;
-    }
-    .stChatMessage .stMarkdown table {
-        display: block;
-        width: max-content;
-        max-width: 100%;
-        overflow-x: auto;
-        -webkit-overflow-scrolling: touch;
-        border-collapse: collapse;
-    }
-    .stChatMessage .stMarkdown pre,
-    .stChatMessage .katex-display {
-        max-width: 100%;
-        overflow-x: auto;
-        overflow-y: hidden;
-        -webkit-overflow-scrolling: touch;
-    }
-    @media (max-width: 640px) {
-        .stChatMessage .stMarkdown th,
-        .stChatMessage .stMarkdown td {
-            white-space: nowrap;
-            font-size: 0.88rem;
-            padding: 0.35rem 0.5rem;
-        }
-    }
-    </style>
-    """
+    ui_theme.build_futuristic_css(
+        effects_enabled=bool(st.session_state.get("ui_effects_enabled", True)),
+        reduced_motion=bool(st.session_state.get("ui_reduced_motion", False)),
+    )
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -255,20 +232,9 @@ def _fix_latex_prose(segment: str) -> str:
     return segment
 
 
-def _fix_latex_format(text: str) -> str:
-    if not text:
-        return text
-
-    parts = _FENCED_CODE_SPLIT_RE.split(text)
-    out: list[str] = []
-    for idx, part in enumerate(parts):
-        if idx % 2 == 1:
-            out.append(part)
-        else:
-            out.append(_fix_latex_prose(part))
-
-    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(out))
-    return cleaned.strip()
+def _fix_latex_format(text: str, *, streaming: bool = False) -> str:
+    """Chuẩn hóa Markdown thuần (loại bỏ <br> ngoài code block), LaTeX và bảng biểu."""
+    return output_formatter.normalize_markdown_output(text, streaming=streaming)
 
 
 # ----------------------------------------------------------------------
@@ -604,8 +570,9 @@ def _run_assistant_turn(
     active_word_title = str(st.session_state.get("word_doc_title") or "")
 
     prompt_for_model = effective_prompt + (
-        "\n\n[Hệ thống: Khi viết công thức hoặc ký hiệu toán học, luôn đặt công thức hoàn chỉnh trong "
-        "$...$ (nội dòng) hoặc $$...$$ (riêng dòng), không dùng thẻ HTML <sub> hoặc <sup>, "
+        "\n\n[Hệ thống: Dùng Markdown thuần để xuống dòng. TUYỆT ĐỐI KHÔNG tự chèn thẻ HTML <br>, <br/>, <br />, "
+        "<sub> hoặc <sup> (trong bảng Markdown hãy dùng dấu `; ` hoặc ` / `). "
+        "Khi viết công thức toán luôn đặt hoàn chỉnh trong $...$ hoặc $$...$$, "
         "và tránh nhét cụm tiếng Việt có dấu vào bên trong \\text{...}.]"
     )
     if is_word_request:
@@ -656,7 +623,21 @@ def _run_assistant_turn(
     generated_images_meta: list[dict[str, Any]] = []
     generated_images_bytes: dict[str, bytes] = {}
 
+    ui_mascot = str(st.session_state.get("ui_mascot", "iron_core"))
+    ui_fx = bool(st.session_state.get("ui_effects_enabled", True))
+    ui_rm = bool(st.session_state.get("ui_reduced_motion", False))
+
     with st.chat_message("assistant"):
+        led_ph = st.empty()
+        led_ph.html(
+            ui_theme.render_led_status_html(
+                "thinking",
+                "VTUS AI đang phân tích...",
+                mascot_id=ui_mascot,
+                effects_enabled=ui_fx,
+                reduced_motion=ui_rm,
+            )
+        )
         note_ph = st.empty()
         thinking_status = st.status(":shimmer[VTUS AI đang phân tích...]", type="compact", expanded=False)
         step_widgets: dict[str, Any] = {}
@@ -682,6 +663,16 @@ def _run_assistant_turn(
                 kind = ev[0]
                 if kind == "step_start":
                     _, step_id, step_label = ev
+                    led_state = "searching" if step_id == "search" else ("processing" if step_id in ("docs", "image", "council", "social", "synth", "verify") else "thinking")
+                    led_ph.html(
+                        ui_theme.render_led_status_html(
+                            led_state,
+                            str(step_label),
+                            mascot_id=ui_mascot,
+                            effects_enabled=ui_fx,
+                            reduced_motion=ui_rm,
+                        )
+                    )
                     step_widgets[step_id] = thinking_status.status(
                         f":shimmer[{step_label}]", type="step", expanded=False
                     )
@@ -730,7 +721,7 @@ def _run_assistant_turn(
                     text += str(ev[1] or "")
                     now = time.monotonic()
                     if now - last_draw >= RENDER_INTERVAL:
-                        body_ph.markdown(_fix_latex_format(text) + f" {CURSOR}")
+                        body_ph.markdown(_fix_latex_format(text, streaming=True) + f" {CURSOR}")
                         last_draw = now
                 elif kind == "meta":
                     meta = ev[1] if isinstance(ev[1], dict) else {}
@@ -761,6 +752,15 @@ def _run_assistant_turn(
                 state="complete" if worker_error is None else "error",
                 expanded=False,
             )
+        led_ph.html(
+            ui_theme.render_led_status_html(
+                "error" if worker_error is not None else "done",
+                f"Cảnh báo lỗi ({elapsed:.1f}s)" if worker_error is not None else f"Hoàn tất trong {elapsed:.1f}s",
+                mascot_id=ui_mascot,
+                effects_enabled=ui_fx,
+                reduced_motion=ui_rm,
+            )
+        )
 
         text = text.strip()
         if not text and worker_error is not None:
@@ -900,11 +900,14 @@ def _init_session_state() -> None:
     st.session_state.setdefault("working_memory_notes", "")
     st.session_state.setdefault("pending_mem_conflict", None)
 
-    # Cài đặt AI VTUS
+    # Cài đặt AI VTUS & Giao diện Futuristic
     st.session_state.setdefault("reasoning_mode", "balanced")
     st.session_state.setdefault("search_mode", "auto")
     st.session_state.setdefault("cross_verify", False)
     st.session_state.setdefault("temperature", 0.7)
+    st.session_state.setdefault("ui_mascot", "iron_core")
+    st.session_state.setdefault("ui_effects_enabled", True)
+    st.session_state.setdefault("ui_reduced_motion", False)
 
     # Trạng thái khung Word & thanh kéo chia đôi
     st.session_state.setdefault("word_pane_open", False)
@@ -1196,8 +1199,8 @@ def _open_model_manager_dialog() -> None:
     with brain._STATE_LOCK:
         cd_snapshot = dict(brain._COOLDOWN)
 
-    tab_models, tab_providers, tab_add, tab_logs, tab_learn = st.tabs(
-        ["Model đang hoạt động", "Nhà cung cấp & Quota", "Thêm Model mới", "Nhật ký & An toàn", "Học tập & Sao lưu"]
+    tab_models, tab_providers, tab_add, tab_agents, tab_logs, tab_learn = st.tabs(
+        ["Model hoạt động", "Nhà cung cấp", "Thêm Model", "Agent & Tác vụ", "Nhật ký", "Học tập & Sao lưu"]
     )
 
     with tab_models:
@@ -1343,6 +1346,45 @@ def _open_model_manager_dialog() -> None:
                     st.success(f"Đã lưu model `{new_prov}:{new_model_id.strip()}` vào hệ thống.")
                     st.rerun()
 
+    with tab_agents:
+        u_key_ag = _current_user_key()
+        ag_sum = orchestrator.get_agent_monitoring_summary(user_key=u_key_ag)
+        mc1, mc2, mc3 = st.columns(3, gap="small")
+        mc1.metric("Tổng tác vụ Agent", ag_sum.get("total_tasks", 0))
+        mc2.metric("Hoàn tất", ag_sum.get("by_status", {}).get("completed", 0))
+        mc3.metric("Chờ người dùng / Tạm dừng", ag_sum.get("by_status", {}).get("waiting_user", 0) + ag_sum.get("by_status", {}).get("paused", 0))
+        t_rows = orchestrator.list_tasks(user_key=u_key_ag, limit=15)
+        if t_rows:
+            df_tasks = pd.DataFrame(
+                [
+                    {
+                        "ID": t["task_id"],
+                        "Mục tiêu": str(t["goal"])[:60],
+                        "Trạng thái": t["status"],
+                        "Agent": " → ".join(t.get("agents") or []),
+                        "Bước": f"{t.get('current_step', 0)}/{len(t.get('handoffs') or []) or len(t.get('agents') or [])}",
+                        "Cập nhật": t.get("updated_at", ""),
+                    }
+                    for t in t_rows
+                ]
+            )
+            st.dataframe(df_tasks, hide_index=True, height=220, alt="Danh sách tác vụ Multi-Agent đã lưu trạng thái")
+            with st.container(horizontal=True, vertical_alignment="bottom"):
+                sel_tid = st.selectbox(
+                    "Chọn tác vụ",
+                    options=[t["task_id"] for t in t_rows],
+                    format_func=lambda x: next((f"[{t['status']}] {str(t['goal'])[:38]}" for t in t_rows if t["task_id"] == x), x),
+                    key="mgr_agent_task_id",
+                )
+                if st.button("Tạm dừng / Đánh dấu chờ", key="mgr_pause_task_btn"):
+                    orchestrator.update_task_state(sel_tid, user_key=u_key_ag, status="paused")
+                    st.rerun(scope="fragment")
+                if st.button("Xóa tác vụ", icon=":material/delete:", key="mgr_del_task_btn"):
+                    orchestrator.delete_task(sel_tid, user_key=u_key_ag)
+                    st.rerun(scope="fragment")
+        else:
+            st.info("Chưa có tác vụ Multi-Agent phức tạp nào được lưu.")
+
     with tab_logs:
         ev_rows = shared_store.list_recent_events(user_key=_current_user_key(), limit=40)
         if ev_rows:
@@ -1476,7 +1518,13 @@ if current_session is None:
 # ----------------------------------------------------------------------
 with st.sidebar:
     with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
-        st.title("VTUS AI", anchor=False)
+        st.html(
+            ui_theme.render_brand_header_html(
+                mascot_id=str(st.session_state.get("ui_mascot", "iron_core")),
+                effects_enabled=bool(st.session_state.get("ui_effects_enabled", True)),
+                reduced_motion=bool(st.session_state.get("ui_reduced_motion", False)),
+            )
+        )
         with st.popover("", icon=":material/sensors:", help="Trạng thái API Keys & Tìm kiếm"):
             st.markdown("**Trạng thái nhà cung cấp**")
             for item in brain.get_provider_status():
@@ -1503,14 +1551,25 @@ with st.sidebar:
     if callable(has_key_fn) and not has_key_fn(selected_model):
         st.warning("Chưa có API key cho nhà cung cấp này. VTUS AI sẽ tự chuyển sang model dự phòng.")
 
-    if st.button(
-        "Quản lý Model & Hiệu năng",
-        icon=":material/hub:",
-        key="open_model_manager_btn",
-        width="stretch",
-        type="secondary",
-    ):
-        _open_model_manager_dialog()
+    sc1, sc2 = st.columns(2, gap="xsmall")
+    with sc1:
+        if st.button(
+            "Model & Agent",
+            icon=":material/hub:",
+            key="open_model_manager_btn",
+            width="stretch",
+            type="secondary",
+        ):
+            _open_model_manager_dialog()
+    with sc2:
+        if st.button(
+            "Trí nhớ & RAG",
+            icon=":material/database:",
+            key="open_memory_kb_btn",
+            width="stretch",
+            type="secondary",
+        ):
+            _open_memory_knowledge_dialog()
 
     reasoning_labels = {k: v["label"] for k, v in reasoning.REASONING_MODES.items()}
     reasoning_keys = list(reasoning_labels.keys())
@@ -1549,7 +1608,23 @@ with st.sidebar:
     if picked_s:
         st.session_state.search_mode = picked_s
 
-    with st.expander("Cá nhân hóa & Trí nhớ", icon=":material/psychology:", expanded=False):
+    with st.expander("Tùy chỉnh & Giao diện", icon=":material/tune:", expanded=False):
+        st.selectbox(
+            "Nhân vật AI",
+            options=list(ui_theme.MASCOT_OPTIONS.keys()),
+            format_func=lambda k: ui_theme.MASCOT_OPTIONS[k],
+            key="ui_mascot",
+        )
+        st.toggle("Hiệu ứng LED & Kính mờ", key="ui_effects_enabled")
+        st.toggle("Giảm chuyển động", key="ui_reduced_motion")
+        st.slider(
+            "Độ sáng tạo (Temperature)",
+            min_value=0.0,
+            max_value=1.2,
+            step=0.1,
+            key="temperature",
+        )
+        st.divider()
         with st.container(horizontal=True, vertical_alignment="bottom"):
             ws_user = st.text_input(
                 "Mã người dùng (phân tách dữ liệu)",
@@ -1633,24 +1708,6 @@ with st.sidebar:
             if hasattr(storage, "save_memory"):
                 storage.save_memory(st.session_state.long_term_memory, user_key=new_ukey)
             st.toast("Đã lưu cá nhân hóa và trí nhớ dài hạn!", icon=":material/check_circle:")
-
-    if st.button(
-        "Trí nhớ & Kho kiến thức (RAG)",
-        icon=":material/database:",
-        key="open_memory_kb_btn",
-        width="stretch",
-        type="secondary",
-    ):
-        _open_memory_knowledge_dialog()
-
-    with st.expander("Cài đặt nâng cao", icon=":material/tune:", expanded=False):
-        st.slider(
-            "Độ sáng tạo (Temperature)",
-            min_value=0.0,
-            max_value=1.2,
-            step=0.1,
-            key="temperature",
-        )
 
     st.space("small")
     if st.button("Cuộc trò chuyện mới", icon=":material/edit_square:", width="stretch", type="primary"):
@@ -1914,6 +1971,15 @@ def _render_chat_body() -> None:
                 st.rerun()
 
     if not current_session["messages"]:
+        st.html(
+            ui_theme.render_command_hero_html(
+                mascot_id=str(st.session_state.get("ui_mascot", "iron_core")),
+                effects_enabled=bool(st.session_state.get("ui_effects_enabled", True)),
+                reduced_motion=bool(st.session_state.get("ui_reduced_motion", False)),
+                active_model_label=str(st.session_state.get("model_label", "Auto")),
+                search_label=reasoning.SEARCH_MODES.get(st.session_state.get("search_mode", "auto"), "Tự động"),
+            )
+        )
         st.space("small")
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
             st.markdown("**Gợi ý bắt đầu nhanh**")

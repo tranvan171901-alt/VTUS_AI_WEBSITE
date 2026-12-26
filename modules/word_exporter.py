@@ -82,6 +82,12 @@ def extract_word_title_and_body(
 ) -> tuple[str, str]:
     """Tách tiêu đề chính và chuẩn hóa nội dung Markdown cho tài liệu Word."""
     raw = (markdown_text or "").strip()
+    try:
+        from modules.output_formatter import normalize_markdown_output
+
+        raw = normalize_markdown_output(raw)
+    except Exception:
+        pass
     tag_match = re.search(r"<vtus_word(?:\s+title=\"([^\"]*)\")?\s*>([\s\S]*?)</vtus_word>", raw, re.IGNORECASE)
     tagged_title = ""
     if tag_match:

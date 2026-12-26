@@ -155,8 +155,26 @@ def _connect(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS knowledge_versions (
+                version_id TEXT PRIMARY KEY,
+                entry_key TEXT NOT NULL,
+                user_key TEXT NOT NULL,
+                topic TEXT NOT NULL DEFAULT 'general',
+                source_type TEXT NOT NULL DEFAULT 'document',
+                source_ref TEXT NOT NULL DEFAULT '',
+                trust_score REAL NOT NULL DEFAULT 0.7,
+                version_num INTEGER NOT NULL DEFAULT 1,
+                content TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL
+            )
+            """
+        )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_user ON documents(user_key, created_at DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_user ON chunks(user_key, doc_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_kv_user_key ON knowledge_versions(user_key, entry_key, version_num DESC)")
         conn.commit()
         yield conn
     finally:
@@ -561,3 +579,113 @@ def hybrid_knowledge_and_web_context(
         "external_count": len(ext_blocks),
         "combined_text": "\n\n====================\n\n".join(sections),
     }
+
+
+def save_verified_knowledge_entry(
+    *,
+    entry_key: str,
+    content: str,
+    topic: str = "general",
+    source_type: str = "document",  # document | web | feedback
+    source_ref: str = "",
+    trust_score: float = 0.8,
+    user_key: str = "default",
+    db_path: Path | None = None,
+) -> Dict[str, Any]:
+    """Lưu mục tri thức đã kiểm chứng có phiên bản hóa (versioning) và cách ly theo user_key."""
+    u_key = storage._sanitize_user_key(user_key)
+    ekey = re.sub(r"[^A-Za-z0-9_.-]+", "_", (entry_key or "").strip().lower()).strip("_")[:64]
+    clean_content = " ".join((content or "").strip().split())
+    if not ekey or not clean_content:
+        return {"ok": False, "error": "Thiếu khóa định danh hoặc nội dung tri thức."}
+
+    src_type = source_type if source_type in ("document", "web", "feedback") else "document"
+    t_score = max(0.0, min(1.0, float(trust_score)))
+    now = time.time()
+
+    with _DB_LOCK:
+        with _connect(db_path) as conn:
+            latest = conn.execute(
+                "SELECT version_id, version_num, content FROM knowledge_versions WHERE user_key = ? AND entry_key = ? ORDER BY version_num DESC LIMIT 1",
+                (u_key, ekey),
+            ).fetchone()
+            if latest and " ".join(str(latest["content"]).split()).lower() == clean_content.lower():
+                return {
+                    "ok": True,
+                    "status": "unchanged",
+                    "version_id": latest["version_id"],
+                    "version_num": int(latest["version_num"]),
+                }
+            next_ver = (int(latest["version_num"]) + 1) if latest else 1
+            ver_id = hashlib.sha1(f"{u_key}:{ekey}:{next_ver}:{now}".encode("utf-8")).hexdigest()[:12]
+            conn.execute(
+                "UPDATE knowledge_versions SET is_active = 0 WHERE user_key = ? AND entry_key = ?",
+                (u_key, ekey),
+            )
+            conn.execute(
+                """
+                INSERT INTO knowledge_versions
+                (version_id, entry_key, user_key, topic, source_type, source_ref, trust_score, version_num, content, is_active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (ver_id, ekey, u_key, (topic or "general").strip()[:48], src_type, str(source_ref or "")[:240], t_score, next_ver, clean_content, now),
+            )
+            conn.commit()
+    return {
+        "ok": True,
+        "status": "updated" if next_ver > 1 else "created",
+        "version_id": ver_id,
+        "version_num": next_ver,
+        "conflict_with_previous": bool(latest),
+    }
+
+
+def list_knowledge_versions(
+    *,
+    user_key: str = "default",
+    entry_key: Optional[str] = None,
+    topic: Optional[str] = None,
+    db_path: Path | None = None,
+) -> List[Dict[str, Any]]:
+    u_key = storage._sanitize_user_key(user_key)
+    clauses = ["user_key = ?"]
+    params: List[Any] = [u_key]
+    if entry_key:
+        clauses.append("entry_key = ?")
+        params.append(entry_key)
+    if topic:
+        clauses.append("topic = ?")
+        params.append(topic)
+    sql = f"SELECT * FROM knowledge_versions WHERE {' AND '.join(clauses)} ORDER BY entry_key ASC, version_num DESC LIMIT 100"
+    with _DB_LOCK:
+        with _connect(db_path) as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def restore_knowledge_version(
+    version_id: str,
+    *,
+    user_key: str = "default",
+    db_path: Path | None = None,
+) -> bool:
+    u_key = storage._sanitize_user_key(user_key)
+    with _DB_LOCK:
+        with _connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT entry_key FROM knowledge_versions WHERE version_id = ? AND user_key = ?",
+                (version_id, u_key),
+            ).fetchone()
+            if not row:
+                return False
+            ekey = row["entry_key"]
+            conn.execute(
+                "UPDATE knowledge_versions SET is_active = 0 WHERE user_key = ? AND entry_key = ?",
+                (u_key, ekey),
+            )
+            conn.execute(
+                "UPDATE knowledge_versions SET is_active = 1 WHERE version_id = ? AND user_key = ?",
+                (version_id, u_key),
+            )
+            conn.commit()
+    return True

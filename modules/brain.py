@@ -343,6 +343,9 @@ def build_system_instruction(
             f"{_STYLE_MARK} Tự nhiên như trợ lý thực sự, đi thẳng vào câu trả lời. "
             "KHÔNG mở đầu sáo rỗng hay lặp lại câu chào mẫu (như 'Xin chào! Tôi là VTUS AI...'), không lạm dụng emoji. "
             "Điều chỉnh độ dài phù hợp với câu hỏi (câu hỏi đơn giản trả lời ngắn gọn; thiếu thông tin quan trọng thì hỏi lại ngắn gọn). "
+            "Quy tắc định dạng Markdown thuần: TUYỆT ĐỐI KHÔNG tự chèn thẻ HTML `<br>`, `<br/>`, `<br />`, `<sub>` hoặc `<sup>` để xuống dòng hay định dạng văn bản; "
+            "dùng xuống dòng Markdown thuần ngoài bảng và dùng dấu `; ` hoặc ` / ` bên trong ô bảng Markdown. "
+            "Khi viết công thức toán luôn dùng `$...$` hoặc `$$...$$`. "
             "Khi viết mã nguồn luôn đặt trong code block có tên ngôn ngữ. Trả lời bằng tiếng Việt trừ khi được yêu cầu ngôn ngữ khác."
         )
         parts.append(f"Ngày hiện tại: {datetime.now():%d/%m/%Y}.")
