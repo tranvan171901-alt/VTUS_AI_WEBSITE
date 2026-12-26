@@ -31,7 +31,7 @@ except ImportError:
     httpx = None  # type: ignore
     HAS_HTTPX = False
 
-from modules import config, model_router, shared_store
+from modules import config, model_router, shared_store, system_clock
 from modules.security import redact_secrets
 
 logging.basicConfig(
@@ -348,7 +348,7 @@ def build_system_instruction(
             "Khi viết công thức toán luôn dùng `$...$` hoặc `$$...$$`. "
             "Khi viết mã nguồn luôn đặt trong code block có tên ngôn ngữ. Trả lời bằng tiếng Việt trừ khi được yêu cầu ngôn ngữ khác."
         )
-        parts.append(f"Ngày hiện tại: {datetime.now():%d/%m/%Y}.")
+        parts.append(system_clock.format_clock_context())
     return "\n\n".join(parts)
 
 

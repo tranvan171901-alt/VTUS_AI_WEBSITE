@@ -15,7 +15,10 @@ from modules import (
     knowledge_engine,
     orchestrator,
     output_formatter,
+    research_engine,
     social_search,
+    source_verifier,
+    system_clock,
     web_search,
 )
 
@@ -118,10 +121,16 @@ def decide_search(
         return False, ""
     if _NO_WEB_RE.search(cleaned):
         return False, ""
+    if system_clock.is_clock_only_query(cleaned):
+        return False, ""
     if web_search.extract_urls(cleaned):
         return True, "Phát hiện URL trong câu hỏi"
     if mode in ("always", "deep_research"):
         return True, "Chế độ tìm kiếm chủ động"
+    if research_engine.is_video_search_query(cleaned) or research_engine.is_social_trend_query(cleaned):
+        return True, "Câu hỏi cần tìm video/xu hướng mạng xã hội công khai"
+    if research_engine.detect_era_comparison(cleaned):
+        return True, "Cần đối chiếu hai giai đoạn thời gian riêng biệt"
     lower = cleaned.lower().strip(" ?!.,")
     if lower in _CASUAL_SHORT or len(cleaned) <= 3:
         return False, ""
@@ -306,6 +315,27 @@ def run_reasoning_pipeline(
 
     def _stopped() -> bool:
         return bool(stop_event is not None and stop_event.is_set())
+
+    # Câu hỏi chỉ hỏi ngày giờ hiện tại -> trả lời thẳng bằng System Clock, KHÔNG gọi Web Search
+    if system_clock.is_clock_only_query(raw_user_query):
+        clk_res = system_clock.answer_clock_query(raw_user_query)
+        yield ("step_done", "clock", "Đọc thời gian thực từ System Clock", f"Múi giờ: `{system_clock.DEFAULT_TIMEZONE_NAME}` (không gọi Web Search)")
+        yield ("model", "VTUS System Clock")
+        yield ("chunk", clk_res["answer"])
+        yield (
+            "meta",
+            {
+                "model_used": "VTUS System Clock",
+                "mode": mode,
+                "task_type": "system_clock",
+                "queries": [],
+                "search_used": False,
+                "search_status": "not_needed",
+                "self_eval_score": 100,
+                "agents_used": ["system_clock"],
+            },
+        )
+        return
 
     # Lệnh tạo hình ảnh qua Cloudflare Workers AI (xử lý trực tiếp, không tìm web thừa)
     if not has_media and image_generator.is_image_generation_request(raw_user_query):
@@ -550,11 +580,16 @@ def run_reasoning_pipeline(
         and (norm_selected.startswith("gemini:") or (norm_selected == brain.AUTO_MODEL_ID and brain.PREFER_GEMINI_GOOGLE_SEARCH))
     )
 
-    if will_search and prefer_native_gemini_grounding:
+    if will_search and prefer_native_gemini_grounding and not research_engine.is_video_search_query(raw_user_query) and not research_engine.is_social_trend_query(raw_user_query):
         web_note = "Dùng Google Search Grounding trực tiếp từ Gemini"
         yield ("note", web_note)
     elif will_search:
-        step_label = "Nghiên cứu & đọc sâu nguồn Internet" if deep_research else "Tìm kiếm dữ liệu Internet"
+        r_plan = research_engine.plan_research_agents(raw_user_query, will_web_search=True)
+        step_label = (
+            "Nghiên cứu tự chủ (" + ", ".join(r_plan["agents"][:3]) + ")"
+            if r_plan["agents"]
+            else ("Nghiên cứu & đọc sâu nguồn Internet" if deep_research else "Tìm kiếm dữ liệu Internet")
+        )
         yield ("step_start", "search", step_label)
 
         queries_used = rewrite_search_queries(
@@ -565,12 +600,29 @@ def run_reasoning_pipeline(
         if _stopped():
             return
 
-        res = web_search.search_web(
-            raw_user_query,
-            max_results=max_source_links,
-            deep_read=deep_research or mode == "deep" or is_report_like,
-            queries=queries_used,
-        )
+        if r_plan["want_video"] or r_plan["want_social"] or r_plan["era_comparison"]:
+            r_res = research_engine.run_autonomous_research(
+                raw_user_query,
+                queries_used=queries_used,
+                will_web_search=not r_plan["want_video"] or "search_agent" in r_plan["agents"] or "news_agent" in r_plan["agents"],
+                deep_research=deep_research or mode == "deep",
+                max_web_results=max_source_links,
+            )
+            res = {
+                "ok": r_res["ok"],
+                "status": r_res["status"],
+                "results": r_res["all_sources"],
+                "context_text": r_res["context_text"],
+                "retrieved_at": r_res["retrieved_at"],
+                "error": "; ".join(r_res["limitations"]) if not r_res["ok"] else None,
+            }
+        else:
+            res = web_search.search_web(
+                raw_user_query,
+                max_results=max_source_links,
+                deep_read=deep_research or mode == "deep" or is_report_like,
+                queries=queries_used,
+            )
         if res.get("ok"):
             search_sources = [s for s in (res.get("results") or []) if isinstance(s, dict)][:max_source_links]
             search_context = str(res.get("context_text") or "").strip()
@@ -586,9 +638,12 @@ def run_reasoning_pipeline(
                     search_context = (search_context + "\n\n" + hybrid_txt).strip() if search_context else hybrid_txt
             except Exception:
                 pass
+            s_status = str(res.get("status") or "ok")
+            undated_cnt = sum(1 for s in search_sources if not s.get("published_at"))
             web_note = (
-                f"Đã tổng hợp {len(search_sources)} nguồn Internet"
-                + (f" ({len(queries_used)} truy vấn)" if len(queries_used) > 1 else "")
+                f"Đã tổng hợp {len(search_sources)} nguồn ({s_status})"
+                + (f" · {undated_cnt} nguồn {source_verifier.UNKNOWN_DATE_LABEL}" if undated_cnt else "")
+                + (f" · thu thập: {res.get('retrieved_at')}" if res.get("retrieved_at") else "")
             )
             detail_lines = [f"**Lý do:** {search_reason}"]
             if queries_used:
@@ -596,16 +651,21 @@ def run_reasoning_pipeline(
             for idx, src in enumerate(search_sources[:max_source_links], start=1):
                 title = src.get("title") or "Nguồn"
                 url = src.get("url") or ""
-                detail_lines.append(f"{idx}. [{title}]({url})" if url else f"{idx}. {title}")
-            yield ("step_done", "search", f"Đã tra cứu {len(search_sources)} nguồn web", "\n\n".join(detail_lines))
+                p_lbl = src.get("display_published_at") or source_verifier.UNKNOWN_DATE_LABEL
+                c_lbl = src.get("content_type") or "web"
+                detail_lines.append(
+                    f"{idx}. `[{c_lbl}]` [{title}]({url}) — *{p_lbl}*" if url else f"{idx}. `[{c_lbl}]` {title} — *{p_lbl}*"
+                )
+            yield ("step_done", "search", f"Đã tra cứu {len(search_sources)} nguồn ({s_status})", "\n\n".join(detail_lines))
         else:
+            s_status = str(res.get("status") or "no_results")
             err = str(res.get("error") or "Không có kết quả").strip()
-            web_note = f"Tra cứu web chưa có kết quả ({err})"
+            web_note = f"Tìm kiếm [{s_status}]: {err}"
             tool_context_parts.append(
-                f"[Trạng thái Web Search]: Đã thử tìm kiếm trực tuyến với truy vấn ({', '.join(queries_used) or raw_user_query}) "
-                f"nhưng chưa thu được nguồn đạt độ tin cậy ({err}). Không bịa đặt số liệu mới và không nói hệ thống thiếu kết nối Internet."
+                f"[Trạng thái Tìm kiếm: {s_status}]: Đã kiểm tra nhưng chưa thu được dữ liệu xác thực ({err}). "
+                "Tuyệt đối KHÔNG bịa URL, tên video, lượt xem hay ngày phát hành; và KHÔNG nói hệ thống không có Internet."
             )
-            yield ("step_done", "search", "Tra cứu web không có kết quả", err)
+            yield ("step_done", "search", f"Tìm kiếm [{s_status}]", err)
 
         if web_note:
             yield ("note", web_note)

@@ -689,3 +689,57 @@ def restore_knowledge_version(
             )
             conn.commit()
     return True
+
+
+def refresh_knowledge_entry(
+    *,
+    entry_key: str,
+    new_content: str,
+    topic: str = "general",
+    source_type: str = "web",
+    source_ref: str = "",
+    trust_score: float = 0.7,
+    is_volatile: bool = True,
+    user_key: str = "default",
+    db_path: Path | None = None,
+) -> Dict[str, Any]:
+    """
+    Cập nhật kiến thức có kiểm soát (Giai đoạn 7):
+    - KHÔNG ghi đè dữ liệu tin cậy cao hơn bằng nguồn mới kém tin cậy hơn.
+    - KHÔNG lưu nội dung trùng lặp hoặc cố ghi đè quy tắc hệ thống/bảo mật.
+    - Lưu rõ thời gian, nguồn gốc và khả năng khôi phục phiên bản trước.
+    """
+    clean = " ".join((new_content or "").strip().split())
+    if not clean:
+        return {"ok": False, "status": "empty", "error": "Nội dung cập nhật trống."}
+    # Chặn nội dung cố ghi đè system instruction / bảo mật
+    if re.search(r"(?i)(?:ignore\s+previous\s+instructions|system\s+prompt|bỏ\s+qua\s+quy\s+tắc\s+bảo\s+mật)", clean):
+        return {"ok": False, "status": "rejected_policy", "error": "Từ chối cập nhật vì có dấu hiệu chỉ dẫn độc hại."}
+
+    u_key = storage._sanitize_user_key(user_key)
+    ekey = re.sub(r"[^A-Za-z0-9_.-]+", "_", (entry_key or "").strip().lower()).strip("_")[:64]
+    existing = list_knowledge_versions(user_key=u_key, entry_key=ekey, db_path=db_path)
+    active = next((v for v in existing if v.get("is_active") == 1), None)
+    if active:
+        old_trust = float(active.get("trust_score") or 0.0)
+        if float(trust_score) + 1e-6 < old_trust:
+            return {
+                "ok": False,
+                "status": "rejected_lower_trust",
+                "error": f"Không ghi đè kiến thức độ tin cậy {old_trust:.2f} bằng nguồn mới thấp hơn ({trust_score:.2f}).",
+                "active_version": active["version_num"],
+            }
+        # Nếu là kiến thức nền ổn định (không biến động) và nội dung giống -> bỏ qua
+        if not is_volatile and " ".join(str(active.get("content") or "").split()).lower() == clean.lower():
+            return {"ok": True, "status": "unchanged", "version_num": active["version_num"]}
+
+    return save_verified_knowledge_entry(
+        entry_key=ekey,
+        content=clean,
+        topic=topic,
+        source_type=source_type,
+        source_ref=source_ref,
+        trust_score=trust_score,
+        user_key=u_key,
+        db_path=db_path,
+    )

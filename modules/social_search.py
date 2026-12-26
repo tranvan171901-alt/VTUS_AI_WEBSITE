@@ -12,12 +12,13 @@ Social Search Engine hợp pháp cho VTUS AI:
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import urllib.parse
 
 from duckduckgo_search import DDGS
 import requests
 
+from modules import source_verifier, system_clock, video_search
 from modules.security import validate_outbound_url
 
 _HEADERS = {
@@ -33,7 +34,7 @@ def _clean_snippet(text: str, max_chars: int = 360) -> str:
     return cleaned
 
 
-def search_reddit(query: str, max_results: int = 4, sort: str = "relevance") -> List[Dict[str, Any]]:
+def search_reddit(query: str, max_results: int = 4, sort: str = "relevance", time_range: str = "year") -> List[Dict[str, Any]]:
     """Tìm bài thảo luận công khai trên Reddit qua endpoint search.json chính thức."""
     q = (query or "").strip()
     if not q:
@@ -43,11 +44,12 @@ def search_reddit(query: str, max_results: int = 4, sort: str = "relevance") -> 
     if not ok:
         return []
 
+    t_param = time_range if time_range in ("hour", "day", "week", "month", "year", "all") else "year"
     results: List[Dict[str, Any]] = []
     try:
         resp = requests.get(
             url,
-            params={"q": q, "sort": sort, "t": "year", "limit": max(1, min(max_results + 2, 10))},
+            params={"q": q, "sort": sort, "t": t_param, "limit": max(1, min(max_results + 2, 10))},
             headers=_HEADERS,
             timeout=7,
         )
@@ -64,17 +66,26 @@ def search_reddit(query: str, max_results: int = 4, sort: str = "relevance") -> 
                 sub = str(d.get("subreddit_name_prefixed") or "reddit")
                 score = int(d.get("score") or 0)
                 comments = int(d.get("num_comments") or 0)
+                created_utc = d.get("created_utc")
+                pub_iso = source_verifier.parse_strict_date(created_utc)
                 if title:
                     results.append(
-                        {
-                            "platform": "Reddit",
-                            "title": title,
-                            "url": post_url,
-                            "author": str(d.get("author") or ""),
-                            "community": sub,
-                            "engagement": f"{score} upvotes · {comments} bình luận",
-                            "snippet": body or f"Thảo luận tại {sub} ({score} upvotes, {comments} bình luận).",
-                        }
+                        source_verifier.build_verified_source_record(
+                            title=title,
+                            source=sub,
+                            url=post_url,
+                            published_at=pub_iso,
+                            content_type="social",
+                            platform="Reddit",
+                            snippet=body or f"Thảo luận tại {sub} ({score} upvotes, {comments} bình luận).",
+                            query=q,
+                            extra={
+                                "author": str(d.get("author") or ""),
+                                "community": sub,
+                                "engagement": f"{score} upvotes · {comments} bình luận",
+                                "verified_metrics": {"upvotes": score, "comments": comments},
+                            },
+                        )
                     )
                 if len(results) >= max_results:
                     return results
@@ -89,15 +100,17 @@ def search_reddit(query: str, max_results: int = 4, sort: str = "relevance") -> 
             if not isinstance(it, dict):
                 continue
             results.append(
-                {
-                    "platform": "Reddit",
-                    "title": _clean_snippet(str(it.get("title") or ""), 160),
-                    "url": str(it.get("href") or ""),
-                    "author": "",
-                    "community": "reddit",
-                    "engagement": "",
-                    "snippet": _clean_snippet(str(it.get("body") or ""), 340),
-                }
+                source_verifier.build_verified_source_record(
+                    title=_clean_snippet(str(it.get("title") or ""), 160),
+                    source="reddit",
+                    url=str(it.get("href") or ""),
+                    published_at=it.get("published") or it.get("date"),
+                    content_type="social",
+                    platform="Reddit",
+                    snippet=_clean_snippet(str(it.get("body") or ""), 340),
+                    query=q,
+                    extra={"author": "", "community": "reddit", "engagement": ""},
+                )
             )
             if len(results) >= max_results:
                 break
@@ -135,15 +148,22 @@ def search_hackernews(query: str, max_results: int = 3) -> List[Dict[str, Any]]:
             cmts = int(h.get("num_comments") or 0)
             if title:
                 out.append(
-                    {
-                        "platform": "Hacker News",
-                        "title": title,
-                        "url": hn_url,
-                        "author": str(h.get("author") or ""),
-                        "community": "news.ycombinator.com",
-                        "engagement": f"{pts} điểm · {cmts} bình luận",
-                        "snippet": _clean_snippet(str(h.get("story_text") or h.get("url") or title), 300),
-                    }
+                    source_verifier.build_verified_source_record(
+                        title=title,
+                        source="news.ycombinator.com",
+                        url=hn_url,
+                        published_at=h.get("created_at"),
+                        content_type="social",
+                        platform="Hacker News",
+                        snippet=_clean_snippet(str(h.get("story_text") or h.get("url") or title), 300),
+                        query=q,
+                        extra={
+                            "author": str(h.get("author") or ""),
+                            "community": "news.ycombinator.com",
+                            "engagement": f"{pts} điểm · {cmts} bình luận",
+                            "verified_metrics": {"points": pts, "comments": cmts},
+                        },
+                    )
                 )
         return out[:max_results]
     except Exception:
@@ -202,23 +222,40 @@ def search_social(
     *,
     platforms: tuple[str, ...] = ("reddit", "youtube", "hackernews"),
     max_per_platform: int = 3,
+    country: str = "",
+    language: str = "",
+    time_range: Optional[str] = None,
+    topic: str = "",
 ) -> Dict[str, Any]:
     """
-    Tìm kiếm thảo luận & nội dung cộng đồng đa nền tảng (Reddit, YouTube, Hacker News).
+    Tìm kiếm thảo luận & xu hướng cộng đồng đa nền tảng (Reddit, YouTube, Hacker News, TikTok công khai).
+    Có ghi rõ thời điểm thu thập (retrieved_at), chỉ số xác minh được và giới hạn của từng nền tảng.
     """
     q = (query or "").strip()
+    clk = system_clock.get_system_time_snapshot()
+    retrieved_at = clk.get("iso")
     if not q:
-        return {"ok": False, "results": [], "context_text": "", "error": "Từ khóa trống."}
+        return {"ok": False, "results": [], "context_text": "", "retrieved_at": retrieved_at, "error": "Từ khóa trống."}
+
+    eff_query = " ".join(p for p in (q, topic.strip(), country.strip()) if p).strip()
+    limitations: List[str] = []
+    if any(p.lower() in ("tiktok", "facebook", "instagram") for p in platforms):
+        limitations.append(
+            "TikTok/Facebook/Instagram không cung cấp API xu hướng công khai miễn phí không đăng nhập; "
+            "chỉ trả dữ liệu công khai lập chỉ mục được, không có số liệu viral realtime toàn nền tảng."
+        )
 
     tasks: Dict[str, Any] = {}
     all_items: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         if "reddit" in platforms:
-            tasks[pool.submit(search_reddit, q, max_per_platform)] = "Reddit"
+            tasks[pool.submit(search_reddit, eff_query, max_per_platform, "top" if time_range in ("day", "week") else "relevance", time_range or "year")] = "Reddit"
         if "youtube" in platforms:
-            tasks[pool.submit(search_youtube, q, max_per_platform)] = "YouTube"
+            tasks[pool.submit(search_youtube, eff_query, max_per_platform)] = "YouTube"
         if "hackernews" in platforms:
-            tasks[pool.submit(search_hackernews, q, max_per_platform)] = "Hacker News"
+            tasks[pool.submit(search_hackernews, eff_query, max_per_platform)] = "Hacker News"
+        if "tiktok" in platforms:
+            tasks[pool.submit(video_search._ddgs_video_search_platform, eff_query, "tiktok", max_per_platform, time_range)] = "TikTok"
 
         for fut in as_completed(tasks):
             try:
@@ -226,18 +263,28 @@ def search_social(
             except Exception:
                 continue
 
+    all_items = source_verifier.deduplicate_sources(all_items)
     if not all_items:
         return {
             "ok": False,
+            "status": "no_results",
             "results": [],
+            "retrieved_at": retrieved_at,
+            "limitations": limitations,
             "context_text": "",
-            "error": "Không tìm thấy thảo luận cộng đồng phù hợp.",
+            "error": "Không tìm thấy thảo luận/xu hướng cộng đồng phù hợp.",
         }
 
     blocks: List[str] = []
     for idx, item in enumerate(all_items, start=1):
+        pub_lbl = item.get("display_published_at") or source_verifier.UNKNOWN_DATE_LABEL
         meta = " | ".join(
-            p for p in (item.get("platform"), item.get("community"), item.get("engagement")) if p
+            p for p in (
+                item.get("platform"),
+                item.get("community"),
+                item.get("engagement"),
+                f"Ngày phát hành: {pub_lbl}",
+            ) if p
         )
         blocks.append(
             f"[Cộng đồng {idx}] {item['title']}\n"
@@ -246,15 +293,21 @@ def search_social(
             f"Tóm tắt: {item['snippet']}"
         )
 
+    limit_note = ("\nGiới hạn dữ liệu: " + " ".join(limitations)) if limitations else ""
     context_text = (
-        "Dữ liệu thảo luận cộng đồng (Lưu ý: Đây là quan điểm/trải nghiệm người dùng trên mạng xã hội, "
-        "cần phân biệt với thông tin kiểm chứng chính thức):\n\n"
-        + "\n\n---\n\n".join(blocks)
+        f"Dữ liệu thảo luận cộng đồng (Thời điểm thu thập: {retrieved_at or 'không rõ'} — "
+        "Lưu ý: Đây là quan điểm/dữ liệu công khai trên mạng xã hội, KHÔNG tự tuyên bố là 'viral' nếu thiếu chỉ số xác minh):"
+        f"{limit_note}\n\n"
+        + "\n\n".join(blocks)
     )
     return {
         "ok": True,
+        "status": "ok",
         "results": all_items,
-        "context_text": context_text,
         "sources_count": len(all_items),
+        "retrieved_at": retrieved_at,
+        "filters": {"country": country, "language": language, "time_range": time_range, "topic": topic, "platforms": list(platforms)},
+        "limitations": limitations,
+        "context_text": context_text,
         "error": None,
     }

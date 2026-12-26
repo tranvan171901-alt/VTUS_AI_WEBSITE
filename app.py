@@ -781,7 +781,11 @@ def _run_assistant_turn(
                     s_title = (src.get("title") or "").strip()
                     s_url = (src.get("url") or "").strip()
                     if s_title and s_url:
-                        links_md.append(f"- [{s_title}]({s_url})")
+                        c_tag = str(src.get("content_type") or "web").upper()
+                        p_lbl = str(src.get("display_published_at") or "không rõ ngày phát hành")
+                        u_lbl = f" · cập nhật: {src['updated_at']}" if src.get("updated_at") else ""
+                        r_lbl = f" · thu thập: {src['retrieved_at']}" if src.get("retrieved_at") else ""
+                        links_md.append(f"- `[{c_tag}]` [{s_title}]({s_url}) — *{p_lbl}{u_lbl}{r_lbl}*")
                 if links_md:
                     text += "\n\n---\n**Nguồn tham khảo:**\n" + "\n".join(links_md)
             reply = text
@@ -1977,26 +1981,6 @@ def _render_chat_body() -> None:
                 search_label=reasoning.SEARCH_MODES.get(st.session_state.get("search_mode", "auto"), "Tự động"),
             )
         )
-        st.space("small")
-        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-            st.markdown("**Gợi ý bắt đầu nhanh**")
-            if st.button("Đổi gợi ý", icon=":material/shuffle:", key="refresh_suggestions", type="tertiary"):
-                st.session_state.visible_suggestions = _pick_suggestions(
-                    4, exclude=st.session_state.visible_suggestions
-                )
-                st.rerun()
-
-        cols = st.columns(2, gap="small")
-        for idx, suggestion in enumerate(st.session_state.visible_suggestions):
-            with cols[idx % 2]:
-                if st.button(
-                    suggestion,
-                    key=f"quick_{idx}_{hash(suggestion)}",
-                    width="stretch",
-                    wrap=True,
-                ):
-                    st.session_state.pending_prompt = suggestion
-                    st.rerun()
 
 
 def _render_word_preview_panel(*, fullscreen: bool = False) -> None:

@@ -16,7 +16,12 @@ from bs4 import BeautifulSoup
 from duckduckgo_search import DDGS
 import requests
 
+from modules import source_verifier, system_clock
 from modules.security import validate_outbound_url
+
+_SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE_TTL_NEWS_S = 180.0
+_CACHE_TTL_EVERGREEN_S = 1800.0
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -359,16 +364,43 @@ def _safe_http_get(url: str, timeout: int = 6, max_redirects: int = 3) -> reques
     return None
 
 
+def _extract_meta_dates(html_text: str) -> tuple[str, str]:
+    """Trích xuất ngày xuất bản / cập nhật từ meta tags chuẩn HTML (nếu có thật, không suy đoán)."""
+    pub = ""
+    upd = ""
+    try:
+        soup = BeautifulSoup(html_text, "html.parser")
+        for attr, names in (
+            ("property", ("article:published_time", "og:published_time", "article:modified_time", "og:updated_time")),
+            ("name", ("pubdate", "publishdate", "date", "dc.date.issued", "lastmod", "revised")),
+        ):
+            for tag in soup.find_all("meta", attrs={attr: True}):
+                key = str(tag.get(attr) or "").strip().lower()
+                val = str(tag.get("content") or "").strip()
+                if key in names and val:
+                    norm = source_verifier.parse_strict_date(val)
+                    if not norm:
+                        continue
+                    if "modified" in key or "updated" in key or "lastmod" in key or "revised" in key:
+                        if not upd:
+                            upd = norm
+                    elif not pub:
+                        pub = norm
+    except Exception:
+        pass
+    return pub, upd
+
+
 def fetch_url_content(url: str, timeout: int = 6, max_chars: int = 2400) -> dict[str, str]:
-    """Đọc nội dung sạch từ một URL cụ thể (có kiểm tra chống SSRF)."""
+    """Đọc nội dung sạch từ một URL cụ thể (có kiểm tra chống SSRF và đọc meta dates)."""
     if not url or not url.startswith(("http://", "https://")):
-        return {"url": url, "title": "", "content": ""}
+        return {"url": url, "title": "", "content": "", "published_at": "", "updated_at": ""}
     if "news.google.com/rss/articles/" in url:
-        return {"url": url, "title": "", "content": ""}
+        return {"url": url, "title": "", "content": "", "published_at": "", "updated_at": ""}
     try:
         resp = _safe_http_get(url, timeout=timeout)
         if resp is None:
-            return {"url": url, "title": "", "content": ""}
+            return {"url": url, "title": "", "content": "", "published_at": "", "updated_at": ""}
         resp.raise_for_status()
         ctype = resp.headers.get("Content-Type", "").lower()
         if "text/html" not in ctype and "application/xhtml" not in ctype:
@@ -377,13 +409,16 @@ def fetch_url_content(url: str, timeout: int = 6, max_chars: int = 2400) -> dict
                     "url": resp.url or url,
                     "title": url,
                     "content": clean_text(resp.text, max_chars=max_chars),
+                    "published_at": "",
+                    "updated_at": "",
                 }
-            return {"url": url, "title": "", "content": ""}
+            return {"url": url, "title": "", "content": "", "published_at": "", "updated_at": ""}
         resp.encoding = resp.encoding or resp.apparent_encoding or "utf-8"
         title, content = _extract_readable_html(resp.text, max_chars=max_chars)
-        return {"url": resp.url or url, "title": title, "content": content}
+        pub_at, upd_at = _extract_meta_dates(resp.text)
+        return {"url": resp.url or url, "title": title, "content": content, "published_at": pub_at, "updated_at": upd_at}
     except Exception:
-        return {"url": url, "title": "", "content": ""}
+        return {"url": url, "title": "", "content": "", "published_at": "", "updated_at": ""}
 
 
 def fetch_page_snippet(url: str, timeout: int = 4, max_chars: int = 1000) -> str:
@@ -838,6 +873,14 @@ def search_web(
         }
 
     time_range = recency or detect_time_range(" ".join(raw_queries))
+    cache_key = f"{'|'.join(q.lower() for q in raw_queries)}|{max_results}|{int(deep_read)}|{time_range or 'evergreen'}"
+    ttl_s = _CACHE_TTL_NEWS_S if time_range in ("day", "week", "month") else _CACHE_TTL_EVERGREEN_S
+    now_mono = time.monotonic()
+    cached_entry = _SEARCH_CACHE.get(cache_key)
+    if cached_entry and (now_mono - cached_entry[0]) <= ttl_s:
+        hit = dict(cached_entry[1])
+        hit["cache_hit"] = True
+        return hit
 
     direct_urls = extract_urls(" ".join(raw_queries), limit=3)
     direct_results: list[dict[str, Any]] = []
@@ -849,7 +892,8 @@ def search_web(
                         "title": page.get("title") or page["url"],
                         "href": page["url"],
                         "body": page["content"],
-                        "published_date": "",
+                        "published_date": page.get("published_at") or "",
+                        "updated_at": page.get("updated_at") or "",
                         "source": "Đọc trực tiếp URL",
                     })
 
@@ -890,9 +934,13 @@ def search_web(
 
     if not all_raw:
         return {
-            "ok": False, "results": [], "context_text": "",
+            "ok": False,
+            "status": "no_results",
+            "results": [],
+            "context_text": "",
             "queries_used": search_queries or raw_queries,
             "sources_count": 0,
+            "retrieved_at": system_clock.get_system_time_snapshot().get("iso"),
             "error": "Không tìm thấy kết quả phù hợp trên Internet.",
         }
 
@@ -956,11 +1004,17 @@ def search_web(
                     except Exception:
                         pass
 
-    cleaned_results: list[dict[str, str]] = []
+    cleaned_results: list[dict[str, Any]] = []
     context_blocks: list[str] = []
 
-    now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
-    header_lines = [f"[THỜI ĐIỂM TRUY VẤN]: {now_str} (giờ máy chủ)"]
+    clk = system_clock.get_system_time_snapshot()
+    retrieved_at = clk.get("iso")
+    now_str = clk.get("display_full") or datetime.now().strftime("%d/%m/%Y %H:%M")
+    header_lines = [
+        f"[THỜI ĐIỂM HỆ THỐNG / THU THẬP (retrieved_at)]: {now_str}",
+        "[QUY TẮC NGÀY THÁNG BẮT BUỘC]: Không suy đoán ngày xuất bản. "
+        f"Nguồn không có ngày xác thực phải ghi chính xác: '{source_verifier.UNKNOWN_DATE_LABEL}'.",
+    ]
     if time_range:
         range_desc = {
             "day": "24 giờ qua (hôm nay)",
@@ -970,12 +1024,11 @@ def search_web(
         }.get(time_range, time_range)
         header_lines.append(
             f"[Ý ĐỊNH THỜI GIAN]: người dùng hỏi về '{range_desc}' — "
-            f"ưu tiên tuyệt đối nguồn có badge 🟢 hoặc 🟡, KHÔNG dùng ⛔"
+            f"ưu tiên tuyệt đối nguồn mới có ngày xác thực, KHÔNG trộn dữ liệu năm cũ với năm hiện tại"
         )
     header_lines.append(
-        "[XẾP HẠNG]: Nguồn 1 là tốt nhất (liên quan + mới nhất), giảm dần theo thứ tự. "
-        "Badge: 🟢 MỚI ≤24h | 🟡 TUẦN NÀY ≤7 ngày | 🟠 THÁNG NÀY ≤30 ngày | "
-        "🔴 CŨ | ⛔ RẤT CŨ (nhiều năm)"
+        "[XẾP HẠNG ĐỘ TIN CẬY]: Bậc 1 (Nguồn chính thức) > Bậc 2 (Tài liệu kỹ thuật/leaderboard) "
+        "> Bậc 3 (Báo chí uy tín) > Bậc 4 (Học thuật) > Bậc 5 (Cộng đồng) > Bậc 6 (Blog phụ)."
     )
     context_blocks.append("\n".join(header_lines))
 
@@ -984,23 +1037,39 @@ def search_web(
         title = clean_text(item.get("title") or "Nguồn tham khảo", max_chars=150)
         url = str(item.get("href") or item.get("url") or "").strip()
         snippet = clean_text(item.get("body") or item.get("snippet") or "", max_chars=snippet_limit)
-        pub_date = str(item.get("published_date") or "").strip()
+        pub_raw = str(item.get("published_date") or "").strip()
         source_name = str(item.get("source") or "").strip()
+        c_type = "news" if time_range in ("day", "week") else "web"
+        verified_rec = source_verifier.build_verified_source_record(
+            title=title,
+            source=source_name,
+            url=url,
+            published_at=pub_raw or None,
+            updated_at=item.get("updated_at"),
+            event_at=item.get("event_at"),
+            retrieved_at=retrieved_at,
+            content_type=c_type,
+            platform="web",
+            snippet=snippet,
+            query=combined_q,
+            verified_content=bool(deep_read and len(snippet) >= 350),
+        )
+        # Giữ tương thích trường published_date cũ
+        verified_rec["published_date"] = verified_rec["published_at"] or ""
+        cleaned_results.append(verified_rec)
 
-        cleaned_results.append({
-            "title": title,
-            "url": url,
-            "snippet": snippet,
-            "published_date": pub_date,
-            "source": source_name,
-        })
-
-        badge = _recency_badge(pub_date)
-        meta_parts = [badge]
+        pub_display = verified_rec["display_published_at"]
+        badge = _recency_badge(verified_rec["published_at"] or "")
+        meta_parts = [
+            badge,
+            f"Tin cậy bậc {verified_rec['reliability']['tier']} ({verified_rec['reliability']['label']})",
+            f"Ngày phát hành: {pub_display}",
+        ]
+        if verified_rec.get("updated_at"):
+            meta_parts.append(f"Cập nhật: {verified_rec['updated_at']}")
         if source_name:
             meta_parts.append(f"Kênh: {source_name}")
-        if pub_date:
-            meta_parts.append(f"Ngày XB: {pub_date}")
+        meta_parts.append(f"Xác minh: {verified_rec['verification_status']}")
 
         context_blocks.append(
             f"[Nguồn {idx}] {title}\n"
@@ -1008,6 +1077,15 @@ def search_web(
             + (f"URL: {url}\n" if url else "")
             + f"Nội dung: {snippet}"
         )
+
+    conflicts = source_verifier.detect_source_contradictions(cleaned_results)
+    if conflicts:
+        c_lines = ["[CẢNH BÁO MÂU THUẪN / CHÊNH LỆCH THỜI GIAN GIỮA CÁC NGUỒN]:"]
+        for c in conflicts[:4]:
+            c_lines.append(
+                f"- '{c['source_a']}' ({c['date_a']}) vs '{c['source_b']}' ({c['date_b']}): {c['reason']}"
+            )
+        context_blocks.append("\n".join(c_lines))
 
     if tavily_answers:
         context_blocks.append(
@@ -1017,15 +1095,25 @@ def search_web(
             f"{tavily_answers[0]}"
         )
 
-    return {
+    has_any_date = any(r.get("published_at") for r in cleaned_results)
+    result_payload = {
         "ok": True,
+        "status": "ok" if (has_any_date or not time_range) else "unverified",
         "results": cleaned_results,
+        "conflicts": conflicts,
         "context_text": "\n\n---\n\n".join(context_blocks),
         "queries_used": search_queries or raw_queries,
         "sources_count": len(cleaned_results),
         "time_range": time_range,
+        "retrieved_at": retrieved_at,
+        "cache_hit": False,
         "error": None,
     }
+    if len(_SEARCH_CACHE) >= 64:
+        oldest_k = min(_SEARCH_CACHE, key=lambda k: _SEARCH_CACHE[k][0])
+        _SEARCH_CACHE.pop(oldest_k, None)
+    _SEARCH_CACHE[cache_key] = (time.monotonic(), result_payload)
+    return result_payload
 
 
 search = search_web
