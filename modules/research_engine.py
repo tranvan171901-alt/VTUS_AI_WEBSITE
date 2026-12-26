@@ -17,14 +17,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from modules import social_search, source_verifier, system_clock, video_search, web_search
+from modules import adaptive_engine, social_search, source_verifier, system_clock, video_search, web_search
 
 _VIDEO_INTENT_RE = re.compile(
     r"\b(?:video|clip|shorts?|reel|reels|youtube|tiktok|xem\s+video|tìm\s+video)\b",
     re.IGNORECASE,
 )
 _SOCIAL_TREND_RE = re.compile(
-    r"\b(?:xu\s+hướng|trending|trend|hashtag|viral|lan\s+truyền|cộng\s+đồng|reddit|hacker\s*news|tiktok|facebook|instagram)\b",
+    r"\b(?:xu\s+hướng|trending|trend|hashtag|viral|lan\s+truyền|cộng\s+đồng|reddit|hacker\s*news|tiktok|facebook|instagram)\b|\bsite\s*:\s*(?:www\.)?(?:reddit|tiktok|facebook|youtube|instagram)\.com",
     re.IGNORECASE,
 )
 _NEWS_INTENT_RE = re.compile(
@@ -119,12 +119,16 @@ def run_autonomous_research(
     deep_research: bool = False,
     max_web_results: int = 5,
     time_range: Optional[str] = None,
+    user_key: str = "default",
+    user_interests: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Thực thi quy trình nghiên cứu tự chủ nhiều Agent song song,
-    phân biệt rõ trạng thái: 'ok' | 'no_results' | 'unverified' | 'timeout' | 'error'.
+    Thực thi quy trình nghiên cứu tự chủ nhiều Agent song song, tích hợp cá nhân hóa
+    an toàn (chỉ đọc sở thích được phép, không để sở thích cũ lấn át chủ đề mới).
+    Phân biệt rõ trạng thái: 'ok' | 'no_results' | 'unverified' | 'timeout' | 'error'.
     """
-    q = (query or "").strip()
+    q = adaptive_engine.sanitize_search_query_for_privacy((query or "").strip(), user_key=user_key)
+    eff_interests = list(user_interests) if user_interests is not None else adaptive_engine.get_enabled_interest_topics(user_key=user_key)
     clk = system_clock.get_system_time_snapshot()
     retrieved_at = clk.get("iso")
     plan = plan_research_agents(q, will_web_search=will_web_search)
@@ -158,15 +162,16 @@ def run_autonomous_research(
                 include_transcript_top=1 if deep_research else 0,
             )
         if plan["want_social"]:
-            soc_plats: List[str] = ["reddit", "hackernews"]
-            if "tiktok" in q.lower():
-                soc_plats.append("tiktok")
+            req_soc = social_search.detect_requested_social_platforms(q)
+            soc_plats: List[str] = req_soc if req_soc else ["reddit", "hackernews"]
             tasks["social"] = pool.submit(
                 social_search.search_social,
                 q,
                 platforms=tuple(soc_plats),
                 max_per_platform=3,
                 time_range=eff_time_range,
+                user_interests=eff_interests,
+                user_key=user_key,
             )
 
         for key, fut in tasks.items():

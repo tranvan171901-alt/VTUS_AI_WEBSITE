@@ -607,6 +607,7 @@ def run_reasoning_pipeline(
                 will_web_search=not r_plan["want_video"] or "search_agent" in r_plan["agents"] or "news_agent" in r_plan["agents"],
                 deep_research=deep_research or mode == "deep",
                 max_web_results=max_source_links,
+                user_key=user_key,
             )
             res = {
                 "ok": r_res["ok"],

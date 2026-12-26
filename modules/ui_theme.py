@@ -51,24 +51,26 @@ def _hex_rgba(hex_color: str, alpha: int = 255) -> Tuple[int, int, int, int]:
     return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
 
 
-@lru_cache(maxsize=32)
-def _render_mascot_png_data_uri(mascot_id: str, accent_hex: str) -> str:
+@lru_cache(maxsize=64)
+def _render_mascot_png_bytes(mascot_id: str, accent_hex: str, theme_type: str = "dark") -> bytes:
     """
-    Vẽ nhân vật AI nguyên bản độ phân giải cao (144x144 RGBA) bằng Pillow + hiệu ứng glow,
-    mã hóa base64 PNG để KHÔNG bao giờ bị DOMPurify của st.html() lọc bỏ như thẻ <svg>.
+    Vẽ nhân vật AI nguyên bản độ phân giải cao (144x144 RGBA) bằng Pillow + hiệu ứng glow.
+    Hỗ trợ hai bảng nền Dark/Light để dùng cả cho banner `st.html()` (data-URI) lẫn
+    avatar mặc định trong `st.chat_message("assistant", avatar=...)`.
     """
     if not HAS_PIL or Image is None or ImageDraw is None or ImageFilter is None:
-        return ""
+        return b""
 
+    is_light = str(theme_type or "dark").lower() == "light"
     size = 144
     accent = _hex_rgba(accent_hex, 255)
-    accent_soft = _hex_rgba(accent_hex, 120)
-    accent_core = (234, 248, 255, 255)
-    navy_dark = (8, 13, 24, 255)
-    armor_base = (16, 24, 39, 255)
-    armor_mid = (25, 39, 64, 255)
-    steel_line = (49, 77, 118, 255)
-    purple = (139, 92, 246, 255)
+    accent_soft = _hex_rgba(accent_hex, 130)
+    accent_core = (255, 255, 255, 255) if is_light else (234, 248, 255, 255)
+    navy_dark = (15, 23, 42, 255) if is_light else (8, 13, 24, 255)
+    armor_base = (240, 247, 255, 255) if is_light else (16, 24, 39, 255)
+    armor_mid = (219, 234, 254, 255) if is_light else (25, 39, 64, 255)
+    steel_line = (100, 116, 139, 255) if is_light else (49, 77, 118, 255)
+    purple = (124, 58, 237, 255) if is_light else (139, 92, 246, 255)
 
     canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     glow_layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -77,8 +79,8 @@ def _render_mascot_png_data_uri(mascot_id: str, accent_hex: str) -> str:
 
     if mascot_id == "vtus_bot":
         # Hào quang nền phía sau robot
-        gd.rounded_rectangle([24, 30, 120, 108], radius=16, fill=_hex_rgba(accent_hex, 95))
-        gd.ellipse([58, 4, 86, 32], fill=_hex_rgba(accent_hex, 140))
+        gd.rounded_rectangle([24, 30, 120, 108], radius=16, fill=_hex_rgba(accent_hex, 70 if is_light else 95))
+        gd.ellipse([58, 4, 86, 32], fill=_hex_rgba(accent_hex, 95 if is_light else 140))
 
         # Ăng-ten kép LED vuông
         d.rectangle([68, 16, 76, 32], fill=steel_line)
@@ -95,7 +97,7 @@ def _render_mascot_png_data_uri(mascot_id: str, accent_hex: str) -> str:
         # Viền sáng trên trán
         d.rounded_rectangle([38, 37, 106, 43], radius=2, fill=steel_line)
 
-        # Màn hình kính visor đen than
+        # Màn hình kính visor
         d.rounded_rectangle([36, 48, 108, 86], radius=8, fill=navy_dark, outline=steel_line, width=2)
         # Đôi mắt LED vuông phát sáng
         gd.rounded_rectangle([46, 57, 65, 76], radius=4, fill=accent)
@@ -113,7 +115,7 @@ def _render_mascot_png_data_uri(mascot_id: str, accent_hex: str) -> str:
         d.rectangle([82, 120, 94, 130], fill=accent)
 
     elif mascot_id == "minimal":
-        gd.rounded_rectangle([22, 22, 122, 122], radius=14, fill=_hex_rgba(accent_hex, 120))
+        gd.rounded_rectangle([22, 22, 122, 122], radius=14, fill=_hex_rgba(accent_hex, 85 if is_light else 120))
         d.rounded_rectangle([20, 20, 124, 124], radius=12, fill=armor_base, outline=accent, width=5)
         d.rounded_rectangle([36, 36, 108, 108], radius=8, fill=navy_dark, outline=steel_line, width=2)
         gd.rounded_rectangle([48, 48, 96, 96], radius=6, fill=accent)
@@ -128,8 +130,8 @@ def _render_mascot_png_data_uri(mascot_id: str, accent_hex: str) -> str:
         cheek_right = [(120, 62), (94, 74), (96, 98), (122, 84)]
 
         # Hào quang nền lõi năng lượng & khung ngoài
-        gd.polygon(outer_hex, fill=_hex_rgba(accent_hex, 85))
-        gd.ellipse([44, 66, 100, 118], fill=_hex_rgba(accent_hex, 165))
+        gd.polygon(outer_hex, fill=_hex_rgba(accent_hex, 60 if is_light else 85))
+        gd.ellipse([44, 66, 100, 118], fill=_hex_rgba(accent_hex, 120 if is_light else 165))
 
         # Khung giáp chính
         d.polygon(outer_hex, fill=armor_base, outline=accent, width=4)
@@ -162,12 +164,35 @@ def _render_mascot_png_data_uri(mascot_id: str, accent_hex: str) -> str:
         for cx, cy in ((12, 12), (126, 12), (12, 126), (126, 126)):
             d.rectangle([cx, cy, cx + 6, cy + 6], fill=accent)
 
-    glow_blurred = glow_layer.filter(ImageFilter.GaussianBlur(radius=9))
+    glow_blurred = glow_layer.filter(ImageFilter.GaussianBlur(radius=7 if is_light else 9))
     merged = Image.alpha_composite(glow_blurred, canvas)
     buf = io.BytesIO()
     merged.save(buf, format="PNG", optimize=True)
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return buf.getvalue()
+
+
+@lru_cache(maxsize=32)
+def _render_mascot_png_data_uri(mascot_id: str, accent_hex: str, theme_type: str = "dark") -> str:
+    raw = _render_mascot_png_bytes(mascot_id, accent_hex, theme_type)
+    if not raw:
+        return ""
+    b64 = base64.b64encode(raw).decode("ascii")
     return f"data:image/png;base64,{b64}"
+
+
+def get_chat_avatar_png_bytes(
+    mascot_id: str = "iron_core",
+    theme_type: str = "dark",
+    accent_hex: str | None = None,
+) -> bytes:
+    """
+    Trả về ảnh avatar PNG bytes cho `st.chat_message("assistant", avatar=...)`.
+    Tự động đổi màu nhấn và nền theo giao diện Dark/Light và nhân vật VTUS AI đang chọn.
+    """
+    t = "light" if str(theme_type or "dark").lower() == "light" else "dark"
+    m_id = mascot_id if mascot_id in MASCOT_OPTIONS else "iron_core"
+    eff_accent = accent_hex or ("#0284C7" if t == "light" else "#00D9FF")
+    return _render_mascot_png_bytes(m_id, eff_accent, t)
 
 
 def _mascot_img_tag(mascot_id: str, accent_hex: str, size: int = 48, alt: str = "VTUS AI") -> str:

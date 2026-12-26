@@ -15,6 +15,7 @@ import pandas as pd
 import streamlit as st
 
 from modules import (
+    adaptive_engine,
     brain,
     config,
     doc_generator,
@@ -28,9 +29,11 @@ from modules import (
     personalization,
     reasoning,
     shared_store,
+    social_search,
     storage,
     ui_theme,
     unified_context,
+    web_search,
 )
 from modules.security import redact_secrets
 from modules.split_pane import render_splitter_controller
@@ -626,8 +629,9 @@ def _run_assistant_turn(
     ui_mascot = str(st.session_state.get("ui_mascot", "iron_core"))
     ui_fx = bool(st.session_state.get("ui_effects_enabled", True))
     ui_rm = bool(st.session_state.get("ui_reduced_motion", False))
+    assistant_avatar = _get_vtus_chat_avatar()
 
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant", avatar=assistant_avatar):
         led_ph = st.empty()
         led_ph.html(
             ui_theme.render_led_status_html(
@@ -925,11 +929,27 @@ def _init_session_state() -> None:
     st.session_state.setdefault("word_view_mode", "Xem trước A4")
 
 
+def _get_vtus_chat_avatar() -> Any:
+    """Trả về avatar VTUS AI dạng PNG bytes tự đổi màu theo theme sáng/tối & nhân vật đang chọn."""
+    mascot_id = str(st.session_state.get("ui_mascot", "iron_core"))
+    theme_type = "dark"
+    try:
+        ctx_theme = getattr(st, "context", None)
+        t_obj = getattr(ctx_theme, "theme", None) if ctx_theme is not None else None
+        t_val = getattr(t_obj, "type", None) if t_obj is not None else None
+        if isinstance(t_val, str) and t_val.lower() in ("light", "dark"):
+            theme_type = t_val.lower()
+    except Exception:
+        theme_type = "dark"
+    raw = ui_theme.get_chat_avatar_png_bytes(mascot_id=mascot_id, theme_type=theme_type)
+    return raw if raw else ":material/smart_toy:"
+
+
 @st.dialog("Trí nhớ AI & Kho kiến thức", width="large", icon=":material/psychology:")
 def _open_memory_knowledge_dialog() -> None:
     u_key = _current_user_key()
-    tab_mem, tab_proj, tab_rag, tab_hist = st.tabs(
-        ["Trí nhớ 5 tầng", "Dự án & Mục tiêu", "Kho kiến thức (RAG)", "Tìm hội thoại cũ"]
+    tab_mem, tab_proj, tab_interest, tab_rag, tab_hist = st.tabs(
+        ["Trí nhớ 5 tầng", "Dự án & Mục tiêu", "Sở thích & Đề xuất", "Kho kiến thức (RAG)", "Tìm hội thoại cũ"]
     )
 
     with tab_mem:
@@ -1118,6 +1138,150 @@ def _open_memory_knowledge_dialog() -> None:
                 if st.button("Xóa dự án", icon=":material/delete:", key="proj_del_btn"):
                     memory_engine.delete_project(del_pid, user_key=u_key)
                     st.rerun(scope="fragment")
+
+    with tab_interest:
+        st.markdown("**Chủ đề quan tâm đang theo dõi (Interest Intelligence)**")
+        st.caption(
+            "Dữ liệu chỉ dùng cho riêng tài khoản của bạn để ưu tiên gợi ý & nghiên cứu khi bạn yêu cầu. "
+            "Không tự gửi thông báo nền và không bó buộc khi bạn hỏi chủ đề mới."
+        )
+        preset_names = list(adaptive_engine.PRESET_TOPICS.keys())
+        cur_interests = adaptive_engine.list_interests(user_key=u_key)
+        cur_names = {i["topic"] for i in cur_interests}
+        picked_presets = st.pills(
+            "Thêm nhanh chủ đề phổ biến",
+            options=preset_names,
+            selection_mode="multi",
+            default=[n for n in preset_names if n in cur_names],
+            key="interest_preset_pills",
+        )
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            custom_topic = st.text_input(
+                "Chủ đề tùy chỉnh",
+                placeholder="Ví dụ: AI Agents, bán dẫn, bóng đá châu Âu...",
+                key="interest_custom_input",
+            )
+            if st.button("Lưu chủ đề", type="primary", icon=":material/add:", key="interest_save_btn"):
+                added_cnt = 0
+                for tp in list(picked_presets or []):
+                    if tp not in cur_names:
+                        r = adaptive_engine.add_interest(tp, user_key=u_key)
+                        if r.get("ok"):
+                            added_cnt += 1
+                if custom_topic.strip():
+                    r = adaptive_engine.add_interest(custom_topic.strip(), user_key=u_key)
+                    if r.get("ok"):
+                        added_cnt += 1
+                    else:
+                        st.warning(r.get("error") or "Không thể thêm chủ đề.")
+                if added_cnt:
+                    st.success(f"Đã thêm {added_cnt} chủ đề theo dõi.")
+                    st.rerun(scope="fragment")
+
+        cur_interests = adaptive_engine.list_interests(user_key=u_key)
+        if cur_interests:
+            for item in cur_interests:
+                iid = item["id"]
+                with st.container(border=True):
+                    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+                        st.markdown(f"**{item['topic']}**")
+                        new_en = st.toggle(
+                            "Theo dõi",
+                            value=bool(item["enabled"]),
+                            key=f"int_tgl_{iid}",
+                        )
+                        if new_en != bool(item["enabled"]):
+                            adaptive_engine.set_interest_enabled(iid, new_en, user_key=u_key)
+                            st.rerun(scope="fragment")
+                        if st.button("", icon=":material/delete:", key=f"int_del_{iid}", help="Xóa chủ đề"):
+                            adaptive_engine.delete_interest(iid, user_key=u_key)
+                            st.rerun(scope="fragment")
+                    kws = ", ".join(item.get("keywords") or [])
+                    if kws:
+                        st.caption(f"Từ khóa: {kws}")
+
+            enabled_topics = [i["topic"] for i in cur_interests if i["enabled"]]
+            if enabled_topics and st.button(
+                "Cập nhật tin theo sở thích ngay",
+                icon=":material/travel_explore:",
+                key="interest_fetch_now_btn",
+            ):
+                focus_topic = enabled_topics[0]
+                with st.spinner(f"Đang tìm dữ liệu thực tế cho: {focus_topic}..."):
+                    w_res = web_search.search_web(f"tin tức mới nhất về {focus_topic}", max_results=3)
+                    s_res = social_search.search_social(
+                        focus_topic,
+                        platforms=("reddit", "hackernews"),
+                        max_per_platform=2,
+                        user_interests=enabled_topics,
+                        user_key=u_key,
+                    )
+                    combined = list(w_res.get("results") or []) + list(s_res.get("results") or [])
+                    st.session_state["last_interest_sources"] = combined[:6]
+                    if not combined:
+                        st.info("Hiện chưa tìm thấy dữ liệu công khai mới cho chủ đề này.")
+        else:
+            st.info("Chưa có chủ đề nào được theo dõi. Chọn chủ đề phía trên để bắt đầu.")
+
+        st.divider()
+        st.markdown("**Đề xuất thông minh (chỉ dựa trên dữ liệu thực tế)**")
+        recs = adaptive_engine.build_recommendations(
+            user_key=u_key,
+            recent_sources=st.session_state.get("last_interest_sources") or [],
+            kb_docs=knowledge_engine.list_documents(user_key=u_key),
+        )
+        if recs:
+            for r_idx, rec in enumerate(recs[:8]):
+                with st.container(border=True):
+                    st.caption(f":blue-badge[{rec['kind']}] {rec['detail']}")
+                    if rec.get("url"):
+                        st.markdown(f"[{rec['title']}]({rec['url']})")
+                    else:
+                        st.markdown(f"**{rec['title']}**")
+                        if rec.get("query_hint"):
+                            st.caption(f"Gợi ý hỏi: `{rec['query_hint']}`")
+        else:
+            st.info("Hãy thêm chủ đề quan tâm, dự án hoặc tài liệu để nhận đề xuất phù hợp.")
+
+        st.divider()
+        st.markdown("**Phong cách thích nghi đã ghi nhận**")
+        ap_rows = adaptive_engine.list_adaptive_preferences(user_key=u_key)
+        if ap_rows:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Thuộc tính": r["pref_key"],
+                            "Giá trị": r["pref_value"],
+                            "Trước đó": r["previous_value"] or "-",
+                            "Nguồn": r["source"],
+                        }
+                        for r in ap_rows
+                    ]
+                ),
+                hide_index=True,
+                alt="Bảng tùy chọn phong cách thích nghi của người dùng",
+            )
+        else:
+            st.caption("Chưa có tùy chọn thích nghi nào được ghi nhận tự động.")
+
+        confirm_reset = st.checkbox(
+            "Tôi xác nhận muốn xóa toàn bộ chủ đề quan tâm và tùy chọn thích nghi của tài khoản này",
+            key="confirm_reset_adaptive_cb",
+        )
+        if st.button(
+            "Xóa toàn bộ dữ liệu cá nhân hóa",
+            icon=":material/delete_forever:",
+            disabled=not confirm_reset,
+            key="reset_adaptive_btn",
+        ):
+            r_rst = adaptive_engine.reset_user_adaptive_data(user_key=u_key, confirmed=confirm_reset)
+            if r_rst.get("ok"):
+                st.session_state["last_interest_sources"] = []
+                st.success(
+                    f"Đã xóa {r_rst['deleted_interests']} chủ đề và {r_rst['deleted_preferences']} tùy chọn."
+                )
+                st.rerun(scope="fragment")
 
     with tab_rag:
         rag_upload = st.file_uploader(
@@ -1846,7 +2010,7 @@ def _process_chat_submission(raw_chat_input: Any) -> None:
     current_session["updated_at"] = datetime.now().isoformat(timespec="seconds")
     _save_session_record(current_session)
 
-    with st.chat_message("user"):
+    with st.chat_message("user", avatar=":material/person:"):
         _render_message_content(user_msg_record)
 
     u_key = _current_user_key()
@@ -1928,7 +2092,9 @@ def _render_chat_body() -> None:
         st.caption(f":material/description: Tài liệu đang nhớ trong phiên: {', '.join(sess_doc_names)}")
 
     for idx_msg, msg in enumerate(current_session["messages"]):
-        with st.chat_message(msg["role"]):
+        msg_role = msg["role"]
+        msg_avatar = _get_vtus_chat_avatar() if msg_role == "assistant" else ":material/person:"
+        with st.chat_message(msg_role, avatar=msg_avatar):
             _render_message_content(msg, msg_key=f"{current_session['id']}_{idx_msg}")
 
     if st.session_state.flash_notes:

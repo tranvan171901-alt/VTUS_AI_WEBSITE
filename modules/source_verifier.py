@@ -309,9 +309,11 @@ def build_verified_source_record(
     else:
         v_status = "unverified"
 
+    dom = _domain_of(url)
     rec: Dict[str, Any] = {
         "title": (title or "Nguồn tham khảo").strip(),
-        "source": (source or _domain_of(url) or "unknown").strip(),
+        "source": (source or dom or "unknown").strip(),
+        "domain": dom,
         "url": (url or "").strip(),
         "published_at": norm_pub,
         "updated_at": norm_upd,
@@ -325,6 +327,7 @@ def build_verified_source_record(
         "freshness": freshness,
         "verification_status": v_status,
         "snippet": (snippet or "").strip(),
+        "access_mode": "page_read" if verified_content else "search_snippet",
     }
     if extra:
         rec.update(extra)

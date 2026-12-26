@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional
 
-from modules import config, knowledge_engine, memory_engine, personalization, shared_store
+from modules import adaptive_engine, config, knowledge_engine, memory_engine, personalization, shared_store
 from modules.security import redact_secrets
 
 
@@ -124,6 +124,9 @@ def assemble_unified_context(
         working_bits.append("Kho kiến thức: " + ", ".join(d["filename"] for d in kb_docs[:5]))
     if len(models_seen) >= 1:
         working_bits.append("Mạch hội thoại liên tục qua các mô hình: " + " → ".join(models_seen[-3:]))
+    adaptive_note = adaptive_engine.build_adaptive_context_block(user_key=user_key, current_query=clean_q)
+    if adaptive_note:
+        working_bits.append(adaptive_note)
     working_notes = " | ".join(working_bits)
 
     # 3) Shared Multi-tier Memory (Long-term + Short-term + Project + Working)
@@ -199,6 +202,12 @@ def capture_turn_memory(
     q = " ".join((user_query or "").strip().split())
     if not q or len(q) > 400 or q.endswith("?"):
         return None
+
+    # Ghi nhận tín hiệu phong cách/mức độ chi tiết nếu người dùng nêu rõ (không sửa system prompt/bảo mật)
+    try:
+        adaptive_engine.capture_preference_signal(q, user_key=user_key)
+    except Exception:
+        pass
 
     m = _EXPLICIT_REMEMBER_RE.match(q)
     candidate = m.group(1).strip() if m else (q if (_EXPLICIT_PREF_RE.search(q) or _PREF_IDENTITY_RE.search(q)) else "")

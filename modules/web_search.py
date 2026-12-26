@@ -428,6 +428,8 @@ def fetch_page_snippet(url: str, timeout: int = 4, max_chars: int = 1000) -> str
 
 def _refine_query(query: str) -> str:
     q = re.sub(r"\s+", " ", (query or "")).strip(" \t\r\n?!.")
+    if re.search(r"\bsite\s*:\s*[\w.\-]+", q, re.IGNORECASE):
+        return q
     lower = q.lower()
     if ("tỷ lệ sinh" in lower or "ti le sinh" in lower or "mức sinh" in lower) and "dân số" not in lower:
         q = f"{q} dân số Việt Nam"

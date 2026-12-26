@@ -83,6 +83,10 @@ _RULE_DIRECTIVE_RE = re.compile(
 _ERROR_ARTIFACT_RE = re.compile(
     r"(?i)(?:^đã xảy ra lỗi|tất cả model đã thử|^http\s+(?:401|403|404|429|500|503)\b|mô hình chưa trả về)"
 )
+_JOKE_OR_TEMP_RE = re.compile(
+    r"(?i)\b(?:nói\s+đùa|chọc\s+bạn|giỡn\s+chơi|just\s+kidding|jk\b|tạm\s+thời\s+hôm\s+nay|"
+    r"hôm\s+nay\s+tôi\s+(?:hơi\s+)?(?:mệt|buồn\s+ngủ|chán|đói)|đồ\s+ngốc)\b"
+)
 
 
 @contextmanager
@@ -158,6 +162,8 @@ def should_remember_text(text: str) -> Tuple[bool, str]:
         return False, "Quy tắc/chỉ dẫn nên đặt ở mục Vai trò & Chỉ dẫn riêng thay vì trộn vào trí nhớ dài hạn."
     if _ERROR_ARTIFACT_RE.search(t):
         return False, "Không lưu thông báo lỗi hoặc kết quả hỏng vào trí nhớ dài hạn."
+    if _JOKE_OR_TEMP_RE.search(t):
+        return False, "Không tự ghi nhớ câu nói đùa hoặc trạng thái tạm thời."
     if t.endswith("?") and len(t) < 120:
         return False, "Không tự lưu câu hỏi thông thường vào trí nhớ dài hạn."
     return True, ""
