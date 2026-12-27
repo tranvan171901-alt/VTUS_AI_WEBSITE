@@ -27,6 +27,183 @@ _WORD_EDIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+WORD_FONT_OPTIONS: dict[str, dict[str, str]] = {
+    "Times New Roman": {
+        "label": "Times New Roman (Chuẩn hành chính)",
+        "docx_font": "Times New Roman",
+        "css_font": "'Times New Roman', 'Cambria Math', 'DejaVu Serif', Georgia, serif",
+    },
+    "Calibri": {
+        "label": "Calibri (Chuẩn Microsoft Word)",
+        "docx_font": "Calibri",
+        "css_font": "'Calibri', 'Cambria Math', 'Segoe UI Symbol', 'DejaVu Sans', sans-serif",
+    },
+    "Arial": {
+        "label": "Arial (Sạch, dễ đọc)",
+        "docx_font": "Arial",
+        "css_font": "'Arial', 'Segoe UI Symbol', 'DejaVu Sans', sans-serif",
+    },
+    "Cambria": {
+        "label": "Cambria (Đẹp cho toán & học thuật)",
+        "docx_font": "Cambria",
+        "css_font": "'Cambria', 'Cambria Math', 'Times New Roman', 'DejaVu Serif', serif",
+    },
+    "Georgia": {
+        "label": "Georgia (Trang trọng)",
+        "docx_font": "Georgia",
+        "css_font": "'Georgia', 'Cambria Math', 'DejaVu Serif', serif",
+    },
+    "DejaVu Sans": {
+        "label": "DejaVu Sans (Đầy đủ kí hiệu toán)",
+        "docx_font": "DejaVu Sans",
+        "css_font": "'DejaVu Sans', 'Segoe UI Symbol', 'Arial Unicode MS', sans-serif",
+    },
+    "Courier New": {
+        "label": "Courier New (Mã nguồn / đơn cách)",
+        "docx_font": "Courier New",
+        "css_font": "'Courier New', 'DejaVu Sans Mono', monospace",
+    },
+}
+
+WORD_FONT_SIZES: list[float] = [9, 10, 10.5, 11, 11.5, 12, 13, 14, 16, 18, 20, 22, 24]
+
+_LATEX_SYMBOL_MAP: list[tuple[str, str]] = [
+    (r"\Leftrightarrow", "⇔"),
+    (r"\leftrightarrow", "↔"),
+    (r"\Rightarrow", "⇒"),
+    (r"\rightarrow", "→"),
+    (r"\Leftarrow", "⇐"),
+    (r"\leftarrow", "←"),
+    (r"\subseteq", "⊆"),
+    (r"\supseteq", "⊇"),
+    (r"\subset", "⊂"),
+    (r"\supset", "⊃"),
+    (r"\notin", "∉"),
+    (r"\infty", "∞"),
+    (r"\approx", "≈"),
+    (r"\equiv", "≡"),
+    (r"\forall", "∀"),
+    (r"\exists", "∃"),
+    (r"\partial", "∂"),
+    (r"\nabla", "∇"),
+    (r"\times", "×"),
+    (r"\cdot", "·"),
+    (r"\div", "÷"),
+    (r"\leq", "≤"),
+    (r"\geq", "≥"),
+    (r"\neq", "≠"),
+    (r"\pm", "±"),
+    (r"\mp", "∓"),
+    (r"\sum", "∑"),
+    (r"\prod", "∏"),
+    (r"\int", "∫"),
+    (r"\cup", "∪"),
+    (r"\cap", "∩"),
+    (r"\perp", "⊥"),
+    (r"\parallel", "∥"),
+    (r"\angle", "∠"),
+    (r"\degree", "°"),
+    (r"\circ", "°"),
+    (r"\to", "→"),
+    (r"\in", "∈"),
+    (r"\le", "≤"),
+    (r"\ge", "≥"),
+    (r"\ne", "≠"),
+    # Greek uppercase
+    (r"\Alpha", "Α"), (r"\Beta", "Β"), (r"\Gamma", "Γ"), (r"\Delta", "Δ"),
+    (r"\Theta", "Θ"), (r"\Lambda", "Λ"), (r"\Xi", "Ξ"), (r"\Pi", "Π"),
+    (r"\Sigma", "Σ"), (r"\Phi", "Φ"), (r"\Psi", "Ψ"), (r"\Omega", "Ω"),
+    # Greek lowercase
+    (r"\alpha", "α"), (r"\beta", "β"), (r"\gamma", "γ"), (r"\delta", "δ"),
+    (r"\varepsilon", "ε"), (r"\epsilon", "ε"), (r"\zeta", "ζ"), (r"\eta", "η"),
+    (r"\theta", "θ"), (r"\iota", "ι"), (r"\kappa", "κ"), (r"\lambda", "λ"),
+    (r"\mu", "μ"), (r"\nu", "ν"), (r"\xi", "ξ"), (r"\pi", "π"),
+    (r"\rho", "ρ"), (r"\sigma", "σ"), (r"\tau", "τ"), (r"\upsilon", "υ"),
+    (r"\varphi", "φ"), (r"\phi", "φ"), (r"\chi", "χ"), (r"\psi", "ψ"),
+    (r"\omega", "ω"),
+]
+
+_SUP_MAP = str.maketrans("0123456789+-=()ni", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ")
+_SUB_MAP = str.maketrans("0123456789+-=()aeoxhklmnpst", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓₕₖₗₘₙₚₛₜ")
+_FENCED_CODE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
+
+
+def _convert_latex_expr(expr: str) -> str:
+    s = (expr or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"\\(?:text|mathrm|mathbf|mathit|operatorname)\s*\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\(?:left|right)\s*", "", s)
+    for _ in range(2):
+        s = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1/\2)", s)
+        s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", s)
+    for cmd, uni in _LATEX_SYMBOL_MAP:
+        s = re.sub(re.escape(cmd) + r"(?![A-Za-z])", uni, s)
+    s = re.sub(r"\^\s*\{([0-9+\-=()ni]+)\}", lambda m: m.group(1).translate(_SUP_MAP), s)
+    s = re.sub(r"\^\s*([0-9n])", lambda m: m.group(1).translate(_SUP_MAP), s)
+    s = re.sub(r"_\s*\{([0-9+\-=()aeoxhklmnpst]+)\}", lambda m: m.group(1).translate(_SUB_MAP), s)
+    s = re.sub(r"_\s*([0-9])", lambda m: m.group(1).translate(_SUB_MAP), s)
+    s = s.replace("{", "").replace("}", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def normalize_math_unicode(text: str) -> str:
+    """
+    Chuyển kí hiệu LaTeX ($...$, $$...$$, \\alpha, \\frac, \\leq, mũ/chỉ số...)
+    sang kí tự Unicode toán học chuẩn để Word (.docx) và A4 preview hiển thị đẹp mọi nơi,
+    không làm hỏng code block.
+    """
+    if not text:
+        return ""
+    parts = _FENCED_CODE_SPLIT_RE.split(text)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+            continue
+        seg = part
+        seg = re.sub(r"\$\$\s*([\s\S]*?)\s*\$\$", lambda m: _convert_latex_expr(m.group(1)), seg)
+        seg = re.sub(r"(?<!\$)\$([^$\n]+?)\$(?!\$)", lambda m: _convert_latex_expr(m.group(1)), seg)
+        # Kí hiệu LaTeX đứng rời ngoài $...$
+        if "\\" in seg:
+            for cmd, uni in _LATEX_SYMBOL_MAP:
+                if cmd in seg:
+                    seg = re.sub(re.escape(cmd) + r"(?![A-Za-z])", uni, seg)
+        out.append(seg)
+    return "".join(out)
+
+
+def _apply_run_font(run: Any, font_name: str) -> None:
+    """Gán đầy đủ font XML (ascii, hAnsi, cs, eastAsia) để Word giữ đúng font tiếng Việt & kí hiệu toán."""
+    run.font.name = font_name
+    try:
+        r_pr = run._r.get_or_add_rPr()
+        r_fonts = r_pr.find(qn("w:rFonts"))
+        if r_fonts is None:
+            r_fonts = OxmlElement("w:rFonts")
+            r_pr.insert(0, r_fonts)
+        for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+            r_fonts.set(qn(attr), font_name)
+    except Exception:
+        pass
+
+
+def _resolve_typography(
+    style_preset: str,
+    font_family: str | None = None,
+    font_size_pt: float | None = None,
+) -> tuple[dict[str, Any], str, str, float]:
+    preset = WORD_STYLE_PRESETS.get(style_preset, WORD_STYLE_PRESETS["classic"])
+    if font_family and font_family in WORD_FONT_OPTIONS:
+        docx_font = WORD_FONT_OPTIONS[font_family]["docx_font"]
+        css_font = WORD_FONT_OPTIONS[font_family]["css_font"]
+    else:
+        docx_font = preset["docx_font"]
+        css_font = WORD_FONT_OPTIONS.get(docx_font, {}).get("css_font", preset["css_font"])
+    eff_size = float(font_size_pt) if font_size_pt and 8 <= float(font_size_pt) <= 32 else float(preset["size_pt"])
+    return preset, docx_font, css_font, eff_size
+
+
 WORD_STYLE_PRESETS: dict[str, dict[str, Any]] = {
     "classic": {
         "label": "Hành chính (Times New Roman 13pt)",
@@ -88,6 +265,7 @@ def extract_word_title_and_body(
         raw = normalize_markdown_output(raw)
     except Exception:
         pass
+    raw = normalize_math_unicode(raw)
     tag_match = re.search(r"<vtus_word(?:\s+title=\"([^\"]*)\")?\s*>([\s\S]*?)</vtus_word>", raw, re.IGNORECASE)
     tagged_title = ""
     if tag_match:
@@ -201,42 +379,42 @@ def _add_formatted_runs(p: Any, text: str, font_name: str = "Times New Roman", b
     for m in _INLINE_TOKEN_RE.finditer(text or ""):
         if m.start() > pos:
             r = p.add_run(text[pos : m.start()])
-            r.font.name = font_name
+            _apply_run_font(r, font_name)
         tok = m.group(0)
         if tok.startswith("***") and tok.endswith("***") and len(tok) > 6:
             r = p.add_run(tok[3:-3])
             r.bold = True
             r.italic = True
-            r.font.name = font_name
+            _apply_run_font(r, font_name)
         elif tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
             r = p.add_run(tok[2:-2])
             r.bold = True
-            r.font.name = font_name
+            _apply_run_font(r, font_name)
         elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
             r = p.add_run(tok[1:-1])
             r.italic = True
-            r.font.name = font_name
+            _apply_run_font(r, font_name)
         elif tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
             r = p.add_run(tok[1:-1])
-            r.font.name = "Consolas"
+            _apply_run_font(r, "DejaVu Sans Mono")
             r.font.size = Pt(max(9.5, base_size_pt - 1.5))
             r.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
         elif tok.startswith("[") and "](" in tok and tok.endswith(")"):
             lbl, _, url = tok[1:-1].partition("](")
             r = p.add_run(lbl)
-            r.font.name = font_name
+            _apply_run_font(r, font_name)
             r.font.color.rgb = RGBColor(0x25, 0x63, 0xEB)
             r.underline = True
             if url and not url.startswith("#"):
                 r_url = p.add_run(f" ({url})")
-                r_url.font.name = font_name
+                _apply_run_font(r_url, font_name)
                 r_url.font.size = Pt(max(9.0, base_size_pt - 2))
                 r_url.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
         pos = m.end()
 
     if pos < len(text or ""):
         r = p.add_run((text or "")[pos:])
-        r.font.name = font_name
+        _apply_run_font(r, font_name)
 
 
 def _is_table_row(line: str) -> bool:
@@ -282,11 +460,13 @@ def markdown_to_docx_bytes(
     default_title: str = "Tài liệu VTUS AI",
     style_preset: str = "classic",
     include_header_footer: bool = True,
+    font_family: str | None = None,
+    font_size_pt: float | None = None,
 ) -> bytes:
-    """Chuyển văn bản Markdown sang file Word (.docx) chuẩn A4, hỗ trợ bảng, blockquote, code, list."""
-    preset = WORD_STYLE_PRESETS.get(style_preset, WORD_STYLE_PRESETS["classic"])
-    font_name = preset["docx_font"]
-    size_pt = float(preset["size_pt"])
+    """Chuyển văn bản Markdown sang file Word (.docx) chuẩn A4, hỗ trợ font/cỡ chữ tùy chọn & kí hiệu toán Unicode."""
+    preset, font_name, _, size_pt = _resolve_typography(
+        style_preset, font_family=font_family, font_size_pt=font_size_pt
+    )
     line_spacing = float(preset["line_spacing"])
     accent_rgb = _hex_to_rgb(preset["accent_hex"])
     heading_rgb = _hex_to_rgb(preset["heading_hex"])
@@ -495,9 +675,13 @@ def markdown_to_preview_html(
     title: str = "Tài liệu VTUS AI",
     style_preset: str = "classic",
     include_header_footer: bool = True,
+    font_family: str | None = None,
+    font_size_pt: float | None = None,
 ) -> str:
     """Render văn bản Markdown thành trang giấy A4 giống Microsoft Word để xem trước."""
-    preset = WORD_STYLE_PRESETS.get(style_preset, WORD_STYLE_PRESETS["classic"])
+    preset, _, font_css, eff_size_pt = _resolve_typography(
+        style_preset, font_family=font_family, font_size_pt=font_size_pt
+    )
     doc_title, clean_md = extract_word_title_and_body(markdown_text, default_title=title)
     lines = clean_md.splitlines()
     has_heading = any(ln.strip().startswith("#") for ln in lines)
@@ -623,8 +807,7 @@ def markdown_to_preview_html(
 
     accent = "#" + preset["accent_hex"]
     heading = "#" + preset["heading_hex"]
-    font_css = preset["css_font"]
-    base_px = "15.5px" if preset["size_pt"] >= 13 else "14.5px"
+    base_px = f"{round(eff_size_pt * 1.22, 1)}px"
     lh = preset["line_spacing"]
 
     return f"""<!DOCTYPE html>
@@ -791,6 +974,21 @@ def markdown_to_preview_html(
   </div>
 </body>
 </html>"""
+
+
+def markdown_to_body_html(
+    markdown_text: str,
+    title: str = "Tài liệu VTUS AI",
+) -> str:
+    """Trả về phần ruột HTML sạch của tài liệu (dùng cho trình soạn thảo A4 trực tiếp)."""
+    full = markdown_to_preview_html(
+        markdown_text,
+        title=title,
+        style_preset="classic",
+        include_header_footer=False,
+    )
+    m = re.search(r'<div class="doc-body">\s*([\s\S]*?)\s*</div>\s*</div>\s*</div>\s*</body>', full)
+    return m.group(1).strip() if m else f"<p>{html.escape(markdown_text or '')}</p>"
 
 
 def docx_bytes_to_markdown(raw_bytes: bytes) -> str:

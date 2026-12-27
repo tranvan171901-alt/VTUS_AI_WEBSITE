@@ -37,11 +37,15 @@ from modules import (
 )
 from modules.security import redact_secrets
 from modules.split_pane import render_splitter_controller
+from modules.word_editor_v2 import render_editable_a4_sheet
 from modules.word_exporter import (
+    WORD_FONT_OPTIONS,
+    WORD_FONT_SIZES,
     WORD_STYLE_PRESETS,
     count_document_stats,
     docx_bytes_to_markdown,
     extract_word_title_and_body,
+    markdown_to_body_html,
     markdown_to_docx_bytes,
     markdown_to_preview_html,
     suggest_word_filename,
@@ -959,8 +963,11 @@ def _init_session_state() -> None:
     st.session_state.setdefault("word_doc_markdown", "")
     st.session_state.setdefault("word_editor_text", "")
     st.session_state.setdefault("word_style_preset", "classic")
+    st.session_state.setdefault("word_font_family", "Times New Roman")
+    st.session_state.setdefault("word_font_size", 13)
     st.session_state.setdefault("word_include_hf", True)
     st.session_state.setdefault("word_view_mode", "Xem trước A4")
+    st.session_state.setdefault("word_a4_rev", 0)
 
 
 def _persist_ui_settings() -> None:
@@ -2287,41 +2294,31 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
         if not doc_md:
             st.info(
                 "Chưa có tài liệu Word nào được mở. Hãy yêu cầu VTUS AI tạo file Word ở khung Chat, "
-                "chọn nút **Mở trong Word** dưới bất kỳ câu trả lời nào, hoặc dùng mẫu nhanh bên dưới.",
+                "chọn nút **Mở trong Word** dưới bất kỳ câu trả lời nào, hoặc tải file `.docx` lên bên dưới.",
                 icon=":material/info:",
             )
 
-            with st.container(horizontal=True, vertical_alignment="center"):
-                for tpl_label, (tpl_title, tpl_body) in WORD_QUICK_TEMPLATES.items():
-                    st.button(
-                        tpl_label,
-                        icon=":material/post_add:",
-                        key=f"tpl_{tpl_label}",
-                        on_click=_load_doc_into_word,
-                        args=(tpl_body, tpl_title, True),
-                    )
-
-                latest_assistant = next(
-                    (
-                        m for m in reversed(current_session["messages"])
-                        if m.get("role") == "assistant"
-                        and (m.get("content") or "").strip()
-                        and not _is_error_message(m.get("content") or "")
-                    ),
-                    None,
+            latest_assistant = next(
+                (
+                    m for m in reversed(current_session["messages"])
+                    if m.get("role") == "assistant"
+                    and (m.get("content") or "").strip()
+                    and not _is_error_message(m.get("content") or "")
+                ),
+                None,
+            )
+            if latest_assistant is not None:
+                st.button(
+                    "Lấy câu trả lời gần nhất",
+                    icon=":material/input:",
+                    key="pull_last_reply_word",
+                    type="primary",
+                    on_click=_load_doc_into_word,
+                    args=(latest_assistant["content"], "Tài liệu VTUS AI", True),
                 )
-                if latest_assistant is not None:
-                    st.button(
-                        "Lấy câu trả lời gần nhất",
-                        icon=":material/input:",
-                        key="pull_last_reply_word",
-                        type="primary",
-                        on_click=_load_doc_into_word,
-                        args=(latest_assistant["content"], "Tài liệu VTUS AI", True),
-                    )
 
             uploaded_docx = st.file_uploader(
-                "Hoặc tải lên file .docx để xem trước và chỉnh sửa",
+                "Hoặc tải lên file .docx để xem trước và chỉnh sửa trực tiếp",
                 type=["docx"],
                 key="upload_docx_preview",
             )
@@ -2339,8 +2336,8 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                     st.error(f"Không đọc được file Word: {exc}")
             return
 
-        # Thanh công cụ tài liệu Word
-        ctrl_cols = st.columns([0.44, 0.34, 0.22], vertical_alignment="bottom", gap="small")
+        # Thanh công cụ tài liệu Word (Tiêu đề, Mẫu, Font chữ, Cỡ chữ, Tải .docx)
+        ctrl_cols = st.columns([0.46, 0.30, 0.24], vertical_alignment="bottom", gap="small")
         with ctrl_cols[0]:
             new_title = st.text_input(
                 "Tiêu đề tài liệu",
@@ -2365,12 +2362,39 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                 key="word_style_preset",
             )
 
+        font_cols = st.columns([0.65, 0.35], vertical_alignment="bottom", gap="small")
+        font_names = list(WORD_FONT_OPTIONS.keys())
+        cur_font = str(st.session_state.get("word_font_family", "Times New Roman"))
+        if cur_font not in font_names:
+            cur_font = "Times New Roman"
+        with font_cols[0]:
+            picked_font = st.selectbox(
+                "Font chữ (chuẩn .docx)",
+                options=font_names,
+                index=font_names.index(cur_font),
+                format_func=lambda f: WORD_FONT_OPTIONS[f]["label"],
+                key="word_font_family",
+            )
+        cur_size = float(st.session_state.get("word_font_size", 13))
+        if cur_size not in WORD_FONT_SIZES:
+            cur_size = 13
+        with font_cols[1]:
+            picked_size = st.selectbox(
+                "Cỡ chữ (pt)",
+                options=WORD_FONT_SIZES,
+                index=WORD_FONT_SIZES.index(cur_size),
+                format_func=lambda s: f"{s:g} pt",
+                key="word_font_size",
+            )
+
         with ctrl_cols[2]:
             docx_bytes = markdown_to_docx_bytes(
                 doc_md,
                 default_title=doc_title,
                 style_preset=st.session_state.get("word_style_preset", "classic"),
                 include_header_footer=bool(st.session_state.get("word_include_hf", True)),
+                font_family=picked_font,
+                font_size_pt=float(picked_size),
             )
             st.download_button(
                 "Tải .docx",
@@ -2385,11 +2409,13 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
             )
 
         view_options = (
-            ["Xem trước A4", "Chỉnh sửa", "Song song"]
+            ["Xem trước A4", "Mã Markdown", "Song song"]
             if is_fs
-            else ["Xem trước A4", "Chỉnh sửa"]
+            else ["Xem trước A4", "Mã Markdown"]
         )
         cur_view = st.session_state.get("word_view_mode", "Xem trước A4")
+        if cur_view == "Chỉnh sửa":
+            cur_view = "Xem trước A4"
         if cur_view not in view_options:
             cur_view = "Xem trước A4"
 
@@ -2408,24 +2434,32 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
         stats = count_document_stats(doc_md)
         st.caption(
             f":material/article: `{suggest_word_filename(doc_title)}` · "
-            f"{stats['words']} từ · {stats['headings']} đề mục · ~{stats['est_pages']} trang A4"
+            f"{picked_font} {picked_size:g}pt · {stats['words']} từ · {stats['headings']} đề mục · ~{stats['est_pages']} trang A4"
         )
 
         active_view = st.session_state.word_view_mode
-        preview_height = 640 if is_fs else 500
-        preview_html = markdown_to_preview_html(
-            doc_md,
-            title=doc_title,
-            style_preset=st.session_state.get("word_style_preset", "classic"),
-            include_header_footer=bool(st.session_state.get("word_include_hf", True)),
+        preview_height = 640 if is_fs else 520
+        eff_font_css = WORD_FONT_OPTIONS[picked_font]["css_font"]
+        eff_line_spacing = float(
+            WORD_STYLE_PRESETS.get(st.session_state.get("word_style_preset", "classic"), WORD_STYLE_PRESETS["classic"])["line_spacing"]
         )
+        a4_rev_key = f"{hash(doc_md)}_{picked_font}_{picked_size}_{st.session_state.get('word_a4_rev', 0)}"
 
-        if active_view in ("Chỉnh sửa", "Song song"):
+        def _on_a4_edit() -> None:
+            comp_state = st.session_state.get("vtus_a4_editor")
+            new_md = getattr(comp_state, "doc_md", None) if comp_state is not None else None
+            if isinstance(new_md, dict):
+                new_md = new_md.get("doc_md")
+            if isinstance(new_md, str) and new_md.strip():
+                st.session_state.word_doc_markdown = new_md.strip()
+                st.session_state.word_editor_text = new_md.strip()
+
+        if active_view in ("Mã Markdown", "Song song"):
             if st.session_state.get("word_editor_text") != doc_md:
                 st.session_state.word_editor_text = doc_md
 
         if active_view == "Song song" and is_fs:
-            ed_col, pv_col = st.columns([0.46, 0.54], gap="medium")
+            ed_col, pv_col = st.columns([0.44, 0.56], gap="medium")
             with ed_col:
                 st.text_area(
                     "Nội dung Markdown",
@@ -2434,24 +2468,48 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                     on_change=_sync_word_editor,
                 )
             with pv_col:
-                st.iframe(
-                    preview_html,
+                edited_md = render_editable_a4_sheet(
+                    body_html=markdown_to_body_html(doc_md, title=doc_title),
+                    title=doc_title,
+                    font_css=eff_font_css,
+                    font_size_pt=float(picked_size),
+                    line_spacing=eff_line_spacing,
+                    include_hf=bool(st.session_state.get("word_include_hf", True)),
+                    words=stats["words"],
+                    est_pages=stats["est_pages"],
                     height=preview_height,
-                    alt=f"Bản xem trước trang A4 của tài liệu {doc_title}",
+                    rev_key=a4_rev_key,
+                    key="vtus_a4_editor_split",
+                    on_doc_md_change=_on_a4_edit,
                 )
-        elif active_view == "Chỉnh sửa":
+                if edited_md and edited_md != doc_md:
+                    st.session_state.word_doc_markdown = edited_md
+                    st.session_state.word_editor_text = edited_md
+        elif active_view == "Mã Markdown":
             st.text_area(
-                "Chỉnh sửa nội dung tài liệu (Markdown)",
+                "Chỉnh sửa mã Markdown thô",
                 height=preview_height,
                 key="word_editor_text",
                 on_change=_sync_word_editor,
             )
         else:
-            st.iframe(
-                preview_html,
+            edited_md = render_editable_a4_sheet(
+                body_html=markdown_to_body_html(doc_md, title=doc_title),
+                title=doc_title,
+                font_css=eff_font_css,
+                font_size_pt=float(picked_size),
+                line_spacing=eff_line_spacing,
+                include_hf=bool(st.session_state.get("word_include_hf", True)),
+                words=stats["words"],
+                est_pages=stats["est_pages"],
                 height=preview_height,
-                alt=f"Bản xem trước trang A4 của tài liệu {doc_title}",
+                rev_key=a4_rev_key,
+                key="vtus_a4_editor",
+                on_doc_md_change=_on_a4_edit,
             )
+            if edited_md and edited_md != doc_md:
+                st.session_state.word_doc_markdown = edited_md
+                st.session_state.word_editor_text = edited_md
 
 
 # ----------------------------------------------------------------------
