@@ -353,6 +353,12 @@ class TestPhase8PersonalizationAndAvatar(unittest.TestCase):
         off1 = ui_theme.render_dynamic_wallpaper_html(enabled=True, preset="all", start_offset=1, reduced_motion=True)
         self.assertNotEqual(off0, off1)
 
+        # Kiểm tra CSS sửa lỗi cuộn thanh sidebar
+        self.assertIn('[data-testid="stSidebarContent"]', dark_html)
+        self.assertIn("overflow-y: auto !important;", dark_html)
+        self.assertIn("min-height: 0 !important;", dark_html)
+        self.assertIn("padding-bottom: 3rem !important;", dark_html)
+
 
 if __name__ == "__main__":
     unittest.main()

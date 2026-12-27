@@ -243,8 +243,23 @@ def _load_wallpaper_data_uri(filename: str) -> str:
 
 
 def get_available_wallpapers() -> List[Dict[str, str]]:
-    """Liệt kê các hình nền thực sự tồn tại trong thư mục assets/wallpapers."""
-    return [w for w in WALLPAPER_CATALOG if (WALLPAPERS_DIR / w["file"]).is_file()]
+    """Liệt kê các hình nền thực sự tồn tại trong assets/wallpapers (tự nhận cả ảnh mới thêm vào)."""
+    out: List[Dict[str, str]] = []
+    seen_files: set[str] = set()
+    for w in WALLPAPER_CATALOG:
+        if (WALLPAPERS_DIR / w["file"]).is_file():
+            out.append(w)
+            seen_files.add(w["file"].lower())
+    if WALLPAPERS_DIR.is_dir():
+        for fp in sorted(WALLPAPERS_DIR.iterdir()):
+            if not fp.is_file() or fp.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+                continue
+            if fp.name.lower() in seen_files:
+                continue
+            stem_lbl = fp.stem.replace("_", " ").replace("-", " ").strip().title()
+            out.append({"id": fp.stem.lower(), "file": fp.name, "label": stem_lbl or fp.name})
+            seen_files.add(fp.name.lower())
+    return out
 
 
 def render_dynamic_wallpaper_html(
@@ -349,7 +364,7 @@ def render_dynamic_wallpaper_html(
         position: fixed;
         inset: 0;
         width: 100vw;
-        height: 100vh;
+        height: 100dvh;
         overflow: hidden;
         pointer-events: none;
         z-index: 0;
@@ -371,23 +386,58 @@ def render_dynamic_wallpaper_html(
         inset: 0;
         background: {scrim_bg};
     }}
-    /* Đưa toàn bộ app UI nổi trên lớp nền động mà không cản trở thao tác chuột */
+    /* Giữ nền động phía dưới mà không phá vỡ stacking context / thanh cuộn sidebar */
     .stApp,
     [data-testid="stAppViewContainer"],
     [data-testid="stMain"],
     [data-testid="stHeader"] {{
         background: transparent !important;
     }}
-    [data-testid="stAppViewContainer"] {{
+    [data-testid="stMain"] {{
         position: relative;
         z-index: 1;
     }}
     [data-testid="stSidebar"] {{
+        position: relative;
+        z-index: 2;
+        height: 100dvh !important;
+        max-height: 100dvh !important;
+        display: flex !important;
+        flex-direction: column !important;
+        overflow: hidden !important;
         background: {"rgba(248, 251, 255, 0.90)" if is_light else "rgba(10, 16, 30, 0.88)"} !important;
         backdrop-filter: blur(12px);
         border-right: 1px solid {"rgba(148,163,184,0.35)" if is_light else "rgba(0,217,255,0.16)"};
     }}
+    [data-testid="stSidebar"] > div:first-child,
+    [data-testid="stSidebarContent"] {{
+        flex: 1 1 auto !important;
+        min-height: 0 !important;
+        height: 100% !important;
+        max-height: 100dvh !important;
+        overflow-y: auto !important;
+        overflow-x: hidden !important;
+        -webkit-overflow-scrolling: touch !important;
+        overscroll-behavior: contain;
+        scrollbar-width: thin;
+        scrollbar-color: {"rgba(2,132,199,0.45)" if is_light else "rgba(0,217,255,0.45)"} transparent;
+    }}
+    [data-testid="stSidebarContent"]::-webkit-scrollbar,
+    [data-testid="stSidebar"] > div:first-child::-webkit-scrollbar {{
+        width: 6px;
+    }}
+    [data-testid="stSidebarContent"]::-webkit-scrollbar-thumb,
+    [data-testid="stSidebar"] > div:first-child::-webkit-scrollbar-thumb {{
+        background: {"rgba(2,132,199,0.45)" if is_light else "rgba(0,217,255,0.42)"};
+        border-radius: 999px;
+    }}
+    [data-testid="stSidebarUserContent"] {{
+        overflow: visible !important;
+        padding-bottom: 3rem !important;
+    }}
     [data-testid="stBottom"] {{
+        position: relative;
+        z-index: 1;
         background: linear-gradient(to top, {"rgba(247,250,255,0.92)" if is_light else "rgba(8,13,24,0.92)"}, transparent) !important;
     }}
     .stChatMessage {{
