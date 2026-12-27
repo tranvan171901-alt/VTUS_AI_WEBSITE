@@ -15,7 +15,13 @@ import re
 from typing import Any, Dict, List, Optional
 import urllib.parse
 
-from duckduckgo_search import DDGS
+try:
+    from ddgs import DDGS
+except ImportError:
+    import warnings as _warnings
+    with _warnings.catch_warnings():
+        _warnings.simplefilter("ignore", RuntimeWarning)
+        from duckduckgo_search import DDGS
 import requests
 
 from modules import adaptive_engine, source_verifier, system_clock, video_search, web_search

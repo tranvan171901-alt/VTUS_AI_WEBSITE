@@ -343,9 +343,12 @@ def build_system_instruction(
             f"{_STYLE_MARK} Tự nhiên như trợ lý thực sự, đi thẳng vào câu trả lời. "
             "KHÔNG mở đầu sáo rỗng hay lặp lại câu chào mẫu (như 'Xin chào! Tôi là VTUS AI...'), không lạm dụng emoji. "
             "Điều chỉnh độ dài phù hợp với câu hỏi (câu hỏi đơn giản trả lời ngắn gọn; thiếu thông tin quan trọng thì hỏi lại ngắn gọn). "
-            "Quy tắc định dạng Markdown thuần: TUYỆT ĐỐI KHÔNG tự chèn thẻ HTML `<br>`, `<br/>`, `<br />`, `<sub>` hoặc `<sup>` để xuống dòng hay định dạng văn bản; "
+            "Quy tắc định dạng Markdown thuần & công thức toán: TUYỆT ĐỐI KHÔNG tự chèn thẻ HTML `<br>`, `<br/>`, `<br />`, `<sub>` hoặc `<sup>` để xuống dòng hay định dạng văn bản; "
             "dùng xuống dòng Markdown thuần ngoài bảng và dùng dấu `; ` hoặc ` / ` bên trong ô bảng Markdown. "
-            "Khi viết công thức toán luôn dùng `$...$` hoặc `$$...$$`. "
+            "CẤM sinh LaTeX lỗi: không để thiếu dấu `$` đóng/mở, không viết `\\\\frac`/`\\\\alpha` (chỉ dùng 1 dấu gạch chéo hoặc Unicode), "
+            "không viết lệnh LaTeX rời (`\\frac`, `\\sqrt`, `\\leq`, `\\alpha`) bên ngoài `$...$`/`$$...$$`, "
+            "và TUYỆT ĐỐI KHÔNG nhét cụm tiếng Việt có dấu vào trong `\\text{...}`. "
+            "Ưu tiên kí hiệu toán Unicode sạch (`α, β, Δ, ≤, ≥, ≠, ≈, ×, ÷, ±, √, ∑, ∫, ∞, →, ⇒, ², ³, ₀, ₁, ₂, °`) cho tài liệu Word/bảng biểu. "
             "Khi viết mã nguồn luôn đặt trong code block có tên ngôn ngữ. Trả lời bằng tiếng Việt trừ khi được yêu cầu ngôn ngữ khác."
         )
         parts.append(system_clock.format_clock_context())
@@ -1149,6 +1152,7 @@ def _resolve_candidates(
     has_preloaded_search: bool = False,
     is_complex: bool = False,
     query_text: str = "",
+    strict_manual: bool = False,
 ) -> List[str]:
     has_img = bool(
         media_parts and any(str(p.get("mime_type", "")).startswith("image/") for p in media_parts if isinstance(p, dict))
@@ -1179,15 +1183,19 @@ def _resolve_candidates(
         cooldowns=cd_snapshot,
         allow_cross_provider=ALLOW_CROSS_PROVIDER_FALLBACK,
         prefer_gemini_grounding=PREFER_GEMINI_GOOGLE_SEARCH,
+        strict_manual=strict_manual,
     )
 
 
-def _should_retry_transient(status: int | None, retry_after: float | None) -> float:
+def _should_retry_transient(status: int | None, retry_after: float | None, *, is_manual: bool = False) -> float:
     """Trả về số giây chờ retry nếu lỗi tạm thời đáng thử lại ngay, ngược lại 0."""
     if status in (502, 503, 504):
-        return 0.6
-    if status == 429 and retry_after is not None and 0 < retry_after <= 2.0:
+        return 1.2 if is_manual else 0.6
+    max_wait = 5.0 if is_manual else 2.0
+    if status == 429 and retry_after is not None and 0 < retry_after <= max_wait:
         return retry_after
+    if is_manual and status == 429 and retry_after is None:
+        return 2.0
     return 0.0
 
 
@@ -1222,6 +1230,7 @@ def stream_reply_events(
     effective_sys = system_instruction
 
     primary = _normalize_model_target(model_name)
+    is_manual_strict = primary != AUTO_MODEL_ID
     reasoning_mode = "fast" if reasoning_effort == "low" else ("deep" if reasoning_effort == "high" else "balanced")
     candidates = _resolve_candidates(
         primary=primary,
@@ -1231,10 +1240,20 @@ def stream_reply_events(
         has_preloaded_search=has_preloaded_search,
         is_complex=_is_complex_query(clean_q) or bool(doc_ctx),
         query_text=clean_q,
+        strict_manual=is_manual_strict,
     )
+
+    if is_manual_strict:
+        m_prov = primary.split(":", 1)[0]
+        if not _KEYS.get(m_prov, lambda: False)():
+            raise RuntimeError(
+                f"Model đã chọn ({format_target_label(primary)}) chưa có API key cho nhà cung cấp '{m_prov}'. "
+                "Vui lòng gắn key hoặc chuyển sang chế độ 'Auto (Thông minh)'."
+            )
 
     tavily_loaded = has_preloaded_search
     last_exc: Exception | None = None
+    max_retries = 3 if is_manual_strict else 2
 
     for target in candidates:
         provider, _, mod_id = target.partition(":")
@@ -1268,14 +1287,18 @@ def stream_reply_events(
         )
         now_ts = time.monotonic()
         with _STATE_LOCK:
-            keys = [
-                k for k in raw_keys
-                if _KEY_COOLDOWN.get(f"{target}:{hash(k)}", 0.0) <= now_ts
-            ] or raw_keys
+            keys = (
+                raw_keys
+                if is_manual_strict
+                else [
+                    k for k in raw_keys
+                    if _KEY_COOLDOWN.get(f"{target}:{hash(k)}", 0.0) <= now_ts
+                ] or raw_keys
+            )
 
         target_had_error_cd = 0.0
         for k in keys:
-            for retry_attempt in range(2):
+            for retry_attempt in range(max_retries):
                 client = cls(
                     model=mod_id or default_m,
                     temperature=temperature,
@@ -1371,7 +1394,11 @@ def stream_reply_events(
                         )
                         raise LLMError(f"[Bị ngắt giữa chừng] {safe_msg}", status=status) from exc
 
-                    wait_s = _should_retry_transient(status, retry_after) if retry_attempt == 0 else 0.0
+                    wait_s = (
+                        _should_retry_transient(status, retry_after, is_manual=is_manual_strict)
+                        if retry_attempt < max_retries - 1
+                        else 0.0
+                    )
                     if wait_s > 0:
                         time.sleep(wait_s)
                         continue
@@ -1386,27 +1413,39 @@ def stream_reply_events(
                     )
                     shared_store.log_event(
                         level="WARN" if status == 429 else "ERROR",
-                        category="model_failover",
+                        category="model_error" if is_manual_strict else "model_failover",
                         provider=provider,
                         model=mod_id or default_m,
-                        message=f"Model {target} lỗi (status={status}), chuyển dự phòng: {safe_msg}",
+                        message=(
+                            f"Model thủ công {target} lỗi (status={status}), KHÔNG tự đổi model: {safe_msg}"
+                            if is_manual_strict
+                            else f"Model {target} lỗi (status={status}), chuyển dự phòng: {safe_msg}"
+                        ),
                     )
                     last_exc = LLMError(safe_msg, status=status, retry_after=retry_after)
-                    if status == 429:
-                        cd = retry_after or 60.0
-                        with _STATE_LOCK:
-                            _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + cd
-                        target_had_error_cd = max(target_had_error_cd, cd)
-                    elif status in (401, 403, 404, 410):
-                        with _STATE_LOCK:
-                            _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + 180.0
-                        target_had_error_cd = max(target_had_error_cd, 180.0)
+                    if not is_manual_strict:
+                        if status == 429:
+                            cd = retry_after or 60.0
+                            with _STATE_LOCK:
+                                _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + cd
+                            target_had_error_cd = max(target_had_error_cd, cd)
+                        elif status in (401, 403, 404, 410):
+                            with _STATE_LOCK:
+                                _KEY_COOLDOWN[f"{target}:{hash(k)}"] = time.monotonic() + 180.0
+                            target_had_error_cd = max(target_had_error_cd, 180.0)
                     break
 
-        if target_had_error_cd > 0:
+        if target_had_error_cd > 0 and not is_manual_strict:
             with _STATE_LOCK:
                 _COOLDOWN[target] = time.monotonic() + target_had_error_cd
 
+    if is_manual_strict:
+        raise RuntimeError(
+            _safe_error_text(
+                f"Model đã chọn ({format_target_label(primary)}) chưa trả lời được sau khi chờ thử lại "
+                f"(không tự ý đổi model khác): {last_exc or 'Không có phản hồi'}"
+            )
+        )
     raise RuntimeError(_safe_error_text(f"Không gọi được model nào: {last_exc or 'Thiếu API key'}"))
 
 

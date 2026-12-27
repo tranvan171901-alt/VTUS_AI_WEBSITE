@@ -4,7 +4,6 @@ from datetime import datetime
 import json
 from pathlib import Path
 import queue
-import random
 import re
 import threading
 import time
@@ -15,7 +14,6 @@ import pandas as pd
 import streamlit as st
 
 from modules import (
-    adaptive_engine,
     brain,
     config,
     doc_generator,
@@ -29,11 +27,9 @@ from modules import (
     personalization,
     reasoning,
     shared_store,
-    social_search,
     storage,
     ui_theme,
     unified_context,
-    web_search,
 )
 from modules.security import redact_secrets
 from modules.split_pane import render_splitter_controller
@@ -106,77 +102,6 @@ TIMER_TICK = 0.08
 RENDER_INTERVAL = 0.04
 CURSOR = ":primary[▍]"
 
-ALL_SUGGESTIONS = [
-    "Soạn file Word báo cáo tổng kết dự án chuyên nghiệp có bảng tiến độ",
-    "Phân tích và so sánh ưu nhược điểm các hướng học AI thực chiến năm 2026",
-    "Lên kế hoạch học và ôn tập hiệu quả trong 1 tuần (xuất bản Word)",
-    "Tra cứu và tóm tắt các điểm mới đáng chú ý về công nghệ AI gần đây",
-    "Giải thích khái niệm phức tạp bằng ví dụ thực tế, dễ hiểu",
-    "Kiểm tra, tối ưu và tìm bug giúp mình đoạn code hoặc văn bản này",
-    "Soạn file Word mẫu đơn đề xuất / công văn hành chính chuẩn thể thức",
-    "Lập bảng quản lý chi tiêu cá nhân hằng tháng đơn giản, dễ áp dụng",
-    "Soạn email công việc ngắn gọn, lịch sự và thuyết phục",
-    "Tạo bộ câu hỏi ôn tập trắc nghiệm kèm đáp án giải thích chi tiết",
-    "Sắp xếp lại lịch trình ngày làm việc khoa học, giảm trì hoãn",
-    "Tóm tắt ý chính tài liệu đính kèm thành đề cương Word rõ ràng",
-]
-
-WORD_QUICK_TEMPLATES: dict[str, tuple[str, str]] = {
-    "Báo cáo công việc": (
-        "Báo cáo tiến độ công việc",
-        "# Báo cáo tiến độ công việc\n\n"
-        "**Người lập:** ...  \n"
-        "**Ngày báo cáo:** " + f"{datetime.now():%d/%m/%Y}\n\n"
-        "## 1. Tóm tắt điều hành\n\n"
-        "Trình bày ngắn gọn mục tiêu, kết quả nổi bật và mức độ hoàn thành trong kỳ.\n\n"
-        "## 2. Kết quả thực hiện\n\n"
-        "| Hạng mục | Tiến độ | Trạng thái | Ghi chú |\n"
-        "|---|---|---|---|\n"
-        "| Nhiệm vụ 1 | 100% | Hoàn thành | Đạt KPI đề ra |\n"
-        "| Nhiệm vụ 2 | 75% | Đang thực hiện | Dự kiến xong cuối tuần |\n\n"
-        "## 3. Khó khăn & Đề xuất\n\n"
-        "- Khó khăn: ...\n"
-        "- Giải pháp đề xuất: ...\n\n"
-        "## 4. Kế hoạch kỳ tiếp theo\n\n"
-        "1. Hoàn tất hạng mục còn tồn đọng.\n"
-        "2. Triển khai giai đoạn tiếp theo.\n",
-    ),
-    "Kế hoạch dự án": (
-        "Kế hoạch triển khai dự án",
-        "# Kế hoạch triển khai dự án\n\n"
-        "## 1. Mục tiêu dự án\n\n"
-        "Nêu rõ mục tiêu tổng quát và các chỉ số đo lường thành công (KPI).\n\n"
-        "## 2. Phạm vi & Nhân sự\n\n"
-        "- **Phạm vi:** ...\n"
-        "- **Nhóm thực hiện:** ...\n\n"
-        "## 3. Lộ trình thực hiện\n\n"
-        "| Giai đoạn | Thời gian | Đầu ra chính | Phụ trách |\n"
-        "|---|---|---|---|\n"
-        "| Khởi động | Tuần 1 | Tài liệu yêu cầu | PM |\n"
-        "| Phát triển | Tuần 2–3 | Sản phẩm thử nghiệm | Team Kỹ thuật |\n"
-        "| Nghiệm thu | Tuần 4 | Bàn giao chính thức | Toàn nhóm |\n\n"
-        "## 4. Quản trị rủi ro\n\n"
-        "> Luôn dự phòng tối thiểu 15% thời gian cho kiểm thử và hiệu chỉnh.\n",
-    ),
-    "Công văn / Đơn": (
-        "Đơn đề xuất công việc",
-        "# CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM\n"
-        "**Độc lập - Tự do - Hạnh phúc**\n\n"
-        "---\n\n"
-        "## ĐƠN ĐỀ XUẤT\n\n"
-        "**Kính gửi:** Ban Giám đốc / Trưởng bộ phận ...\n\n"
-        "Tôi tên là: **...**  \n"
-        "Chức vụ / Đơn vị: **...**\n\n"
-        "Nay tôi viết đơn này kính đề nghị Quý cấp xem xét phê duyệt nội dung sau:\n\n"
-        "1. **Lý do đề xuất:** ...\n"
-        "2. **Nội dung chi tiết:** ...\n"
-        "3. **Thời gian dự kiến:** ...\n\n"
-        "Rất mong nhận được sự xem xét và hỗ trợ của Quý cấp.\n\n"
-        "Xin chân thành cảm ơn!\n\n"
-        "*Người làm đơn*\n",
-    ),
-}
-
 
 # ----------------------------------------------------------------------
 # Tiện ích định dạng & tương thích phiên bản Streamlit
@@ -198,14 +123,6 @@ def _get_clean_model_options() -> dict[str, str]:
         )
     )
     return {_clean_model_label(k): v for k, v in raw_options.items()}
-
-
-def _pick_suggestions(count: int = 4, exclude: list[str] | None = None) -> list[str]:
-    excluded_set = set(exclude or [])
-    pool = [item for item in ALL_SUGGESTIONS if item not in excluded_set]
-    if len(pool) < count:
-        pool = list(ALL_SUGGESTIONS)
-    return random.sample(pool, k=min(count, len(pool)))
 
 
 _GREEK_TO_LATEX = {
@@ -536,7 +453,10 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
 
         meta_bits: list[str] = []
         if msg.get("model_used"):
-            meta_bits.append(str(msg["model_used"]))
+            m_tag = str(msg["model_used"])
+            if msg.get("manual_strict"):
+                m_tag += " (chọn thủ công)"
+            meta_bits.append(m_tag)
         total = msg.get("elapsed")
         first = msg.get("first_token")
         if isinstance(total, (int, float)):
@@ -602,14 +522,16 @@ def _run_assistant_turn(
     prompt_for_model = effective_prompt + (
         "\n\n[Hệ thống: Dùng Markdown thuần để xuống dòng. TUYỆT ĐỐI KHÔNG tự chèn thẻ HTML <br>, <br/>, <br />, "
         "<sub> hoặc <sup> (trong bảng Markdown hãy dùng dấu `; ` hoặc ` / `). "
-        "Khi viết công thức toán luôn đặt hoàn chỉnh trong $...$ hoặc $$...$$, "
-        "và tránh nhét cụm tiếng Việt có dấu vào bên trong \\text{...}.]"
+        "CẤM sinh LaTeX lỗi: không để thiếu dấu `$` đóng/mở, không double-escape `\\\\frac`/`\\\\alpha`, "
+        "không viết lệnh LaTeX rời ngoài `$...$`/`$$...$$`, và không nhét tiếng Việt có dấu vào `\\text{...}`.]"
     )
     if is_word_request:
         prompt_for_model += (
-            "\n\n[Hệ thống: Ứng dụng có khung xem trước và xuất trực tiếp file Word (.docx) ở bên phải. "
+            "\n\n[Hệ thống: Ứng dụng có khung xem trước A4 và xuất trực tiếp file Word (.docx) ở bên phải. "
             "Hãy viết thẳng nội dung tài liệu hoàn chỉnh bằng Markdown chuẩn (# tiêu đề chính, ## mục lớn, "
-            "bảng Markdown nếu có số liệu, gạch đầu dòng rõ ràng). KHÔNG từ chối và KHÔNG viết code Python tạo file "
+            "bảng Markdown nếu có số liệu, gạch đầu dòng rõ ràng). Với công thức và kí hiệu toán học trong tài liệu Word, "
+            "ƯU TIÊN viết trực tiếp kí hiệu Unicode sạch (α, β, Δ, ≤, ≥, ≠, ≈, ×, ÷, ±, √, ∑, ∫, ∞, →, ⇒, ², ³, ₀, ₁, ₂, °) "
+            "thay vì LaTeX thô để xuất `.docx` đẹp tuyệt đối. KHÔNG từ chối và KHÔNG viết code Python tạo file "
             "trừ khi người dùng hỏi cách lập trình.]"
         )
 
@@ -866,6 +788,8 @@ def _run_assistant_turn(
             record["model_used"] = model_used_label
         if turn_meta.get("task_type"):
             record["task_type"] = str(turn_meta["task_type"])
+        if turn_meta.get("manual_strict"):
+            record["manual_strict"] = True
         if "search_used" in turn_meta:
             record["search_used"] = bool(turn_meta["search_used"])
         if isinstance(turn_meta.get("self_eval_score"), int):
@@ -933,7 +857,6 @@ def _init_session_state() -> None:
         st.session_state.user_profile = personalization.load_profile(user_key=u_key)
 
     st.session_state.setdefault("pending_prompt", None)
-    st.session_state.setdefault("visible_suggestions", _pick_suggestions(4))
     st.session_state.setdefault("last_failed_prompt", None)
     st.session_state.setdefault("last_failed_raw_query", None)
     st.session_state.setdefault("last_error", None)
@@ -1020,423 +943,6 @@ def _get_vtus_chat_avatar() -> Any:
     theme_type = _get_active_theme_type()
     raw = ui_theme.get_chat_avatar_png_bytes(mascot_id=mascot_id, theme_type=theme_type)
     return raw if raw else ":material/smart_toy:"
-
-
-@st.dialog("Trí nhớ AI & Kho kiến thức", width="large", icon=":material/psychology:")
-def _open_memory_knowledge_dialog() -> None:
-    u_key = _current_user_key()
-    tab_mem, tab_proj, tab_interest, tab_rag, tab_hist = st.tabs(
-        ["Trí nhớ 5 tầng", "Dự án & Mục tiêu", "Sở thích & Đề xuất", "Kho kiến thức (RAG)", "Tìm hội thoại cũ"]
-    )
-
-    with tab_mem:
-        tier_filter = st.segmented_control(
-            "Lọc theo tầng trí nhớ",
-            options=["all", "long_term", "short_term", "knowledge"],
-            format_func=lambda t: {
-                "all": "Tất cả",
-                "long_term": "Dài hạn",
-                "short_term": "Ngắn hạn (TTL)",
-                "knowledge": "Kiến thức",
-            }.get(t, t),
-            default="all",
-            key="mem_dlg_tier_filter",
-        )
-        mems = memory_engine.list_memories(
-            user_key=u_key,
-            tier=None if tier_filter in (None, "all") else tier_filter,
-        )
-        if mems:
-            df_mem = pd.DataFrame(
-                [
-                    {
-                        "ID": m["id"],
-                        "Tầng": m["tier"],
-                        "Nhóm": m["slot"] or "-",
-                        "Nội dung": m["content"],
-                        "Độ quan trọng": m["importance"],
-                    }
-                    for m in mems
-                ]
-            )
-            st.dataframe(
-                df_mem,
-                hide_index=True,
-                height=250,
-                alt="Danh sách trí nhớ đa tầng đang lưu cho người dùng",
-            )
-        else:
-            st.info("Chưa có mục trí nhớ có cấu trúc nào trong tầng này.")
-
-        with st.form("add_structured_mem_form", border=True):
-            st.markdown("**Thêm trí nhớ mới (tự kiểm tra mâu thuẫn & lọc thông tin nhạy cảm)**")
-            mc1, mc2, mc3 = st.columns([0.55, 0.25, 0.2], gap="small")
-            with mc1:
-                new_mem_txt = st.text_input(
-                    "Nội dung cần ghi nhớ",
-                    placeholder="Ví dụ: Tôi là kỹ sư Python, ưu tiên câu trả lời ngắn gọn có code...",
-                    key="new_mem_content_in",
-                )
-            with mc2:
-                new_mem_tier = st.selectbox(
-                    "Tầng trí nhớ",
-                    options=["long_term", "short_term", "knowledge"],
-                    format_func=lambda t: {"long_term": "Dài hạn", "short_term": "Ngắn hạn (24h)", "knowledge": "Kiến thức"}[t],
-                    key="new_mem_tier_in",
-                )
-            with mc3:
-                new_mem_imp = st.slider("Ưu tiên", min_value=0.3, max_value=1.0, value=0.8, step=0.1, key="new_mem_imp_in")
-
-            if st.form_submit_button("Lưu trí nhớ", type="primary", icon=":material/save:"):
-                res = memory_engine.upsert_memory(
-                    content=new_mem_txt,
-                    tier=new_mem_tier,
-                    user_key=u_key,
-                    importance=new_mem_imp,
-                    resolve_conflicts="ask",
-                )
-                if res.get("ok"):
-                    st.session_state.pending_mem_conflict = None
-                    st.success("Đã lưu trí nhớ mới.")
-                    st.rerun(scope="fragment")
-                elif res.get("status") == "conflict":
-                    st.session_state.pending_mem_conflict = {
-                        "content": new_mem_txt,
-                        "tier": new_mem_tier,
-                        "importance": new_mem_imp,
-                        "conflicts": res.get("conflicts") or [],
-                    }
-                else:
-                    st.warning(res.get("error") or "Không thể lưu trí nhớ.")
-
-        conflict_state = st.session_state.get("pending_mem_conflict")
-        if isinstance(conflict_state, dict) and conflict_state.get("conflicts"):
-            st.warning(
-                "Phát hiện thông tin mâu thuẫn với mục trí nhớ cũ: "
-                + "; ".join(f"\"{c['content']}\" ({c['reason']})" for c in conflict_state["conflicts"][:3])
-            )
-            with st.container(horizontal=True):
-                if st.button("Thay thế mục cũ", type="primary", key="mem_conflict_replace"):
-                    memory_engine.upsert_memory(
-                        content=conflict_state["content"],
-                        tier=conflict_state["tier"],
-                        user_key=u_key,
-                        importance=conflict_state["importance"],
-                        resolve_conflicts="replace",
-                    )
-                    st.session_state.pending_mem_conflict = None
-                    st.rerun(scope="fragment")
-                if st.button("Giữ cả hai", key="mem_conflict_keep"):
-                    memory_engine.upsert_memory(
-                        content=conflict_state["content"],
-                        tier=conflict_state["tier"],
-                        user_key=u_key,
-                        importance=conflict_state["importance"],
-                        resolve_conflicts="keep_both",
-                    )
-                    st.session_state.pending_mem_conflict = None
-                    st.rerun(scope="fragment")
-
-        if mems:
-            with st.container(horizontal=True, vertical_alignment="bottom"):
-                target_mem_id = st.selectbox(
-                    "Chọn mục trí nhớ để sửa/xóa",
-                    options=[m["id"] for m in mems],
-                    format_func=lambda mid: next(
-                        (f"[{m['tier']}] {m['content'][:55]}" for m in mems if m["id"] == mid),
-                        mid,
-                    ),
-                    key="mem_edit_select_id",
-                )
-                cur_mem_obj = next((m for m in mems if m["id"] == target_mem_id), None)
-                edited_mem_txt = st.text_input(
-                    "Nội dung sửa",
-                    value=cur_mem_obj["content"] if cur_mem_obj else "",
-                    key="mem_edit_text_val",
-                )
-                if st.button("Cập nhật", icon=":material/edit:", key="mem_update_btn"):
-                    if memory_engine.update_memory(target_mem_id, edited_mem_txt, user_key=u_key):
-                        st.rerun(scope="fragment")
-                if st.button("Xóa", icon=":material/delete:", key="mem_delete_btn"):
-                    if memory_engine.delete_memory(target_mem_id, user_key=u_key):
-                        st.rerun(scope="fragment")
-
-    with tab_proj:
-        projs = memory_engine.list_projects(user_key=u_key)
-        if projs:
-            df_proj = pd.DataFrame(
-                [
-                    {
-                        "ID": p["id"],
-                        "Tên dự án": p["name"],
-                        "Trạng thái": p["status"],
-                        "Tiến độ (%)": p["progress_pct"],
-                        "Mục tiêu": p["goal"],
-                        "Ghi chú": p["notes"],
-                    }
-                    for p in projs
-                ]
-            )
-            st.dataframe(df_proj, hide_index=True, height=250, alt="Danh sách dự án và tiến độ công việc")
-        else:
-            st.info("Chưa có dự án nào được lưu trong Project Memory.")
-
-        with st.form("proj_upsert_form", border=True):
-            pc1, pc2 = st.columns(2, gap="small")
-            with pc1:
-                p_title = st.text_input("Tên dự án", placeholder="Ví dụ: Nâng cấp VTUS AI", key="proj_name_in")
-                p_goal = st.text_input("Mục tiêu chính", placeholder="Ví dụ: Hoàn thiện RAG và Agent", key="proj_goal_in")
-            with pc2:
-                p_stat = st.selectbox("Trạng thái", options=["active", "paused", "done"], key="proj_stat_in")
-                p_pct = st.slider("Tiến độ (%)", min_value=0, max_value=100, value=30, key="proj_pct_in")
-            p_notes = st.text_input("Ghi chú / mốc tiếp theo", key="proj_notes_in")
-            if st.form_submit_button("Lưu dự án", type="primary", icon=":material/add_task:"):
-                if not p_title.strip():
-                    st.error("Vui lòng nhập tên dự án.")
-                else:
-                    memory_engine.upsert_project(
-                        name=p_title,
-                        goal=p_goal,
-                        status=p_stat,
-                        progress_pct=p_pct,
-                        notes=p_notes,
-                        user_key=u_key,
-                    )
-                    st.rerun(scope="fragment")
-
-        if projs:
-            with st.container(horizontal=True, vertical_alignment="bottom"):
-                del_pid = st.selectbox(
-                    "Chọn dự án cần xóa",
-                    options=[p["id"] for p in projs],
-                    format_func=lambda pid: next((p["name"] for p in projs if p["id"] == pid), pid),
-                    key="proj_del_select",
-                )
-                if st.button("Xóa dự án", icon=":material/delete:", key="proj_del_btn"):
-                    memory_engine.delete_project(del_pid, user_key=u_key)
-                    st.rerun(scope="fragment")
-
-    with tab_interest:
-        st.markdown("**Chủ đề quan tâm đang theo dõi (Interest Intelligence)**")
-        st.caption(
-            "Dữ liệu chỉ dùng cho riêng tài khoản của bạn để ưu tiên gợi ý & nghiên cứu khi bạn yêu cầu. "
-            "Không tự gửi thông báo nền và không bó buộc khi bạn hỏi chủ đề mới."
-        )
-        preset_names = list(adaptive_engine.PRESET_TOPICS.keys())
-        cur_interests = adaptive_engine.list_interests(user_key=u_key)
-        cur_names = {i["topic"] for i in cur_interests}
-        picked_presets = st.pills(
-            "Thêm nhanh chủ đề phổ biến",
-            options=preset_names,
-            selection_mode="multi",
-            default=[n for n in preset_names if n in cur_names],
-            key="interest_preset_pills",
-        )
-        with st.container(horizontal=True, vertical_alignment="bottom"):
-            custom_topic = st.text_input(
-                "Chủ đề tùy chỉnh",
-                placeholder="Ví dụ: AI Agents, bán dẫn, bóng đá châu Âu...",
-                key="interest_custom_input",
-            )
-            if st.button("Lưu chủ đề", type="primary", icon=":material/add:", key="interest_save_btn"):
-                added_cnt = 0
-                for tp in list(picked_presets or []):
-                    if tp not in cur_names:
-                        r = adaptive_engine.add_interest(tp, user_key=u_key)
-                        if r.get("ok"):
-                            added_cnt += 1
-                if custom_topic.strip():
-                    r = adaptive_engine.add_interest(custom_topic.strip(), user_key=u_key)
-                    if r.get("ok"):
-                        added_cnt += 1
-                    else:
-                        st.warning(r.get("error") or "Không thể thêm chủ đề.")
-                if added_cnt:
-                    st.success(f"Đã thêm {added_cnt} chủ đề theo dõi.")
-                    st.rerun(scope="fragment")
-
-        cur_interests = adaptive_engine.list_interests(user_key=u_key)
-        if cur_interests:
-            for item in cur_interests:
-                iid = item["id"]
-                with st.container(border=True):
-                    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-                        st.markdown(f"**{item['topic']}**")
-                        new_en = st.toggle(
-                            "Theo dõi",
-                            value=bool(item["enabled"]),
-                            key=f"int_tgl_{iid}",
-                        )
-                        if new_en != bool(item["enabled"]):
-                            adaptive_engine.set_interest_enabled(iid, new_en, user_key=u_key)
-                            st.rerun(scope="fragment")
-                        if st.button("", icon=":material/delete:", key=f"int_del_{iid}", help="Xóa chủ đề"):
-                            adaptive_engine.delete_interest(iid, user_key=u_key)
-                            st.rerun(scope="fragment")
-                    kws = ", ".join(item.get("keywords") or [])
-                    if kws:
-                        st.caption(f"Từ khóa: {kws}")
-
-            enabled_topics = [i["topic"] for i in cur_interests if i["enabled"]]
-            if enabled_topics and st.button(
-                "Cập nhật tin theo sở thích ngay",
-                icon=":material/travel_explore:",
-                key="interest_fetch_now_btn",
-            ):
-                focus_topic = enabled_topics[0]
-                with st.spinner(f"Đang tìm dữ liệu thực tế cho: {focus_topic}..."):
-                    w_res = web_search.search_web(f"tin tức mới nhất về {focus_topic}", max_results=3)
-                    s_res = social_search.search_social(
-                        focus_topic,
-                        platforms=("reddit", "hackernews"),
-                        max_per_platform=2,
-                        user_interests=enabled_topics,
-                        user_key=u_key,
-                    )
-                    combined = list(w_res.get("results") or []) + list(s_res.get("results") or [])
-                    st.session_state["last_interest_sources"] = combined[:6]
-                    if not combined:
-                        st.info("Hiện chưa tìm thấy dữ liệu công khai mới cho chủ đề này.")
-        else:
-            st.info("Chưa có chủ đề nào được theo dõi. Chọn chủ đề phía trên để bắt đầu.")
-
-        st.divider()
-        st.markdown("**Đề xuất thông minh (chỉ dựa trên dữ liệu thực tế)**")
-        recs = adaptive_engine.build_recommendations(
-            user_key=u_key,
-            recent_sources=st.session_state.get("last_interest_sources") or [],
-            kb_docs=knowledge_engine.list_documents(user_key=u_key),
-        )
-        if recs:
-            for r_idx, rec in enumerate(recs[:8]):
-                with st.container(border=True):
-                    st.caption(f":blue-badge[{rec['kind']}] {rec['detail']}")
-                    if rec.get("url"):
-                        st.markdown(f"[{rec['title']}]({rec['url']})")
-                    else:
-                        st.markdown(f"**{rec['title']}**")
-                        if rec.get("query_hint"):
-                            st.caption(f"Gợi ý hỏi: `{rec['query_hint']}`")
-        else:
-            st.info("Hãy thêm chủ đề quan tâm, dự án hoặc tài liệu để nhận đề xuất phù hợp.")
-
-        st.divider()
-        st.markdown("**Phong cách thích nghi đã ghi nhận**")
-        ap_rows = adaptive_engine.list_adaptive_preferences(user_key=u_key)
-        if ap_rows:
-            st.dataframe(
-                pd.DataFrame(
-                    [
-                        {
-                            "Thuộc tính": r["pref_key"],
-                            "Giá trị": r["pref_value"],
-                            "Trước đó": r["previous_value"] or "-",
-                            "Nguồn": r["source"],
-                        }
-                        for r in ap_rows
-                    ]
-                ),
-                hide_index=True,
-                alt="Bảng tùy chọn phong cách thích nghi của người dùng",
-            )
-        else:
-            st.caption("Chưa có tùy chọn thích nghi nào được ghi nhận tự động.")
-
-        confirm_reset = st.checkbox(
-            "Tôi xác nhận muốn xóa toàn bộ chủ đề quan tâm và tùy chọn thích nghi của tài khoản này",
-            key="confirm_reset_adaptive_cb",
-        )
-        if st.button(
-            "Xóa toàn bộ dữ liệu cá nhân hóa",
-            icon=":material/delete_forever:",
-            disabled=not confirm_reset,
-            key="reset_adaptive_btn",
-        ):
-            r_rst = adaptive_engine.reset_user_adaptive_data(user_key=u_key, confirmed=confirm_reset)
-            if r_rst.get("ok"):
-                st.session_state["last_interest_sources"] = []
-                st.success(
-                    f"Đã xóa {r_rst['deleted_interests']} chủ đề và {r_rst['deleted_preferences']} tùy chọn."
-                )
-                st.rerun(scope="fragment")
-
-    with tab_rag:
-        rag_upload = st.file_uploader(
-            "Nạp tài liệu vào Kho kiến thức bền vững (PDF, DOCX, PPTX, XLSX, CSV, TXT)",
-            type=["pdf", "docx", "pptx", "xlsx", "csv", "txt"],
-            accept_multiple_files=True,
-            key="rag_kb_uploader",
-        )
-        if rag_upload and st.button("Lập chỉ mục tài liệu đã chọn", type="primary", icon=":material/upload_file:", key="rag_ingest_btn"):
-            for uf in rag_upload:
-                ires = knowledge_engine.ingest_uploaded_file(uf, user_key=u_key)
-                if ires.get("ok"):
-                    st.success(f"Đã nạp `{ires['filename']}` ({ires['chunk_count']} đoạn · {ires['embed_model']}).")
-                else:
-                    st.error(ires.get("error") or f"Lỗi nạp {getattr(uf, 'name', 'file')}")
-
-        docs = knowledge_engine.list_documents(user_key=u_key)
-        if docs:
-            df_docs = pd.DataFrame(
-                [
-                    {
-                        "ID": d["doc_id"],
-                        "Tên tài liệu": d["filename"],
-                        "Định dạng": d["ext"],
-                        "Số ký tự": d["char_count"],
-                        "Số đoạn (Chunks)": d["chunk_count"],
-                    }
-                    for d in docs
-                ]
-            )
-            st.dataframe(df_docs, hide_index=True, height=250, alt="Danh sách tài liệu đã lập chỉ mục trong Knowledge Base")
-
-            with st.container(horizontal=True, vertical_alignment="bottom"):
-                rag_q = st.text_input("Thử truy vấn RAG", placeholder="Nhập câu hỏi kiểm tra tìm kiếm tài liệu...", key="rag_test_q")
-                if st.button("Tìm kiếm", icon=":material/search:", key="rag_test_btn") and rag_q.strip():
-                    qres = knowledge_engine.query_knowledge(rag_q, user_key=u_key, top_k=4)
-                    if qres.get("hits"):
-                        for h in qres["hits"]:
-                            st.caption(f"**{h['filename']}** · {h['location']} (score {h['score']})")
-                            st.markdown(h["text"][:450] + ("..." if len(h["text"]) > 450 else ""))
-                    else:
-                        st.info("Không tìm thấy đoạn phù hợp.")
-
-            with st.container(horizontal=True, vertical_alignment="bottom"):
-                del_did = st.selectbox(
-                    "Chọn tài liệu cần xóa khỏi kho",
-                    options=[d["doc_id"] for d in docs],
-                    format_func=lambda did: next((d["filename"] for d in docs if d["doc_id"] == did), did),
-                    key="rag_del_select",
-                )
-                if st.button("Xóa tài liệu", icon=":material/delete:", key="rag_del_btn"):
-                    knowledge_engine.delete_document(del_did, user_key=u_key)
-                    st.rerun(scope="fragment")
-        else:
-            st.info("Kho kiến thức đang trống. Hãy tải lên tài liệu ở trên hoặc đính kèm trực tiếp trong khung chat.")
-
-    with tab_hist:
-        hist_q = st.text_input(
-            "Tìm kiếm nội dung hội thoại cũ",
-            type="search",
-            placeholder="Nhập từ khóa hoặc chủ đề từng trao đổi...",
-            key="hist_search_input",
-        )
-        if hist_q.strip():
-            hits = memory_engine.search_chat_history(
-                hist_q.strip(), user_key=u_key, sessions_dir=SESSIONS_DIR, max_results=8
-            )
-            if not hits:
-                st.info("Không tìm thấy đoạn hội thoại cũ nào phù hợp.")
-            else:
-                for idx, h in enumerate(hits):
-                    with st.container(border=True):
-                        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-                            st.markdown(f"**{h['session_title']}** · `{h['role']}` · score {h['score']}")
-                            if st.button("Mở phiên này", key=f"jump_hist_{h['session_id']}_{idx}", type="primary"):
-                                st.session_state.active_session_id = h["session_id"]
-                                st.rerun()
-                        st.caption(h["snippet"])
 
 
 @st.dialog("Quản lý Model & Hiệu năng", width="large", icon=":material/hub:")
@@ -1741,7 +1247,7 @@ def _open_model_manager_dialog() -> None:
             if backup_up is not None and st.button("Khôi phục từ .zip", type="secondary", icon=":material/restore:", key="restore_zip_btn"):
                 r_res = shared_store.restore_backup_zip(backup_up.getvalue(), DATA_DIR)
                 if r_res.get("ok"):
-                    st.success(f"Đã khôi phục {r_res.get('restored_count', 0)} file dữ liệu.")
+                    st.success(f"Đã khôi phục {len(r_res.get('restored') or [])} file dữ liệu.")
                     st.rerun()
                 else:
                     st.error(r_res.get("error") or "Không thể khôi phục file sao lưu.")
@@ -1794,7 +1300,10 @@ with st.sidebar:
 
     has_key_fn = getattr(brain, "model_has_key", None)
     if callable(has_key_fn) and not has_key_fn(selected_model):
-        st.warning("Chưa có API key cho nhà cung cấp này. VTUS AI sẽ tự chuyển sang model dự phòng.")
+        if selected_model == config.AUTO_MODEL_ID:
+            st.warning("Chưa có API key nào sẵn sàng. Vui lòng kiểm tra cấu hình.")
+        else:
+            st.warning("Chưa có API key cho model đã chọn. Chế độ thủ công sẽ KHÔNG tự đổi model; hãy gắn key hoặc chuyển về Auto (Thông minh).")
 
     if st.button(
         "Model & Agent",
@@ -2000,9 +1509,6 @@ with st.sidebar:
             st.session_state.active_session_id = new_sess["id"]
         st.session_state.last_failed_prompt = None
         st.session_state.last_error = None
-        st.session_state.visible_suggestions = _pick_suggestions(
-            4, exclude=st.session_state.visible_suggestions
-        )
         st.rerun()
 
     st.caption("Phiên trò chuyện")

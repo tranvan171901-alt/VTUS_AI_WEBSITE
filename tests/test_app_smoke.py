@@ -70,6 +70,59 @@ class TestAppSmoke(unittest.TestCase):
         self.assertIn("Δ ≥ 0", full_txt)
         self.assertIn("x² + 1", full_txt)
 
+    def test_word_sanitize_latex_underline_spellcheck_and_cleanup(self) -> None:
+        import io
+        from docx import Document
+        from modules.word_exporter import (
+            markdown_to_docx_bytes,
+            markdown_to_preview_html,
+            sanitize_text_for_docx,
+        )
+
+        dirty = (
+            "Nội dung\x07 có <br>dòng mới, H<sub>2</sub>O, x<sup>2</sup>, "
+            "<u>gạch chân</u>, $$\\\\frac{a}{b} + \\\\sqrt[3]{8} \\\\in \\\\mathbb{R}$$, "
+            "và $$một dấu thừa\n```python\nraw = '<br> \\\\alpha'\n```"
+        )
+        cleaned = sanitize_text_for_docx(dirty)
+        prose_part = cleaned.split("```", 1)[0]
+        self.assertNotIn("\x07", prose_part)
+        self.assertNotIn("<br>", prose_part)
+        self.assertIn("H₂O", prose_part)
+        self.assertIn("x²", prose_part)
+        self.assertIn("<u>gạch chân</u>", prose_part)
+        self.assertIn("(a/b)", prose_part)
+        self.assertIn("(3)√(8)", prose_part)
+        self.assertIn("∈ ℝ", prose_part)
+        self.assertNotIn("$$", prose_part)
+        self.assertIn("raw = '<br> \\\\alpha'", cleaned)
+
+        # Kiểm tra gạch chân thực tế trong .docx
+        docx_bytes = markdown_to_docx_bytes("Đoạn có <u>từ gạch chân</u> nhé.")
+        doc = Document(io.BytesIO(docx_bytes))
+        self.assertTrue(any(r.underline and "từ gạch chân" in r.text for p in doc.paragraphs for r in p.runs))
+
+        # spellcheck="false" trong cả preview HTML lẫn live A4 editor
+        pv_html = markdown_to_preview_html("# Tiêu đề\n\nNội dung kiểm tra.")
+        self.assertIn('<body spellcheck="false">', pv_html)
+        root = Path(__file__).resolve().parent.parent
+        editor_src = (root / "modules" / "word_editor_v2.py").read_text(encoding="utf-8")
+        self.assertIn('spellcheck="false"', editor_src)
+        self.assertIn('data-cmd="undo"', editor_src)
+
+        # Xác nhận đã dọn trùng lặp backup & dead code & nâng cấp requirements ddgs
+        shared_src = (root / "modules" / "shared_store.py").read_text(encoding="utf-8")
+        self.assertEqual(shared_src.count("_BACKUP_TARGETS: tuple"), 1)
+        self.assertEqual(shared_src.count("def export_backup_zip"), 1)
+        self.assertEqual(shared_src.count("def restore_backup_zip"), 1)
+        app_src = (root / "app.py").read_text(encoding="utf-8")
+        self.assertNotIn("_open_memory_knowledge_dialog", app_src)
+        self.assertNotIn("WORD_QUICK_TEMPLATES", app_src)
+        self.assertNotIn("ALL_SUGGESTIONS", app_src)
+        req_src = (root / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("ddgs", req_src)
+        self.assertNotIn("duckduckgo-search", req_src)
+
 
 if __name__ == "__main__":
     unittest.main()

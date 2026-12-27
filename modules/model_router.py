@@ -679,6 +679,7 @@ def select_candidates(
     cooldowns: Dict[str, float] | None = None,
     allow_cross_provider: bool = True,
     prefer_gemini_grounding: bool = True,
+    strict_manual: bool = False,
 ) -> List[str]:
     """
     Chọn danh sách model ứng viên theo thứ tự ưu tiên dựa trên:
@@ -769,20 +770,22 @@ def select_candidates(
     ranked_ids = [s.id for s in ranked_specs]
 
     if primary != config.AUTO_MODEL_ID:
-        # Người dùng chọn model thủ công
+        # Chế độ chọn model thủ công nghiêm ngặt: buộc chờ đúng model người dùng chọn,
+        # tuyệt đối KHÔNG tự ý đổi sang model/nhà cung cấp khác để trả lời nhanh hơn.
+        if strict_manual:
+            return [primary]
+
+        # Người dùng chọn model thủ công (chế độ cũ cho caller yêu cầu fallback list)
         primary_prov = primary.split(":", 1)[0]
         primary_spec = next((s for s in specs if s.id == primary), None)
         primary_ok_for_media = True if primary_spec is None else _supports_media(primary_spec)
 
         if media_parts and not primary_ok_for_media:
-            # Nếu user chọn model text-only khi gửi ảnh/PDF -> ưu tiên model hỗ trợ media
             ordered = ranked_ids
         elif not allow_cross_provider:
             same_prov = [mid for mid in ranked_ids if mid.startswith(f"{primary_prov}:") and mid != primary]
             ordered = [primary, *same_prov]
         else:
-            # Tôn trọng tuyệt đối model người dùng chọn thủ công: luôn đặt ở vị trí đầu tiên.
-            # Chỉ chuyển sang model dự phòng nếu model đã chọn gặp lỗi hoặc thiếu API key.
             rest = [mid for mid in ranked_ids if mid != primary]
             ordered = [primary, *rest]
     else:

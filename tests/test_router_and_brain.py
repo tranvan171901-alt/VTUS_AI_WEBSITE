@@ -116,6 +116,70 @@ class TestRouterAndBrainEngine(unittest.TestCase):
         joined = "".join(str(e[1]) for e in events if e[0] == "chunk")
         self.assertIn("# Báo cáo tổng kết dự án", joined)
 
+    def test_strict_manual_model_never_switches_or_recovers_to_other_model(self) -> None:
+        fake_keys = {"gemini": lambda: True, "groq": lambda: True, "nvidia": lambda: True, "openrouter": lambda: True}
+        task = model_router.classify_task("tin tức AI mới nhất hôm nay")
+        strict_cands = model_router.select_candidates(
+            primary="groq:openai/gpt-oss-120b",
+            task=task,
+            want_web=True,
+            key_checkers=fake_keys,
+            strict_manual=True,
+        )
+        self.assertEqual(strict_cands, ["groq:openai/gpt-oss-120b"])
+
+        # Khi chọn thủ công model Groq và model đó lỗi -> KHÔNG tự nhảy sang Gemini/NVIDIA/OpenRouter
+        tried_models: list[str] = []
+
+        class FailingClient:
+            def __init__(self, model: str, **kwargs):
+                self.model = model
+                self.last_usage = {}
+
+            def stream_events(self, messages, use_grounding=False):
+                tried_models.append(self.model)
+                raise brain.LLMError("Model temporarily busy", status=500)
+
+        with patch.object(brain, "_KEYS", fake_keys), patch.dict(
+            brain._PROVIDERS,
+            {"groq": (FailingClient, "openai/gpt-oss-120b")},
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                list(
+                    brain.stream_reply_events(
+                        prompt="Kiểm tra chọn thủ công",
+                        model_name="groq:openai/gpt-oss-120b",
+                        allow_auto_web=False,
+                    )
+                )
+        self.assertIn("không tự ý đổi model", str(ctx.exception))
+        self.assertTrue(all(m == "openai/gpt-oss-120b" for m in tried_models))
+
+        # Trong reasoning pipeline: chọn thủ công cũng KHÔNG gọi pick_recovery_model
+        rec_calls: list[str] = []
+
+        def fake_stream(**kwargs):
+            rec_calls.append(kwargs.get("model_name", ""))
+            yield ("model", kwargs.get("model_name", ""))
+            yield ("text", "Câu trả lời ngắn.")
+
+        with patch.object(brain, "stream_reply_events", side_effect=fake_stream), patch.object(
+            brain, "_KEYS", fake_keys
+        ), patch.object(brain_engine, "pick_recovery_model", return_value="gemini:gemini-2.5-flash"):
+            list(
+                reasoning.run_reasoning_pipeline(
+                    effective_prompt="Soạn file Word báo cáo dài",
+                    raw_user_query="Soạn file Word báo cáo dài",
+                    selected_model="groq:openai/gpt-oss-120b",
+                    history_slice=[],
+                    reasoning_mode="balanced",
+                    search_mode="off",
+                    is_word_mode=True,
+                )
+            )
+        self.assertEqual(rec_calls, ["groq:openai/gpt-oss-120b"])
+
 
 if __name__ == "__main__":
     unittest.main()

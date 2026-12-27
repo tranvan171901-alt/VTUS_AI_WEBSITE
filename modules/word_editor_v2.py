@@ -159,6 +159,7 @@ function htmlToMarkdown(root) {
     const inner = Array.from(node.childNodes).map(inline).join("");
     if (tag === "strong" || tag === "b") return inner ? `**${inner}**` : "";
     if (tag === "em" || tag === "i") return inner ? `*${inner}*` : "";
+    if (tag === "u") return inner ? `<u>${inner}</u>` : "";
     if (tag === "code") return inner ? "`" + inner + "`" : "";
     if (tag === "br") return "\\n";
     if (tag === "a") {
@@ -216,6 +217,7 @@ export default function(component) {
     wrap.className = "vw-wrap";
     wrap.innerHTML = `
       <div class="vw-toolbar">
+        <button class="vw-btn" data-cmd="undo" title="Hoàn tác">↶</button>
         <button class="vw-btn" data-cmd="bold" title="Đậm"><b>B</b></button>
         <button class="vw-btn" data-cmd="italic" title="Nghiêng"><i>I</i></button>
         <button class="vw-btn" data-cmd="underline" title="Gạch chân"><u>U</u></button>
@@ -231,7 +233,7 @@ export default function(component) {
       <div class="vw-desk">
         <div class="vw-page">
           <div class="vw-hdr"><span class="vw-ht"></span><span class="vw-hw"></span></div>
-          <div class="vw-body" contenteditable="true" spellcheck="true"></div>
+          <div class="vw-body" contenteditable="true" spellcheck="false" autocorrect="off" autocapitalize="off"></div>
           <div class="vw-ftr"><span>VTUS AI Word Studio</span><span class="vw-fp"></span></div>
         </div>
       </div>

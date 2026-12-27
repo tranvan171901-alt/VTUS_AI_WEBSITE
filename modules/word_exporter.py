@@ -126,30 +126,46 @@ _LATEX_SYMBOL_MAP: list[tuple[str, str]] = [
 _SUP_MAP = str.maketrans("0123456789+-=()ni", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ")
 _SUB_MAP = str.maketrans("0123456789+-=()aeoxhklmnpst", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₒₓₕₖₗₘₙₚₛₜ")
 _FENCED_CODE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_MATHBB_MAP = {"R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ"}
 
 
 def _convert_latex_expr(expr: str) -> str:
     s = (expr or "").strip()
     if not s:
         return ""
-    s = re.sub(r"\\(?:text|mathrm|mathbf|mathit|operatorname)\s*\{([^{}]*)\}", r"\1", s)
-    s = re.sub(r"\\(?:left|right)\s*", "", s)
-    for _ in range(2):
+    # Khử double-escape lỗi từ LLM như \\frac -> \frac, \\alpha -> \alpha
+    s = re.sub(r"\\\\(?=[A-Za-z])", r"\\", s)
+    s = re.sub(r"\\mathbb\s*\{([A-Z])\}", lambda m: _MATHBB_MAP.get(m.group(1), m.group(1)), s)
+    s = re.sub(r"\\(?:text|mathrm|mathbf|mathit|mathsf|mathcal|operatorname)\s*\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\(?:vec|hat|bar|overline|tilde)\s*\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\(?:left|right|big|Big|bigg|Bigg)\s*", "", s)
+    s = re.sub(r"\\(?:quad|qquad|,|;|:|!)", " ", s)
+    s = re.sub(r"\\lim\s*_\s*\{([^{}]*)\}", r"lim(\1)", s)
+    s = re.sub(r"\\sqrt\s*\[([^\]]+)\]\s*\{([^{}]*)\}", r"(\1)√(\2)", s)
+    for _ in range(4):
+        s_prev = s
         s = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1/\2)", s)
+        s = re.sub(r"\\dfrac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1/\2)", s)
         s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", s)
+        if s == s_prev:
+            break
     for cmd, uni in _LATEX_SYMBOL_MAP:
         s = re.sub(re.escape(cmd) + r"(?![A-Za-z])", uni, s)
     s = re.sub(r"\^\s*\{([0-9+\-=()ni]+)\}", lambda m: m.group(1).translate(_SUP_MAP), s)
     s = re.sub(r"\^\s*([0-9n])", lambda m: m.group(1).translate(_SUP_MAP), s)
     s = re.sub(r"_\s*\{([0-9+\-=()aeoxhklmnpst]+)\}", lambda m: m.group(1).translate(_SUB_MAP), s)
     s = re.sub(r"_\s*([0-9])", lambda m: m.group(1).translate(_SUB_MAP), s)
-    s = s.replace("{", "").replace("}", "")
+    # Dọn các lệnh LaTeX lỗi/dở dang còn sót lại
+    s = re.sub(r"\\(?:begin|end)\s*\{[^}]*\}", "", s)
+    s = s.replace(r"\\", " ").replace("{", "").replace("}", "")
+    s = re.sub(r"\\(?=[A-Za-z])", "", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
 def normalize_math_unicode(text: str) -> str:
     """
-    Chuyển kí hiệu LaTeX ($...$, $$...$$, \\alpha, \\frac, \\leq, mũ/chỉ số...)
+    Chuyển kí hiệu LaTeX ($...$, $$...$$, \\[...\\], \\(...\\), \\alpha, \\frac, \\leq, mũ/chỉ số...)
     sang kí tự Unicode toán học chuẩn để Word (.docx) và A4 preview hiển thị đẹp mọi nơi,
     không làm hỏng code block.
     """
@@ -162,15 +178,53 @@ def normalize_math_unicode(text: str) -> str:
             out.append(part)
             continue
         seg = part
+        seg = re.sub(r"\\\[\s*([\s\S]*?)\s*\\\]", lambda m: _convert_latex_expr(m.group(1)), seg)
+        seg = re.sub(r"\\\(\s*([\s\S]*?)\s*\\\)", lambda m: _convert_latex_expr(m.group(1)), seg)
         seg = re.sub(r"\$\$\s*([\s\S]*?)\s*\$\$", lambda m: _convert_latex_expr(m.group(1)), seg)
         seg = re.sub(r"(?<!\$)\$([^$\n]+?)\$(?!\$)", lambda m: _convert_latex_expr(m.group(1)), seg)
-        # Kí hiệu LaTeX đứng rời ngoài $...$
+        # Dọn ký tự double-escape & lệnh LaTeX lỗi đứng rời ngoài $...$
         if "\\" in seg:
+            seg = re.sub(r"\\\\(?=[A-Za-z])", r"\\", seg)
+            seg = re.sub(r"\\(?:frac|dfrac)\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1/\2)", seg)
+            seg = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", seg)
+            seg = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\s*\{([^{}]*)\}", r"\1", seg)
+            seg = re.sub(r"\\mathbb\s*\{([A-Z])\}", lambda m: _MATHBB_MAP.get(m.group(1), m.group(1)), seg)
             for cmd, uni in _LATEX_SYMBOL_MAP:
                 if cmd in seg:
                     seg = re.sub(re.escape(cmd) + r"(?![A-Za-z])", uni, seg)
+        # Khử cặp $ hoặc $$ lẻ loi chưa đóng nếu dòng đó chỉ có 1 dấu $$ lỗi
+        if seg.count("$$") % 2 == 1:
+            seg = seg.replace("$$", "")
         out.append(seg)
     return "".join(out)
+
+
+def sanitize_text_for_docx(text: str) -> str:
+    """
+    Dọn sạch chuỗi trước khi ghi vào file .docx / A4 preview:
+    - Loại ký tự điều khiển không hợp lệ với XML.
+    - Chuyển HTML <br>, <sub>, <sup> ngoài code block; giữ nguyên <u>...</u> để gạch chân thật trong Word.
+    - Chuyển toàn bộ LaTeX (kể cả LaTeX lỗi/double-escape) sang Unicode sạch.
+    """
+    if not text:
+        return ""
+    cleaned = _XML_ILLEGAL_RE.sub("", str(text))
+    parts = _FENCED_CODE_SPLIT_RE.split(cleaned)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+            continue
+        seg = part
+        seg = re.sub(r"(?i)<br\s*/?>", "\n", seg)
+        seg = re.sub(r"(?i)<sub>\s*([0-9+\-=()aeoxhklmnpst]+)\s*</sub>", lambda m: m.group(1).translate(_SUB_MAP), seg)
+        seg = re.sub(r"(?i)<sup>\s*([0-9+\-=()ni]+)\s*</sup>", lambda m: m.group(1).translate(_SUP_MAP), seg)
+        # Chuẩn hóa tag <b>/<strong>/<i>/<em> nếu lọt vào từ contenteditable
+        seg = re.sub(r"(?i)</?(?:strong|b)>", "**", seg)
+        seg = re.sub(r"(?i)</?(?:em|i)>", "*", seg)
+        seg = re.sub(r"(?i)<(?!/?u\b)[^>]{1,40}>", "", seg)
+        out.append(seg)
+    return normalize_math_unicode("".join(out))
 
 
 def _apply_run_font(run: Any, font_name: str) -> None:
@@ -265,7 +319,7 @@ def extract_word_title_and_body(
         raw = normalize_markdown_output(raw)
     except Exception:
         pass
-    raw = normalize_math_unicode(raw)
+    raw = sanitize_text_for_docx(raw)
     tag_match = re.search(r"<vtus_word(?:\s+title=\"([^\"]*)\")?\s*>([\s\S]*?)</vtus_word>", raw, re.IGNORECASE)
     tagged_title = ""
     if tag_match:
@@ -369,7 +423,8 @@ def _set_paragraph_bottom_rule(p: Any, color_hex: str = "CBD5E1") -> None:
 
 
 _INLINE_TOKEN_RE = re.compile(
-    r"(\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|`[^`\n]+?`|\[[^\]]+?\]\([^)]+?\))"
+    r"(\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|<u>[^<\n]+?</u>|`[^`\n]+?`|\[[^\]]+?\]\([^)]+?\))",
+    re.IGNORECASE,
 )
 
 
@@ -393,6 +448,10 @@ def _add_formatted_runs(p: Any, text: str, font_name: str = "Times New Roman", b
         elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
             r = p.add_run(tok[1:-1])
             r.italic = True
+            _apply_run_font(r, font_name)
+        elif tok.lower().startswith("<u>") and tok.lower().endswith("</u>") and len(tok) > 7:
+            r = p.add_run(tok[3:-4])
+            r.underline = True
             _apply_run_font(r, font_name)
         elif tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
             r = p.add_run(tok[1:-1])
@@ -659,6 +718,8 @@ def _inline_md_to_html(text: str) -> str:
             return f"<strong>{tok[2:-2]}</strong>"
         if tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
             return f"<em>{tok[1:-1]}</em>"
+        if tok.lower().startswith("&lt;u&gt;") and tok.lower().endswith("&lt;/u&gt;"):
+            return f"<u>{tok[9:-10]}</u>"
         if tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
             return f"<code>{tok[1:-1]}</code>"
         if tok.startswith("[") and "](" in tok and tok.endswith(")"):
@@ -667,7 +728,9 @@ def _inline_md_to_html(text: str) -> str:
             return f'<a href="{safe_url}" target="_blank" rel="noopener">{lbl}</a>'
         return tok
 
-    return _INLINE_TOKEN_RE.sub(_repl, safe)
+    # Xử lý <u>...</u> đã được html.escape thành &lt;u&gt;...&lt;/u&gt;
+    rendered = _INLINE_TOKEN_RE.sub(_repl, safe)
+    return re.sub(r"(?i)&lt;u&gt;([\s\S]*?)&lt;/u&gt;", r"<u>\1</u>", rendered)
 
 
 def markdown_to_preview_html(
@@ -962,7 +1025,7 @@ def markdown_to_preview_html(
   }}
 </style>
 </head>
-<body>
+<body spellcheck="false">
   <div class="desk">
     <div class="a4-page">
       {header_html}

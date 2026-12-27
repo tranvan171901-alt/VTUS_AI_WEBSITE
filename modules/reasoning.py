@@ -186,7 +186,7 @@ def rewrite_search_queries(
     )
 
     need_llm_rewrite = (
-        deep_research
+        (deep_research and len(q) > 45)
         or is_fresh_ai_ranking
         or len(q) > 110
         or bool(_FOLLOWUP_RE.search(q))
@@ -689,7 +689,7 @@ def run_reasoning_pipeline(
                         system_instruction=review_sys,
                         temperature=0.2,
                         reasoning_effort="medium",
-                        max_tokens=1400,
+                        max_tokens=900,
                         allow_auto_web=False,
                         include_sources=False,
                     )
@@ -817,7 +817,7 @@ def run_reasoning_pipeline(
                     system_instruction=system_prompt,
                     temperature=min(temperature, 0.5),
                     reasoning_effort="high",
-                    max_tokens=4096,
+                    max_tokens=2048,
                     allow_auto_web=False,
                     include_sources=False,
                 )
@@ -867,7 +867,7 @@ def run_reasoning_pipeline(
                         system_instruction="Bạn là giám khảo phản biện khách quan, ngắn gọn và chính xác.",
                         temperature=0.2,
                         reasoning_effort="medium",
-                        max_tokens=700,
+                        max_tokens=450,
                         allow_auto_web=False,
                         include_sources=False,
                     )
@@ -1117,7 +1117,8 @@ def run_reasoning_pipeline(
         memory_context=eff_memory,
     )
     final_score = eval_res.score
-    if not eval_res.ok and not _stopped():
+    is_manual_strict = norm_selected != brain.AUTO_MODEL_ID
+    if not eval_res.ok and not _stopped() and not is_manual_strict:
         recovery_model = brain_engine.pick_recovery_model(used_model, has_media=has_media)
         if recovery_model:
             yield (
@@ -1217,5 +1218,6 @@ def run_reasoning_pipeline(
             "self_eval_score": final_score,
             "agents_used": agent_plan.agents_sequence,
             "task_id": tracked_task_id,
+            "manual_strict": is_manual_strict,
         },
     )

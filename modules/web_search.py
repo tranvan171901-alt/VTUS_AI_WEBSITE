@@ -13,7 +13,12 @@ import warnings
 import xml.etree.ElementTree as ET
 
 from bs4 import BeautifulSoup
-from duckduckgo_search import DDGS
+try:
+    from ddgs import DDGS
+except ImportError:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        from duckduckgo_search import DDGS
 import requests
 
 from modules import source_verifier, system_clock

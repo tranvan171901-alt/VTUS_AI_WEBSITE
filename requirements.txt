@@ -4,7 +4,7 @@ beautifulsoup4
 pandas
 pypdf
 openpyxl
-duckduckgo-search
+ddgs
 httpx
 python-docx
 python-pptx
