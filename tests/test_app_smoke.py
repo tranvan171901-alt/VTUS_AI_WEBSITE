@@ -20,10 +20,19 @@ class TestAppSmoke(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertTrue(len(at.dataframe) >= 1)
 
-    def test_app_opens_memory_and_knowledge_dialog_cleanly(self) -> None:
+    def test_app_sidebar_simplified_and_hero_toggle(self) -> None:
         at = AppTest.from_file(APP_PATH, default_timeout=15).run()
-        at.sidebar.button(key="open_memory_kb_btn").click().run()
         self.assertFalse(at.exception)
+        # Nút Trí nhớ & Kho kiến thức đã được gỡ khỏi sidebar theo yêu cầu
+        sb_keys = [b.key for b in at.sidebar.button]
+        self.assertNotIn("open_memory_kb_btn", sb_keys)
+        self.assertIn("open_model_manager_btn", sb_keys)
+        # Đảm bảo chỉ còn 3 chế độ suy luận và 3 chế độ tìm kiếm
+        self.assertTrue(any(t.key == "show_command_hero" for t in at.sidebar.toggle))
+        self.assertTrue(any(ti.label == "Người dùng" for ti in at.sidebar.text_input))
+        self.assertTrue(any(ti.label == "Tên" for ti in at.sidebar.text_input))
+        self.assertTrue(any(sb.label == "Vai trò trợ lý" for sb in at.sidebar.selectbox))
+        self.assertTrue(any(ta.label == "Trí nhớ dài hạn" for ta in at.sidebar.text_area))
 
     def test_word_pane_toggle_and_template(self) -> None:
         at = AppTest.from_file(APP_PATH, default_timeout=15).run()

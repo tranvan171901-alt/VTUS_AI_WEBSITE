@@ -33,23 +33,17 @@ REASONING_MODES: Dict[str, Dict[str, str]] = {
         "effort": "medium",
         "desc": "Suy luận vừa đủ kết hợp tìm kiếm tự động.",
     },
-    "deep": {
-        "label": "Suy luận sâu",
-        "effort": "high",
-        "desc": "Bật tư duy sâu tối đa và kiểm chứng logic chặt chẽ.",
-    },
     "council": {
         "label": "Hội đồng AI",
         "effort": "high",
-        "desc": "2 model miễn phí từ 2 nhà khác nhau giải độc lập rồi tổng hợp.",
+        "desc": "Chọn 2 model tự giải độc lập, chấm chéo lẫn nhau rồi tổng hợp.",
     },
 }
 
 SEARCH_MODES: Dict[str, str] = {
     "auto": "Tự động",
-    "always": "Luôn tìm",
-    "deep_research": "Nghiên cứu sâu",
     "off": "Tắt",
+    "deep_research": "Nghiên cứu sâu",
 }
 
 _EXTENDED_WEB_RE = re.compile(
@@ -301,15 +295,24 @@ def run_reasoning_pipeline(
     shared_db_path: Any = None,
     memory_db_path: Any = None,
     knowledge_db_path: Any = None,
+    council_models: List[str] | Tuple[str, ...] | None = None,
     **_: Any,
 ) -> Iterator[Tuple[str, Any]]:
     """
     Điều phối pipeline Tìm kiếm + Suy luận của VTUS AI, khớp các tham số
     từ app.py (_run_assistant_turn).
     """
-    mode = reasoning_mode if reasoning_mode in REASONING_MODES else "balanced"
-    s_mode = search_mode if search_mode in SEARCH_MODES else "auto"
-    effort = REASONING_MODES[mode]["effort"]
+    # Tương thích ngược nếu caller cũ truyền 'deep' hoặc 'always'
+    if reasoning_mode == "deep":
+        mode = "deep"
+        effort = "high"
+    else:
+        mode = reasoning_mode if reasoning_mode in REASONING_MODES else "balanced"
+        effort = REASONING_MODES[mode]["effort"]
+    if search_mode == "always":
+        s_mode = "always"
+    else:
+        s_mode = search_mode if search_mode in SEARCH_MODES else "auto"
     deep_research = s_mode == "deep_research"
     has_media = bool(media_parts)
 
@@ -579,6 +582,9 @@ def run_reasoning_pipeline(
         and brain._KEYS["gemini"]()
         and (norm_selected.startswith("gemini:") or (norm_selected == brain.AUTO_MODEL_ID and brain.PREFER_GEMINI_GOOGLE_SEARCH))
     )
+    # Nếu người dùng chọn thủ công một model KHÔNG phải Gemini, KHÔNG tự cướp lượt sang Gemini.
+    if norm_selected != brain.AUTO_MODEL_ID and not norm_selected.startswith("gemini:"):
+        prefer_native_gemini_grounding = False
 
     if will_search and prefer_native_gemini_grounding and not research_engine.is_video_search_query(raw_user_query) and not research_engine.is_social_trend_query(raw_user_query):
         web_note = "Dùng Google Search Grounding trực tiếp từ Gemini"
@@ -658,6 +664,51 @@ def run_reasoning_pipeline(
                     f"{idx}. `[{c_lbl}]` [{title}]({url}) — *{p_lbl}*" if url else f"{idx}. `[{c_lbl}]` {title} — *{p_lbl}*"
                 )
             yield ("step_done", "search", f"Đã tra cứu {len(search_sources)} nguồn ({s_status})", "\n\n".join(detail_lines))
+
+            # Nghiên cứu sâu: 2 key tìm kiếm (Tavily + LangSearch) + 1 model duyệt & lọc dữ liệu trước khi trả lời
+            if deep_research and search_context and not _stopped():
+                reviewer_target = (
+                    norm_selected if norm_selected != brain.AUTO_MODEL_ID else brain.AUTO_MODEL_ID
+                )
+                yield ("step_start", "review", "Duyệt & đối chiếu dữ liệu từ 2 nguồn tìm kiếm")
+                try:
+                    review_sys = (
+                        "Bạn là chuyên gia thẩm định dữ liệu tìm kiếm. Hãy đọc toàn bộ kết quả thu thập từ 2 nguồn "
+                        "(Tavily & LangSearch / nguồn web), đối chiếu độ mới, loại bỏ nguồn trùng lặp hoặc mâu thuẫn không đáng tin, "
+                        "và tóm tắt ngắn gọn các sự kiện ĐÃ XÁC MINH kèm ngày tháng rõ ràng (không bịa thêm thông tin)."
+                    )
+                    review_prompt = (
+                        f"Câu hỏi người dùng: {raw_user_query}\n\n"
+                        f"Dữ liệu thô từ các nguồn tìm kiếm:\n{search_context[:9000]}\n\n"
+                        "Hãy xuất bản tóm tắt thẩm định dữ liệu (tối đa 10 gạch đầu dòng) để mô hình chính suy luận trả lời."
+                    )
+                    rev_text, rev_model = brain.generate_reply_with_meta(
+                        prompt=review_prompt,
+                        history=None,
+                        model_name=reviewer_target,
+                        system_instruction=review_sys,
+                        temperature=0.2,
+                        reasoning_effort="medium",
+                        max_tokens=1400,
+                        allow_auto_web=False,
+                        include_sources=False,
+                    )
+                    if rev_text.strip():
+                        search_context = (
+                            f"[Bản thẩm định dữ liệu nghiên cứu sâu bởi {brain.format_target_label(rev_model)}]\n"
+                            f"{rev_text.strip()}\n\n"
+                            + search_context
+                        )
+                        yield (
+                            "step_done",
+                            "review",
+                            f"Đã duyệt dữ liệu ({brain.format_target_label(rev_model)})",
+                            rev_text.strip()[:900] + ("..." if len(rev_text.strip()) > 900 else ""),
+                        )
+                    else:
+                        yield ("step_done", "review", "Dùng trực tiếp dữ liệu gốc", "Model duyệt trả về rỗng.")
+                except Exception as exc:
+                    yield ("step_done", "review", "Bỏ qua bước duyệt tự động", str(exc)[:160])
         else:
             s_status = str(res.get("status") or "no_results")
             err = str(res.get("error") or "Không có kết quả").strip()
@@ -741,12 +792,24 @@ def run_reasoning_pipeline(
     history_slice = eff_history
 
     if mode == "council" and not has_media:
-        council_models = _pick_distinct_council_models(selected_model)
-        if len(council_models) >= 2:
-            yield ("step_start", "council", f"Hội đồng AI ({len(council_models)} model đang giải độc lập)")
-            drafts: Dict[str, str] = {}
+        picked_pair = [
+            brain._normalize_model_target(m)
+            for m in (council_models or [])
+            if m and str(m).strip()
+        ]
+        # Nếu người dùng chọn 2 model cụ thể -> dùng đúng 2 model đó; ngược lại tự chọn 2 model khác nhà cung cấp
+        if len(picked_pair) >= 2:
+            active_council = picked_pair[:2]
+        else:
+            active_council = _pick_distinct_council_models(selected_model)
 
-            def _run_member(target: str) -> Tuple[str, str]:
+        if len(active_council) >= 2:
+            lbl_pair = " & ".join(brain.format_target_label(m) for m in active_council)
+            yield ("step_start", "council", f"Hội đồng AI ({lbl_pair} giải độc lập)")
+            drafts_list: List[Tuple[str, str]] = []
+
+            def _run_member(idx_and_target: Tuple[int, str]) -> Tuple[int, str, str]:
+                idx, target = idx_and_target
                 ans, used = brain.generate_reply_with_meta(
                     prompt=effective_prompt,
                     history=history_slice,
@@ -755,33 +818,83 @@ def run_reasoning_pipeline(
                     temperature=min(temperature, 0.5),
                     reasoning_effort="high",
                     max_tokens=4096,
+                    allow_auto_web=False,
+                    include_sources=False,
                 )
-                return used, ans
+                return idx, used, ans
 
-            with ThreadPoolExecutor(max_workers=len(council_models)) as pool:
-                futs = [pool.submit(_run_member, m) for m in council_models]
+            results_map: Dict[int, Tuple[str, str]] = {}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(_run_member, (i, m)) for i, m in enumerate(active_council)]
                 for fut in as_completed(futs):
                     if _stopped():
                         return
                     try:
-                        used_m, ans_txt = fut.result()
+                        idx, used_m, ans_txt = fut.result()
                         if ans_txt.strip():
-                            drafts[used_m] = ans_txt.strip()
+                            results_map[idx] = (used_m, ans_txt.strip())
                     except Exception:
                         continue
 
-            if len(drafts) >= 2:
-                summary_md = "\n\n".join(
-                    f"### {brain.format_target_label(m)}\n{txt[:1200]}{'...' if len(txt) > 1200 else ''}"
-                    for m, txt in drafts.items()
-                )
-                yield ("step_done", "council", f"Đã nhận {len(drafts)} góc nhìn độc lập", summary_md)
-                yield ("step_start", "synth", "Tổng hợp & đối chiếu câu trả lời tốt nhất")
+            for idx in sorted(results_map.keys()):
+                drafts_list.append(results_map[idx])
 
-                drafts_block = "\n\n====================\n\n".join(
-                    f"[Phương án từ {brain.format_target_label(m)}]\n{txt}"
-                    for m, txt in drafts.items()
+            if len(drafts_list) >= 2:
+                (m_a, ans_a), (m_b, ans_b) = drafts_list[0], drafts_list[1]
+                name_a = brain.format_target_label(m_a)
+                name_b = brain.format_target_label(m_b)
+                summary_md = (
+                    f"### 1. {name_a}\n{ans_a[:1000]}{'...' if len(ans_a) > 1000 else ''}\n\n"
+                    f"### 2. {name_b}\n{ans_b[:1000]}{'...' if len(ans_b) > 1000 else ''}"
                 )
+                yield ("step_done", "council", f"Đã nhận bài giải từ {name_a} & {name_b}", summary_md)
+
+                # Bước chấm chéo: Model A chấm bài của Model B và Model B chấm bài của Model A
+                yield ("step_start", "cross_score", "Hai model đang tự chấm chéo lẫn nhau")
+                reviews_map: Dict[str, str] = {}
+
+                def _cross_score(judge_model: str, target_label: str, target_ans: str) -> Tuple[str, str]:
+                    judge_prompt = (
+                        f"Câu hỏi gốc:\n{effective_prompt}\n\n"
+                        f"Câu trả lời cần chấm (từ {target_label}):\n{target_ans[:3500]}\n\n"
+                        "Hãy chấm điểm câu trả lời trên theo thang /10 (Độ chính xác, Logic, Mức độ đầy đủ), "
+                        "chỉ ra ngắn gọn điểm mạnh và lỗi/thiếu sót (nếu có). Tối đa 6 dòng."
+                    )
+                    rev_txt, rev_used = brain.generate_reply_with_meta(
+                        prompt=judge_prompt,
+                        history=None,
+                        model_name=judge_model,
+                        system_instruction="Bạn là giám khảo phản biện khách quan, ngắn gọn và chính xác.",
+                        temperature=0.2,
+                        reasoning_effort="medium",
+                        max_tokens=700,
+                        allow_auto_web=False,
+                        include_sources=False,
+                    )
+                    return brain.format_target_label(rev_used), rev_txt.strip()
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    rfuts = [
+                        pool.submit(_cross_score, m_a, name_b, ans_b),
+                        pool.submit(_cross_score, m_b, name_a, ans_a),
+                    ]
+                    for fut in as_completed(rfuts):
+                        if _stopped():
+                            return
+                        try:
+                            j_lbl, j_txt = fut.result()
+                            if j_txt:
+                                reviews_map[j_lbl] = j_txt
+                        except Exception:
+                            continue
+
+                review_md = "\n\n".join(f"**{jl} chấm bài đối phương:**\n{jt}" for jl, jt in reviews_map.items())
+                if review_md:
+                    yield ("step_done", "cross_score", "Đã hoàn tất chấm chéo giữa 2 model", review_md)
+                else:
+                    yield ("step_done", "cross_score", "Chuyển thẳng sang tổng hợp", "Không lấy được nhận xét chấm chéo.")
+
+                yield ("step_start", "synth", "Tổng hợp kết quả tốt nhất sau chấm chéo")
                 word_extra = (
                     "\n4. Vì đây là tài liệu Word, hãy giữ cấu trúc Markdown chuẩn (# Tiêu đề, ## Mục lớn, bảng biểu, gạch đầu dòng) hoàn chỉnh để xuất thẳng sang .docx, không thêm lời chào thừa."
                     if is_word_mode
@@ -789,20 +902,21 @@ def run_reasoning_pipeline(
                 )
                 synth_prompt = (
                     f"Câu hỏi gốc của người dùng:\n{effective_prompt}\n\n"
-                    f"Dưới đây là {len(drafts)} phân tích độc lập từ các mô hình AI khác nhau:\n\n"
-                    f"{drafts_block}\n\n"
-                    "Nhiệm vụ của bạn:\n"
-                    "1. Đối chiếu các phương án trên, loại bỏ sai sót/ảo giác (nếu có).\n"
+                    f"### Bài giải 1 ({name_a}):\n{ans_a}\n\n"
+                    f"### Bài giải 2 ({name_b}):\n{ans_b}\n\n"
+                    + (f"### Kết quả chấm chéo lẫn nhau:\n{review_md}\n\n" if review_md else "")
+                    + "Nhiệm vụ của bạn:\n"
+                    "1. Dựa vào nhận xét chấm chéo, sửa triệt để lỗi sai/ảo giác của cả hai bài.\n"
                     "2. Tổng hợp thành MỘT câu trả lời hoàn chỉnh, chính xác nhất, mạch lạc nhất.\n"
-                    "3. Nếu có điểm nào các mô hình khác nhau đáng chú ý, nêu ngắn gọn ở cuối để người dùng lưu ý."
+                    "3. Cuối bài tóm tắt 1 dòng ngắn về điểm số/ưu thế mà hai model đã chấm cho nhau."
                     f"{word_extra}"
                 )
-                used_synth = selected_model
+                used_synth = m_a
                 synth_chunks: List[str] = []
                 for kind, payload in brain.stream_reply_events(
                     prompt=synth_prompt,
                     history=None,
-                    model_name=council_models[0],
+                    model_name=m_a,
                     system_instruction=system_prompt,
                     temperature=min(temperature, 0.4),
                     reasoning_effort="high",
@@ -830,12 +944,11 @@ def run_reasoning_pipeline(
                     forbids_links=not include_sources,
                     memory_context=eff_memory,
                 )
-                labels = " + ".join(brain.format_target_label(m) for m in drafts)
                 yield ("step_done", "synth", "Đã tổng hợp kết quả Hội đồng AI", f"Tổng hợp bởi {brain.format_target_label(used_synth)}")
                 yield (
                     "meta",
                     {
-                        "model_used": f"Hội đồng AI ({labels})",
+                        "model_used": f"Hội đồng AI ({name_a} ⇄ {name_b})",
                         "mode": mode,
                         "task_type": intent.task_type,
                         "queries": queries_used,
@@ -844,8 +957,8 @@ def run_reasoning_pipeline(
                     },
                 )
                 return
-            elif len(drafts) == 1:
-                only_m, only_txt = next(iter(drafts.items()))
+            elif len(drafts_list) == 1:
+                only_m, only_txt = drafts_list[0]
                 only_eval = brain_engine.self_evaluate_response(
                     only_txt,
                     intent,

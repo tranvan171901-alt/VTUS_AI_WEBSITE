@@ -295,21 +295,37 @@ class TestPhase8PersonalizationAndAvatar(unittest.TestCase):
         self.assertIn("social_agent", plan["agents"])
         self.assertIn("verification_agent", plan["agents"])
 
-    def test_14_app_renders_theme_avatar_and_interests_tab(self) -> None:
+    def test_14_app_renders_theme_avatar_and_simplified_sidebar(self) -> None:
         from streamlit.testing.v1 import AppTest
+        from modules import model_router, personalization, reasoning
 
         app_path = str(Path(__file__).resolve().parent.parent / "app.py")
         at = AppTest.from_file(app_path, default_timeout=20)
         at.run()
         self.assertFalse(at.exception, f"App raised exception on boot: {at.exception}")
-        # Mở hộp thoại Trí nhớ & Kho kiến thức
-        btn = next((b for b in at.button if b.key == "open_memory_kb_btn"), None)
-        self.assertIsNotNone(btn)
-        btn.click()
-        at.run()
-        self.assertFalse(at.exception, f"Dialog raised exception: {at.exception}")
-        tab_labels = [t.label for t in at.tabs]
-        self.assertIn("Sở thích & Đề xuất", tab_labels)
+        # Xác nhận 3 chế độ suy luận & 3 chế độ tìm kiếm
+        self.assertEqual(list(reasoning.REASONING_MODES.keys()), ["fast", "balanced", "council"])
+        self.assertEqual(list(reasoning.SEARCH_MODES.keys()), ["auto", "off", "deep_research"])
+        # Nút Trí nhớ & Kho kiến thức đã được bỏ khỏi sidebar
+        self.assertNotIn("open_memory_kb_btn", [b.key for b in at.sidebar.button])
+        # Chọn thủ công model Groq 120B khi có câu hỏi web -> KHÔNG được tự đẩy Gemini lên trước
+        task = model_router.classify_task("tin tức AI mới nhất hôm nay")
+        cands = model_router.select_candidates(
+            primary="groq:openai/gpt-oss-120b",
+            task=task,
+            reasoning_mode="balanced",
+            want_web=True,
+            has_preloaded_search=False,
+            key_checkers={"groq": lambda: True, "gemini": lambda: True, "nvidia": lambda: True, "openrouter": lambda: True},
+            prefer_gemini_grounding=True,
+        )
+        self.assertEqual(cands[0], "groq:openai/gpt-oss-120b")
+        # Lưu & đọc tùy chỉnh giao diện (show_command_hero mặc định True và có thể tắt)
+        saved = personalization.save_ui_settings({"show_command_hero": False}, user_key="u_ui_test")
+        self.assertFalse(saved["show_command_hero"])
+        reloaded = personalization.load_ui_settings(user_key="u_ui_test")
+        self.assertFalse(reloaded["show_command_hero"])
+        personalization._ui_settings_path_for("u_ui_test").unlink(missing_ok=True)
 
     def test_15_dynamic_wallpapers_theme_matching_and_rotation(self) -> None:
         wps = ui_theme.get_available_wallpapers()

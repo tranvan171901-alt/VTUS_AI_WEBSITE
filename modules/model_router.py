@@ -781,21 +781,10 @@ def select_candidates(
             same_prov = [mid for mid in ranked_ids if mid.startswith(f"{primary_prov}:") and mid != primary]
             ordered = [primary, *same_prov]
         else:
+            # Tôn trọng tuyệt đối model người dùng chọn thủ công: luôn đặt ở vị trí đầu tiên.
+            # Chỉ chuyển sang model dự phòng nếu model đã chọn gặp lỗi hoặc thiếu API key.
             rest = [mid for mid in ranked_ids if mid != primary]
-            if (
-                want_web
-                and not has_preloaded_search
-                and prefer_gemini_grounding
-                and _is_configured("gemini")
-                and not primary.startswith("gemini:")
-            ):
-                gem_id = next((mid for mid in ranked_ids if mid.startswith("gemini:")), None)
-                if gem_id:
-                    ordered = [gem_id, primary, *[mid for mid in rest if mid != gem_id]]
-                else:
-                    ordered = [primary, *rest]
-            else:
-                ordered = [primary, *rest]
+            ordered = [primary, *rest]
     else:
         ordered = ranked_ids
 

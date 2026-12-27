@@ -609,6 +609,13 @@ def _run_assistant_turn(
             "trừ khi người dùng hỏi cách lập trình.]"
         )
 
+    council_models_selected: list[str] | None = None
+    if reasoning_mode == "council":
+        cm1 = str(st.session_state.get("council_model_1") or "").strip()
+        cm2 = str(st.session_state.get("council_model_2") or "").strip()
+        if cm1 and cm2:
+            council_models_selected = [cm1, cm2]
+
     def _work(q: queue.Queue, stop: threading.Event) -> None:
         for ev in reasoning.run_reasoning_pipeline(
             effective_prompt=prompt_for_model,
@@ -630,6 +637,7 @@ def _run_assistant_turn(
             user_key=user_key,
             active_word_title=active_word_title,
             session_title=session_title,
+            council_models=council_models_selected,
         ):
             if stop.is_set():
                 return
@@ -931,19 +939,17 @@ def _init_session_state() -> None:
     st.session_state.setdefault("working_memory_notes", "")
     st.session_state.setdefault("pending_mem_conflict", None)
 
-    # Cài đặt AI VTUS & Giao diện Futuristic
-    st.session_state.setdefault("reasoning_mode", "balanced")
-    st.session_state.setdefault("search_mode", "auto")
+    # Cài đặt AI VTUS & Giao diện Futuristic (luôn nạp từ file đã lưu theo người dùng)
+    saved_ui = personalization.load_ui_settings(user_key=u_key)
+    for _k, _v in saved_ui.items():
+        st.session_state.setdefault(_k, _v)
     st.session_state.setdefault("cross_verify", False)
-    st.session_state.setdefault("temperature", 0.7)
-    st.session_state.setdefault("ui_mascot", "iron_core")
-    st.session_state.setdefault("ui_effects_enabled", True)
-    st.session_state.setdefault("ui_reduced_motion", False)
-    st.session_state.setdefault("ui_wallpaper_enabled", True)
-    st.session_state.setdefault("ui_wallpaper_preset", "all")
-    st.session_state.setdefault("ui_wallpaper_interval", 14)
-    st.session_state.setdefault("ui_wallpaper_opacity", 0.56)
     st.session_state.setdefault("ui_wallpaper_offset", 0)
+    # Chuẩn hóa nếu phiên cũ từng lưu 'deep' hoặc 'always'
+    if st.session_state.get("reasoning_mode") not in reasoning.REASONING_MODES:
+        st.session_state.reasoning_mode = "balanced"
+    if st.session_state.get("search_mode") not in reasoning.SEARCH_MODES:
+        st.session_state.search_mode = "auto"
 
     # Trạng thái khung Word & thanh kéo chia đôi
     st.session_state.setdefault("word_pane_open", False)
@@ -955,6 +961,50 @@ def _init_session_state() -> None:
     st.session_state.setdefault("word_style_preset", "classic")
     st.session_state.setdefault("word_include_hf", True)
     st.session_state.setdefault("word_view_mode", "Xem trước A4")
+
+
+def _persist_ui_settings() -> None:
+    u_key = _current_user_key()
+    personalization.save_ui_settings(
+        {
+            "show_command_hero": bool(st.session_state.get("show_command_hero", True)),
+            "ui_mascot": str(st.session_state.get("ui_mascot", "iron_core")),
+            "ui_effects_enabled": bool(st.session_state.get("ui_effects_enabled", True)),
+            "ui_reduced_motion": bool(st.session_state.get("ui_reduced_motion", False)),
+            "ui_wallpaper_enabled": bool(st.session_state.get("ui_wallpaper_enabled", True)),
+            "ui_wallpaper_preset": str(st.session_state.get("ui_wallpaper_preset", "all")),
+            "ui_wallpaper_interval": int(st.session_state.get("ui_wallpaper_interval", 14)),
+            "ui_wallpaper_opacity": float(st.session_state.get("ui_wallpaper_opacity", 0.56)),
+            "reasoning_mode": str(st.session_state.get("reasoning_mode", "balanced")),
+            "search_mode": str(st.session_state.get("search_mode", "auto")),
+            "temperature": float(st.session_state.get("temperature", 0.7)),
+            "council_model_1": str(st.session_state.get("council_model_1", "")),
+            "council_model_2": str(st.session_state.get("council_model_2", "")),
+        },
+        user_key=u_key,
+    )
+
+
+def _auto_save_profile_and_memory() -> None:
+    u_key = _current_user_key()
+    cur_prof = dict(st.session_state.get("user_profile") or {})
+    new_name = str(st.session_state.get("prof_name", cur_prof.get("user_name", ""))).strip()
+    new_persona = str(st.session_state.get("prof_persona", cur_prof.get("persona", "personal"))).strip()
+    saved_prof = personalization.save_profile(
+        {
+            "user_name": new_name,
+            "persona": new_persona,
+            "response_style": cur_prof.get("response_style", "Cân bằng, rõ ràng"),
+            "custom_instruction": cur_prof.get("custom_instruction", ""),
+        },
+        user_key=u_key,
+    )
+    st.session_state.user_profile = saved_prof
+    if "mem_input_box" in st.session_state:
+        mem_txt = str(st.session_state.get("mem_input_box") or "").strip()
+        st.session_state.long_term_memory = mem_txt
+        if hasattr(storage, "save_memory"):
+            storage.save_memory(mem_txt, user_key=u_key)
 
 
 def _get_vtus_chat_avatar() -> Any:
@@ -1747,14 +1797,6 @@ with st.sidebar:
         type="secondary",
     ):
         _open_model_manager_dialog()
-    if st.button(
-        "Trí nhớ & Kho kiến thức",
-        icon=":material/database:",
-        key="open_memory_kb_btn",
-        width="stretch",
-        type="secondary",
-    ):
-        _open_memory_knowledge_dialog()
 
     reasoning_labels = {k: v["label"] for k, v in reasoning.REASONING_MODES.items()}
     reasoning_keys = list(reasoning_labels.keys())
@@ -1768,16 +1810,38 @@ with st.sidebar:
         default=cur_r,
         key="reasoning_mode_ctrl",
     )
-    if picked_r:
+    if picked_r and picked_r != st.session_state.get("reasoning_mode"):
         st.session_state.reasoning_mode = picked_r
+        _persist_ui_settings()
     st.caption(reasoning.REASONING_MODES[st.session_state.reasoning_mode]["desc"])
 
-    if st.session_state.reasoning_mode == "deep":
-        st.toggle(
-            "Tự kiểm chứng chéo (2 model)",
-            key="cross_verify",
-            help="Model thứ 2 từ nhà cung cấp khác sẽ rà soát logic và hoàn thiện câu trả lời.",
-        )
+    if st.session_state.reasoning_mode == "council":
+        # Danh sách các model cụ thể (bỏ mục Auto) để người dùng tự chọn 2 model chấm chéo nhau
+        concrete_models = {
+            lbl: mid for lbl, mid in model_options.items() if mid != config.AUTO_MODEL_ID
+        }
+        c_ids = list(concrete_models.values())
+        id_to_lbl = {mid: lbl for lbl, mid in concrete_models.items()}
+        if c_ids:
+            if st.session_state.get("council_model_1") not in c_ids:
+                st.session_state.council_model_1 = c_ids[0]
+            if st.session_state.get("council_model_2") not in c_ids:
+                st.session_state.council_model_2 = c_ids[1] if len(c_ids) > 1 else c_ids[0]
+            st.selectbox(
+                "Hội đồng — Model 1",
+                options=c_ids,
+                format_func=lambda mid: id_to_lbl.get(mid, mid),
+                key="council_model_1",
+                on_change=_persist_ui_settings,
+            )
+            st.selectbox(
+                "Hội đồng — Model 2",
+                options=c_ids,
+                format_func=lambda mid: id_to_lbl.get(mid, mid),
+                key="council_model_2",
+                on_change=_persist_ui_settings,
+            )
+            st.caption("Hai model đã chọn sẽ giải độc lập, tự chấm chéo lẫn nhau rồi tổng hợp kết quả tốt nhất.")
 
     search_keys = list(reasoning.SEARCH_MODES.keys())
     cur_s = st.session_state.get("search_mode", "auto")
@@ -1790,25 +1854,99 @@ with st.sidebar:
         default=cur_s,
         key="search_mode_ctrl",
     )
-    if picked_s:
+    if picked_s and picked_s != st.session_state.get("search_mode"):
         st.session_state.search_mode = picked_s
+        _persist_ui_settings()
+    if st.session_state.search_mode == "deep_research":
+        st.caption("Kết hợp 2 nguồn/key tìm kiếm (Tavily + LangSearch) + 1 model thẩm định dữ liệu trước khi trả lời.")
 
     with st.expander("Tùy chỉnh & Giao diện", icon=":material/tune:", expanded=False):
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            ws_user = st.text_input(
+                "Người dùng",
+                value=_current_user_key(),
+                key="ws_user_key_in",
+                help="Mỗi người dùng có lịch sử hội thoại, hồ sơ và trí nhớ riêng biệt.",
+            )
+            if st.button("Chuyển", key="switch_user_key_btn", icon=":material/switch_account:"):
+                new_ukey = storage._sanitize_user_key(ws_user)
+                if new_ukey != _current_user_key():
+                    st.session_state.active_user_key = new_ukey
+                    st.session_state.user_profile = personalization.load_profile(user_key=new_ukey)
+                    st.session_state.long_term_memory = str(storage.load_memory(user_key=new_ukey) or "").strip()
+                    new_ui = personalization.load_ui_settings(user_key=new_ukey)
+                    for _k, _v in new_ui.items():
+                        st.session_state[_k] = _v
+                    loaded = shared_store.list_sessions(user_key=new_ukey)
+                    st.session_state.sessions, st.session_state.active_session_id = _ensure_startup_empty_session(loaded)
+                    st.session_state._mem_legacy_synced = False
+                    st.session_state.pending_mem_conflict = None
+                    for _wk in ("prof_name", "prof_persona", "mem_input_box", "ws_user_key_in"):
+                        st.session_state.pop(_wk, None)
+                    st.rerun()
+
+        prof = dict(st.session_state.user_profile)
+        st.text_input(
+            "Tên",
+            value=prof.get("user_name", ""),
+            key="prof_name",
+            on_change=_auto_save_profile_and_memory,
+        )
+        persona_keys = list(personalization.PERSONA_PRESETS.keys())
+        cur_persona = prof.get("persona", "personal")
+        if cur_persona not in persona_keys:
+            cur_persona = "personal"
+        st.selectbox(
+            "Vai trò trợ lý",
+            options=persona_keys,
+            index=persona_keys.index(cur_persona),
+            format_func=lambda k: personalization.PERSONA_PRESETS[k]["label"],
+            key="prof_persona",
+            on_change=_auto_save_profile_and_memory,
+        )
+        st.text_area(
+            "Trí nhớ dài hạn",
+            value=st.session_state.long_term_memory,
+            height=90,
+            placeholder="Nhập thông tin hoặc sở thích muốn AI nhớ lâu dài...",
+            key="mem_input_box",
+            on_change=_auto_save_profile_and_memory,
+        )
+        st.caption(":material/cloud_done: Tự động ghi nhớ hồ sơ, trí nhớ và tùy chỉnh giao diện.")
+
+        st.divider()
+        st.toggle(
+            "Hiện Trung tâm Điều phối Đa Mô Hình",
+            key="show_command_hero",
+            on_change=_persist_ui_settings,
+        )
         st.selectbox(
             "Nhân vật AI",
             options=list(ui_theme.MASCOT_OPTIONS.keys()),
             format_func=lambda k: ui_theme.MASCOT_OPTIONS[k],
             key="ui_mascot",
+            on_change=_persist_ui_settings,
         )
-        st.toggle("Hiệu ứng LED & Kính mờ", key="ui_effects_enabled")
-        st.toggle("Giảm chuyển động", key="ui_reduced_motion")
-        st.toggle("Hình nền động (Giáp năng lượng & Robot)", key="ui_wallpaper_enabled")
+        st.toggle("Hiệu ứng LED & Kính mờ", key="ui_effects_enabled", on_change=_persist_ui_settings)
+        st.toggle("Giảm chuyển động", key="ui_reduced_motion", on_change=_persist_ui_settings)
+        st.toggle(
+            "Hình nền động (Giáp năng lượng & Robot)",
+            key="ui_wallpaper_enabled",
+            on_change=_persist_ui_settings,
+        )
         if st.session_state.get("ui_wallpaper_enabled", True):
+            available_wps = ui_theme.get_available_wallpapers()
+            wp_options = {"all": "Tự động luân phiên (Giáp & Robot)"}
+            for w in available_wps:
+                wp_options[w["id"]] = w["label"]
+            if st.session_state.get("ui_wallpaper_preset") not in wp_options:
+                st.session_state.ui_wallpaper_preset = "all"
             st.selectbox(
                 "Bộ hình nền",
-                options=list(ui_theme.WALLPAPER_PRESETS.keys()),
-                format_func=lambda k: ui_theme.WALLPAPER_PRESETS[k],
+                options=list(wp_options.keys()),
+                format_func=lambda k: wp_options[k],
                 key="ui_wallpaper_preset",
+                on_change=_persist_ui_settings,
             )
             st.slider(
                 "Tốc độ đổi hình nền (giây)",
@@ -1816,6 +1954,7 @@ with st.sidebar:
                 max_value=40,
                 step=2,
                 key="ui_wallpaper_interval",
+                on_change=_persist_ui_settings,
             )
             st.slider(
                 "Độ dịu nền (dễ đọc chữ)",
@@ -1823,6 +1962,7 @@ with st.sidebar:
                 max_value=0.90,
                 step=0.03,
                 key="ui_wallpaper_opacity",
+                on_change=_persist_ui_settings,
             )
             if st.session_state.get("ui_wallpaper_preset", "all") == "all":
                 if st.button(
@@ -1839,91 +1979,8 @@ with st.sidebar:
             max_value=1.2,
             step=0.1,
             key="temperature",
+            on_change=_persist_ui_settings,
         )
-        st.divider()
-        with st.container(horizontal=True, vertical_alignment="bottom"):
-            ws_user = st.text_input(
-                "Mã người dùng (phân tách dữ liệu)",
-                value=_current_user_key(),
-                key="ws_user_key_in",
-                help="Mỗi mã người dùng có lịch sử, hồ sơ, trí nhớ và kho tài liệu RAG riêng biệt.",
-            )
-            if st.button("Chuyển", key="switch_user_key_btn", icon=":material/switch_account:"):
-                new_ukey = storage._sanitize_user_key(ws_user)
-                if new_ukey != _current_user_key():
-                    st.session_state.active_user_key = new_ukey
-                    st.session_state.user_profile = personalization.load_profile(user_key=new_ukey)
-                    st.session_state.long_term_memory = str(storage.load_memory(user_key=new_ukey) or "").strip()
-                    loaded = shared_store.list_sessions(user_key=new_ukey)
-                    st.session_state.sessions, st.session_state.active_session_id = _ensure_startup_empty_session(loaded)
-                    st.session_state._mem_legacy_synced = False
-                    st.session_state.pending_mem_conflict = None
-                    for _wk in ("prof_name", "prof_persona", "prof_style", "prof_custom", "mem_input_box", "ws_user_key_in"):
-                        st.session_state.pop(_wk, None)
-                    st.rerun()
-
-        prof = dict(st.session_state.user_profile)
-        p_name = st.text_input("Tên của bạn", value=prof.get("user_name", ""), key="prof_name")
-        persona_keys = list(personalization.PERSONA_PRESETS.keys())
-        cur_persona = prof.get("persona", "personal")
-        if cur_persona not in persona_keys:
-            cur_persona = "personal"
-        p_persona = st.selectbox(
-            "Vai trò trợ lý",
-            options=persona_keys,
-            index=persona_keys.index(cur_persona),
-            format_func=lambda k: personalization.PERSONA_PRESETS[k]["label"],
-            key="prof_persona",
-        )
-        p_style = st.text_input(
-            "Phong cách trả lời",
-            value=prof.get("response_style", ""),
-            placeholder="Ví dụ: Ngắn gọn, có ví dụ thực tế...",
-            key="prof_style",
-        )
-        p_custom = st.text_area(
-            "Chỉ dẫn riêng",
-            value=prof.get("custom_instruction", ""),
-            height=68,
-            placeholder="Quy tắc ưu tiên riêng cho VTUS AI...",
-            key="prof_custom",
-        )
-        memory_input = st.text_area(
-            "Trí nhớ dài hạn",
-            value=st.session_state.long_term_memory,
-            height=90,
-            placeholder="Nhập thông tin hoặc sở thích muốn AI nhớ lâu dài...",
-            key="mem_input_box",
-        )
-        if st.button("Lưu hồ sơ & trí nhớ", icon=":material/save:", width="stretch", type="primary"):
-            new_ukey = storage._sanitize_user_key(ws_user)
-            ukey_changed = new_ukey != _current_user_key()
-            st.session_state.active_user_key = new_ukey
-            if ukey_changed:
-                # Khi đổi mã người dùng: nạp dữ liệu riêng của tài khoản mới, tránh ghi đè dữ liệu tài khoản cũ sang
-                st.session_state.user_profile = personalization.load_profile(user_key=new_ukey)
-                st.session_state.long_term_memory = str(storage.load_memory(user_key=new_ukey) or "").strip()
-                loaded = shared_store.list_sessions(user_key=new_ukey)
-                st.session_state.sessions, st.session_state.active_session_id = _ensure_startup_empty_session(loaded)
-                st.session_state._mem_legacy_synced = False
-                st.session_state.pending_mem_conflict = None
-                for _wk in ("prof_name", "prof_persona", "prof_style", "prof_custom", "mem_input_box", "ws_user_key_in"):
-                    st.session_state.pop(_wk, None)
-                st.rerun()
-            saved_prof = personalization.save_profile(
-                {
-                    "user_name": p_name,
-                    "persona": p_persona,
-                    "response_style": p_style,
-                    "custom_instruction": p_custom,
-                },
-                user_key=new_ukey,
-            )
-            st.session_state.user_profile = saved_prof
-            st.session_state.long_term_memory = memory_input.strip()
-            if hasattr(storage, "save_memory"):
-                storage.save_memory(st.session_state.long_term_memory, user_key=new_ukey)
-            st.toast("Đã lưu cá nhân hóa và trí nhớ dài hạn!", icon=":material/check_circle:")
 
     st.space("small")
     if st.button("Cuộc trò chuyện mới", icon=":material/edit_square:", width="stretch", type="primary"):
@@ -2188,7 +2245,7 @@ def _render_chat_body() -> None:
                 )
                 st.rerun()
 
-    if not current_session["messages"]:
+    if not current_session["messages"] and bool(st.session_state.get("show_command_hero", True)):
         st.html(
             ui_theme.render_command_hero_html(
                 mascot_id=str(st.session_state.get("ui_mascot", "iron_core")),

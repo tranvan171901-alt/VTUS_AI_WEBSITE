@@ -93,6 +93,81 @@ def save_profile(profile: Dict[str, str], user_key: str | None = None) -> Dict[s
     return clean
 
 
+DEFAULT_UI_SETTINGS: Dict[str, Any] = {
+    "show_command_hero": True,
+    "ui_mascot": "iron_core",
+    "ui_effects_enabled": True,
+    "ui_reduced_motion": False,
+    "ui_wallpaper_enabled": True,
+    "ui_wallpaper_preset": "all",
+    "ui_wallpaper_interval": 14,
+    "ui_wallpaper_opacity": 0.56,
+    "reasoning_mode": "balanced",
+    "search_mode": "auto",
+    "temperature": 0.7,
+    "council_model_1": "",
+    "council_model_2": "",
+}
+
+
+def _ui_settings_path_for(user_key: str | None = None) -> Path:
+    safe = storage._sanitize_user_key(user_key)
+    base = PROFILE_FILE.parent
+    if safe == "default":
+        return base / "ui_settings.json"
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    target = (PROFILES_DIR / f"{safe}_ui.json").resolve()
+    if target.parent != PROFILES_DIR.resolve():
+        return base / "ui_settings.json"
+    return target
+
+
+def load_ui_settings(user_key: str | None = None) -> Dict[str, Any]:
+    """Đọc tùy chỉnh giao diện đã lưu theo người dùng (luôn giữ nguyên cho tới khi người dùng đổi)."""
+    raw = storage._read_json_safe(_ui_settings_path_for(user_key), {})
+    out = dict(DEFAULT_UI_SETTINGS)
+    if isinstance(raw, dict):
+        for k, default_v in DEFAULT_UI_SETTINGS.items():
+            if k in raw and raw[k] is not None:
+                if isinstance(default_v, bool):
+                    out[k] = bool(raw[k])
+                elif isinstance(default_v, int):
+                    try:
+                        out[k] = int(raw[k])
+                    except Exception:
+                        pass
+                elif isinstance(default_v, float):
+                    try:
+                        out[k] = float(raw[k])
+                    except Exception:
+                        pass
+                elif isinstance(default_v, str):
+                    out[k] = str(raw[k])
+    return out
+
+
+def save_ui_settings(settings: Dict[str, Any], user_key: str | None = None) -> Dict[str, Any]:
+    clean = load_ui_settings(user_key)
+    for k, default_v in DEFAULT_UI_SETTINGS.items():
+        if k in settings and settings[k] is not None:
+            if isinstance(default_v, bool):
+                clean[k] = bool(settings[k])
+            elif isinstance(default_v, int):
+                try:
+                    clean[k] = int(settings[k])
+                except Exception:
+                    pass
+            elif isinstance(default_v, float):
+                try:
+                    clean[k] = float(settings[k])
+                except Exception:
+                    pass
+            elif isinstance(default_v, str):
+                clean[k] = str(settings[k])
+    storage._atomic_write_json(_ui_settings_path_for(user_key), clean)
+    return clean
+
+
 def build_persona_instruction(profile: Dict[str, str]) -> str:
     parts: List[str] = []
     name = (profile.get("user_name") or "").strip()
