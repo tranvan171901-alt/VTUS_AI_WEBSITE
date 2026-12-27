@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import base64
 import json
 from pathlib import Path
 import queue
@@ -889,8 +890,10 @@ def _init_session_state() -> None:
     st.session_state.setdefault("word_font_family", "Times New Roman")
     st.session_state.setdefault("word_font_size", 13)
     st.session_state.setdefault("word_include_hf", True)
+    st.session_state.setdefault("word_use_omml", True)
     st.session_state.setdefault("word_view_mode", "Xem trước A4")
     st.session_state.setdefault("word_a4_rev", 0)
+    st.session_state.setdefault("_last_deleted_word_doc", None)
 
 
 def _persist_ui_settings() -> None:
@@ -1780,6 +1783,24 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
             st.subheader("Xem trước tài liệu Word", icon=":material/description:", anchor=False)
             with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
+                if doc_md:
+                    if st.button(
+                        "Xóa Word",
+                        icon=":material/delete_outline:",
+                        key="word_btn_clear",
+                        type="secondary",
+                        help="Xóa tài liệu Word đang mở để mở tài liệu khác",
+                    ):
+                        st.session_state._last_deleted_word_doc = {
+                            "title": doc_title,
+                            "markdown": doc_md,
+                        }
+                        st.session_state.word_doc_markdown = ""
+                        st.session_state.word_doc_title = ""
+                        st.session_state.word_editor_text = ""
+                        st.session_state.word_a4_rev = int(st.session_state.get("word_a4_rev", 0)) + 1
+                        st.toast("Đã xóa tài liệu Word — sẵn sàng mở tài liệu mới.", icon=":material/delete_sweep:")
+                        st.rerun()
                 st.button(
                     "Thu gọn" if is_fs else "Toàn màn hình",
                     icon=":material/fullscreen_exit:" if is_fs else ":material/fullscreen:",
@@ -1804,24 +1825,41 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                 icon=":material/info:",
             )
 
-            latest_assistant = next(
-                (
-                    m for m in reversed(current_session["messages"])
-                    if m.get("role") == "assistant"
-                    and (m.get("content") or "").strip()
-                    and not _is_error_message(m.get("content") or "")
-                ),
-                None,
-            )
-            if latest_assistant is not None:
-                st.button(
-                    "Lấy câu trả lời gần nhất",
-                    icon=":material/input:",
-                    key="pull_last_reply_word",
-                    type="primary",
-                    on_click=_load_doc_into_word,
-                    args=(latest_assistant["content"], "Tài liệu VTUS AI", True),
+            with st.container(horizontal=True, vertical_alignment="center"):
+                deleted_backup = st.session_state.get("_last_deleted_word_doc")
+                if isinstance(deleted_backup, dict) and deleted_backup.get("markdown"):
+                    if st.button(
+                        "Hoàn tác xóa",
+                        icon=":material/undo:",
+                        key="word_btn_undo_delete",
+                        type="secondary",
+                    ):
+                        _load_doc_into_word(
+                            str(deleted_backup["markdown"]),
+                            default_title=str(deleted_backup.get("title") or "Tài liệu VTUS AI"),
+                            open_pane=True,
+                        )
+                        st.session_state._last_deleted_word_doc = None
+                        st.rerun()
+
+                latest_assistant = next(
+                    (
+                        m for m in reversed(current_session["messages"])
+                        if m.get("role") == "assistant"
+                        and (m.get("content") or "").strip()
+                        and not _is_error_message(m.get("content") or "")
+                    ),
+                    None,
                 )
+                if latest_assistant is not None:
+                    st.button(
+                        "Lấy câu trả lời gần nhất",
+                        icon=":material/input:",
+                        key="pull_last_reply_word",
+                        type="primary",
+                        on_click=_load_doc_into_word,
+                        args=(latest_assistant["content"], "Tài liệu VTUS AI", True),
+                    )
 
             uploaded_docx = st.file_uploader(
                 "Hoặc tải lên file .docx để xem trước và chỉnh sửa trực tiếp",
@@ -1870,25 +1908,21 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
 
         font_cols = st.columns([0.65, 0.35], vertical_alignment="bottom", gap="small")
         font_names = list(WORD_FONT_OPTIONS.keys())
-        cur_font = str(st.session_state.get("word_font_family", "Times New Roman"))
-        if cur_font not in font_names:
-            cur_font = "Times New Roman"
+        if st.session_state.get("word_font_family") not in font_names:
+            st.session_state.word_font_family = "Times New Roman"
         with font_cols[0]:
             picked_font = st.selectbox(
                 "Font chữ (chuẩn .docx)",
                 options=font_names,
-                index=font_names.index(cur_font),
                 format_func=lambda f: WORD_FONT_OPTIONS[f]["label"],
                 key="word_font_family",
             )
-        cur_size = float(st.session_state.get("word_font_size", 13))
-        if cur_size not in WORD_FONT_SIZES:
-            cur_size = 13
+        if st.session_state.get("word_font_size") not in WORD_FONT_SIZES:
+            st.session_state.word_font_size = 13
         with font_cols[1]:
             picked_size = st.selectbox(
                 "Cỡ chữ (pt)",
                 options=WORD_FONT_SIZES,
-                index=WORD_FONT_SIZES.index(cur_size),
                 format_func=lambda s: f"{s:g} pt",
                 key="word_font_size",
             )
@@ -1901,6 +1935,7 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                 include_header_footer=bool(st.session_state.get("word_include_hf", True)),
                 font_family=picked_font,
                 font_size_pt=float(picked_size),
+                use_omml=bool(st.session_state.get("word_use_omml", True)),
             )
             st.download_button(
                 "Tải .docx",
@@ -1935,7 +1970,32 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
             )
             if picked_view:
                 st.session_state.word_view_mode = picked_view
-            st.checkbox("Header & số trang", key="word_include_hf")
+            with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+                st.checkbox("Header & trang", key="word_include_hf")
+                st.checkbox(
+                    "Công thức Word (OMML)",
+                    key="word_use_omml",
+                    help="Xuất công thức toán gốc sửa được trong Microsoft Word Equation Editor.",
+                )
+                with st.popover("Chèn ảnh", icon=":material/add_photo_alternate:"):
+                    word_img_up = st.file_uploader(
+                        "Chọn ảnh PNG/JPG/WEBP chèn vào tài liệu",
+                        type=["png", "jpg", "jpeg", "webp"],
+                        key="word_insert_img_up",
+                    )
+                    word_img_cap = st.text_input("Chú thích ảnh (tùy chọn)", key="word_insert_img_cap")
+                    if word_img_up is not None and st.button("Chèn vào cuối tài liệu", type="primary", key="word_insert_img_btn"):
+                        raw_img = bytes(word_img_up.getvalue() or b"")
+                        if raw_img:
+                            ext = Path(word_img_up.name).suffix.lower().lstrip(".")
+                            mime = "image/png" if ext == "png" else ("image/webp" if ext == "webp" else "image/jpeg")
+                            b64_img = base64.b64encode(raw_img).decode("ascii")
+                            alt_clean = (word_img_cap.strip() or Path(word_img_up.name).stem).replace("[", "").replace("]", "")
+                            img_md = f"\n\n![{alt_clean}](data:{mime};base64,{b64_img})\n"
+                            st.session_state.word_doc_markdown = doc_md + img_md
+                            st.session_state.word_editor_text = st.session_state.word_doc_markdown
+                            st.session_state.word_a4_rev = int(st.session_state.get("word_a4_rev", 0)) + 1
+                            st.rerun()
 
         stats = count_document_stats(doc_md)
         st.caption(

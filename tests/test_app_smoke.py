@@ -62,6 +62,7 @@ class TestAppSmoke(unittest.TestCase):
             style_preset="classic",
             font_family="Cambria",
             font_size_pt=14,
+            use_omml=False,
         )
         doc = Document(io.BytesIO(docx_bytes))
         self.assertEqual(doc.styles["Normal"].font.name, "Cambria")

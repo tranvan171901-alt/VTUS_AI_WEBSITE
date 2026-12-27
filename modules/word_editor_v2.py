@@ -4,7 +4,10 @@ from __future__ import annotations
 modules/word_editor_v2.py
 Trình xem trước & chỉnh sửa TRỰC TIẾP trên trang A4 (WYSIWYG contenteditable) dùng Streamlit CCv2.
 - Chỉnh sửa ngay trên mặt giấy A4 giống Microsoft Word, KHÔNG cần chuyển tab "Chỉnh sửa".
-- Thanh công cụ gọn: Đậm / Nghiêng / Gạch chân / H1 / H2 / Danh sách / Chèn kí hiệu toán học.
+- Thanh công cụ đầy đủ: Hoàn tác, Đậm/Nghiêng/Gạch chân, H1/H2/P, Danh sách,
+  Căn lề từng đoạn (Trái/Giữa/Phải/Đều), Chèn bảng 3x3 nhanh, Chèn/Dán ảnh trực tiếp (Ctrl+V),
+  Chèn nhanh kí hiệu toán học.
+- Tắt kiểm tra chính tả trình duyệt (spellcheck="false").
 - Tự đồng bộ ngược về Markdown trong session_state sau khi ngừng gõ hoặc khi nhấn Lưu.
 """
 
@@ -30,12 +33,18 @@ _EDITOR_CSS = """
   background: #f8fafc;
   border-bottom: 1px solid #cbd5e1;
 }
+.vw-sep {
+  width: 1px;
+  height: 18px;
+  background: #cbd5e1;
+  margin: 0 3px;
+}
 .vw-btn {
   border: 1px solid #cbd5e1;
   background: #ffffff;
   color: #0f172a;
   border-radius: 5px;
-  padding: 3px 8px;
+  padding: 3px 7px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -78,7 +87,7 @@ _EDITOR_CSS = """
 .vw-status {
   font-size: 11px;
   color: #475569;
-  padding: 0 6px;
+  padding: 0 4px;
 }
 .vw-desk {
   padding: 16px 12px 24px;
@@ -127,6 +136,14 @@ _EDITOR_CSS = """
   outline: 1px dashed rgba(37, 99, 235, 0.35);
   outline-offset: 6px;
 }
+.vw-body img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 10px auto;
+  border-radius: 4px;
+  border: 1px solid #e2e8f0;
+}
 .vw-body h1 {
   font-size: 1.55em;
   margin: 0 0 12px;
@@ -135,7 +152,7 @@ _EDITOR_CSS = """
 }
 .vw-body h2 { font-size: 1.26em; margin: 18px 0 8px; }
 .vw-body h3 { font-size: 1.1em; margin: 14px 0 6px; }
-.vw-body p { margin: 0 0 10px; text-align: justify; }
+.vw-body p { margin: 0 0 10px; }
 .vw-body ul, .vw-body ol { margin: 4px 0 12px; padding-left: 24px; }
 .vw-body blockquote {
   margin: 8px 0 12px;
@@ -151,11 +168,31 @@ _EDITOR_CSS = """
 _EDITOR_JS = """
 const SYMBOLS = ["±","×","÷","≈","≠","≤","≥","∞","√","∑","∫","∂","Δ","α","β","γ","λ","π","σ","Ω","→","⇒","⇔","°","²","³","₀","₁","₂"];
 
+function getAlign(el) {
+  const raw = (el.getAttribute && el.getAttribute("align")) || (el.style && el.style.textAlign) || "";
+  const a = String(raw).toLowerCase().trim();
+  if (a === "center" || a === "right" || a === "left" || a === "justify") return a;
+  return "";
+}
+
+function wrapAlign(text, align) {
+  if (!align || align === "left") return text;
+  return `<p align="${align}">${text}</p>`;
+}
+
 function htmlToMarkdown(root) {
   function inline(node) {
     if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || "";
     if (node.nodeType !== Node.ELEMENT_NODE) return "";
     const tag = node.tagName.toLowerCase();
+    if (tag === "img") {
+      const src = node.getAttribute("src") || "";
+      const alt = (node.getAttribute("alt") || "Ảnh").replace(/[\\[\\]]/g, "");
+      if (src.startsWith("data:image/") || src.startsWith("http://") || src.startsWith("https://")) {
+        return `![${alt}](${src})`;
+      }
+      return "";
+    }
     const inner = Array.from(node.childNodes).map(inline).join("");
     if (tag === "strong" || tag === "b") return inner ? `**${inner}**` : "";
     if (tag === "em" || tag === "i") return inner ? `*${inner}*` : "";
@@ -178,8 +215,12 @@ function htmlToMarkdown(root) {
     }
     if (el.nodeType !== Node.ELEMENT_NODE) return;
     const tag = el.tagName.toLowerCase();
-    if (tag === "h1") lines.push("# " + inline(el).trim());
-    else if (tag === "h2") lines.push("## " + inline(el).trim());
+    const align = getAlign(el);
+    if (tag === "img") {
+      const imgMd = inline(el).trim();
+      if (imgMd) lines.push(imgMd);
+    } else if (tag === "h1") lines.push(align && align !== "left" ? `<p align="${align}"># ${inline(el).trim()}</p>` : "# " + inline(el).trim());
+    else if (tag === "h2") lines.push(align && align !== "left" ? `<p align="${align}">## ${inline(el).trim()}</p>` : "## " + inline(el).trim());
     else if (tag === "h3") lines.push("### " + inline(el).trim());
     else if (tag === "h4") lines.push("#### " + inline(el).trim());
     else if (tag === "hr") lines.push("---");
@@ -201,10 +242,38 @@ function htmlToMarkdown(root) {
       });
     } else {
       const txt = inline(el).trim();
-      if (txt) lines.push(txt);
+      if (txt) {
+        if (txt.startsWith("![") && txt.endsWith(")")) lines.push(txt);
+        else lines.push(wrapAlign(txt, align));
+      }
     }
   });
   return lines.join("\\n\\n").trim();
+}
+
+function fileToScaledDataUrl(file, cb) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const maxW = 960;
+      let w = img.width;
+      let h = img.height;
+      if (w > maxW) {
+        h = Math.round(h * maxW / w);
+        w = maxW;
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, w, h);
+      const isPng = file.type === "image/png";
+      cb(canvas.toDataURL(isPng ? "image/png" : "image/jpeg", 0.85));
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
 }
 
 export default function(component) {
@@ -221,12 +290,22 @@ export default function(component) {
         <button class="vw-btn" data-cmd="bold" title="Đậm"><b>B</b></button>
         <button class="vw-btn" data-cmd="italic" title="Nghiêng"><i>I</i></button>
         <button class="vw-btn" data-cmd="underline" title="Gạch chân"><u>U</u></button>
+        <span class="vw-sep"></span>
         <button class="vw-btn" data-blk="h1" title="Tiêu đề 1">H1</button>
         <button class="vw-btn" data-blk="h2" title="Tiêu đề 2">H2</button>
         <button class="vw-btn" data-blk="p" title="Đoạn văn">P</button>
         <button class="vw-btn" data-cmd="insertUnorderedList" title="Danh sách chấm">•</button>
         <button class="vw-btn" data-cmd="insertOrderedList" title="Danh sách số">1.</button>
-        <span class="vw-status">Nhấn trực tiếp vào trang A4 để sửa</span>
+        <span class="vw-sep"></span>
+        <button class="vw-btn" data-cmd="justifyLeft" title="Căn trái">≡L</button>
+        <button class="vw-btn" data-cmd="justifyCenter" title="Căn giữa">≡C</button>
+        <button class="vw-btn" data-cmd="justifyRight" title="Căn phải">≡R</button>
+        <button class="vw-btn" data-cmd="justifyFull" title="Căn đều">≡J</button>
+        <span class="vw-sep"></span>
+        <button class="vw-btn" data-action="table" title="Chèn bảng 3x3">⊞ Bảng</button>
+        <button class="vw-btn" data-action="image" title="Chèn ảnh (hoặc Ctrl+V dán ảnh)">🖼 Ảnh</button>
+        <input type="file" accept="image/*" class="vw-img-input" style="display:none;" />
+        <span class="vw-status">Nhấn trực tiếp để sửa · Ctrl+V dán ảnh</span>
         <button class="vw-btn vw-btn-save" data-action="save">Lưu vào .docx</button>
       </div>
       <div class="vw-sym-row"></div>
@@ -258,6 +337,7 @@ export default function(component) {
 
     const body = wrap.querySelector(".vw-body");
     const statusEl = wrap.querySelector(".vw-status");
+    const imgInput = wrap.querySelector(".vw-img-input");
     let timer = null;
 
     const pushSync = () => {
@@ -266,11 +346,18 @@ export default function(component) {
       setTriggerValue("doc_md", md);
     };
 
+    const scheduleSync = () => {
+      statusEl.textContent = "Đang sửa...";
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(pushSync, 1000);
+    };
+
     wrap.querySelectorAll("[data-cmd]").forEach((btn) => {
       btn.addEventListener("mousedown", (e) => {
         e.preventDefault();
         body.focus();
         document.execCommand(btn.getAttribute("data-cmd"), false, null);
+        scheduleSync();
       });
     });
     wrap.querySelectorAll("[data-blk]").forEach((btn) => {
@@ -278,17 +365,51 @@ export default function(component) {
         e.preventDefault();
         body.focus();
         document.execCommand("formatBlock", false, btn.getAttribute("data-blk"));
+        scheduleSync();
       });
+    });
+    wrap.querySelector('[data-action="table"]').addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      body.focus();
+      const tblHtml = "<table><thead><tr><th>Cột 1</th><th>Cột 2</th><th>Cột 3</th></tr></thead><tbody><tr><td>Nội dung</td><td>Nội dung</td><td>Nội dung</td></tr><tr><td>Nội dung</td><td>Nội dung</td><td>Nội dung</td></tr></tbody></table><p></p>";
+      document.execCommand("insertHTML", false, tblHtml);
+      scheduleSync();
+    });
+    wrap.querySelector('[data-action="image"]').addEventListener("click", () => {
+      imgInput.click();
+    });
+    imgInput.addEventListener("change", () => {
+      const file = imgInput.files && imgInput.files[0];
+      if (!file) return;
+      fileToScaledDataUrl(file, (dataUrl) => {
+        body.focus();
+        const safeAlt = (file.name || "Ảnh").replace(/[<>"]/g, "");
+        document.execCommand("insertHTML", false, `<p><img src="${dataUrl}" alt="${safeAlt}" /></p><p></p>`);
+        pushSync();
+      });
+      imgInput.value = "";
+    });
+    body.addEventListener("paste", (e) => {
+      const items = (e.clipboardData && e.clipboardData.items) || [];
+      for (const item of items) {
+        if (item.type && item.type.startsWith("image/")) {
+          e.preventDefault();
+          const f = item.getAsFile();
+          if (f) {
+            fileToScaledDataUrl(f, (dataUrl) => {
+              document.execCommand("insertHTML", false, `<p><img src="${dataUrl}" alt="Ảnh dán" /></p><p></p>`);
+              pushSync();
+            });
+          }
+          return;
+        }
+      }
     });
     wrap.querySelector('[data-action="save"]').addEventListener("click", () => {
       if (timer) window.clearTimeout(timer);
       pushSync();
     });
-    body.addEventListener("input", () => {
-      statusEl.textContent = "Đang sửa...";
-      if (timer) window.clearTimeout(timer);
-      timer = window.setTimeout(pushSync, 1100);
-    });
+    body.addEventListener("input", scheduleSync);
   }
 
   const page = wrap.querySelector(".vw-page");

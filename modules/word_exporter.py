@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import html
 import io
 import math
@@ -13,6 +14,8 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Pt, RGBColor
+
+from modules import word_omml
 
 _WORD_INTENT_RE = re.compile(
     r"(?:tạo|xuất|làm|viết|soạn|chuyển|lưu|gửi|đưa|mở|xem|sửa|chỉnh|cập\s*nhật).{0,32}"
@@ -199,12 +202,13 @@ def normalize_math_unicode(text: str) -> str:
     return "".join(out)
 
 
-def sanitize_text_for_docx(text: str) -> str:
+def sanitize_text_for_docx(text: str, *, preserve_math: bool = False) -> str:
     """
     Dọn sạch chuỗi trước khi ghi vào file .docx / A4 preview:
     - Loại ký tự điều khiển không hợp lệ với XML.
-    - Chuyển HTML <br>, <sub>, <sup> ngoài code block; giữ nguyên <u>...</u> để gạch chân thật trong Word.
-    - Chuyển toàn bộ LaTeX (kể cả LaTeX lỗi/double-escape) sang Unicode sạch.
+    - Chuyển HTML <br>, <sub>, <sup> ngoài code block; giữ <u>...</u> và <p align="...">...</p>.
+    - Nếu preserve_math=False: chuyển toàn bộ LaTeX sang Unicode sạch.
+    - Nếu preserve_math=True: giữ biểu thức toán hợp lệ để xuất OMML native (<m:oMath>) cho Microsoft Word.
     """
     if not text:
         return ""
@@ -219,12 +223,65 @@ def sanitize_text_for_docx(text: str) -> str:
         seg = re.sub(r"(?i)<br\s*/?>", "\n", seg)
         seg = re.sub(r"(?i)<sub>\s*([0-9+\-=()aeoxhklmnpst]+)\s*</sub>", lambda m: m.group(1).translate(_SUB_MAP), seg)
         seg = re.sub(r"(?i)<sup>\s*([0-9+\-=()ni]+)\s*</sup>", lambda m: m.group(1).translate(_SUP_MAP), seg)
-        # Chuẩn hóa tag <b>/<strong>/<i>/<em> nếu lọt vào từ contenteditable
         seg = re.sub(r"(?i)</?(?:strong|b)>", "**", seg)
         seg = re.sub(r"(?i)</?(?:em|i)>", "*", seg)
-        seg = re.sub(r"(?i)<(?!/?u\b)[^>]{1,40}>", "", seg)
+        # Giữ lại <u>...</u> và <p align="left|center|right|justify">...</p>
+        seg = re.sub(
+            r'(?i)<(?!/?(?:u|p\s+align="(?:left|center|right|justify)"|/p)(?=[\s>/]))[^>]{1,40}>',
+            "",
+            seg,
+        )
+        if preserve_math:
+            # Vẫn sửa double-escape lỗi và khử $$ lẻ loi trước khi parser OMML đọc
+            seg = re.sub(r"\\\\(?=[A-Za-z])", r"\\", seg)
+            if seg.count("$$") % 2 == 1:
+                seg = seg.replace("$$", "")
         out.append(seg)
-    return normalize_math_unicode("".join(out))
+    joined = "".join(out)
+    return joined if preserve_math else normalize_math_unicode(joined)
+
+
+_ALIGN_WRAP_RE = re.compile(
+    r'^\s*<p\s+align="(left|center|right|justify)"\s*>([\s\S]*?)</p>\s*$',
+    re.IGNORECASE,
+)
+_MD_IMAGE_RE = re.compile(r"^!\[([^\]]*)\]\(([^)\s]+)\)\s*$")
+_ALIGN_TO_DOCX = {
+    "left": WD_ALIGN_PARAGRAPH.LEFT,
+    "center": WD_ALIGN_PARAGRAPH.CENTER,
+    "right": WD_ALIGN_PARAGRAPH.RIGHT,
+    "justify": WD_ALIGN_PARAGRAPH.JUSTIFY,
+}
+
+
+def _parse_aligned_line(line: str) -> tuple[str | None, str]:
+    m = _ALIGN_WRAP_RE.match(line or "")
+    if m:
+        return m.group(1).lower(), m.group(2).strip()
+    return None, (line or "").strip()
+
+
+def _decode_embedded_image(src: str, image_store: dict[str, bytes] | None = None) -> bytes | None:
+    """Giải mã an toàn ảnh base64 data URI hoặc ảnh từ image_store để nhúng vào Word (.docx)."""
+    s = (src or "").strip()
+    if image_store and s in image_store:
+        return image_store[s]
+    if s.startswith("data:image/"):
+        m = re.match(r"^data:image/(?:png|jpe?g|webp|gif);base64,(.+)$", s, re.IGNORECASE | re.DOTALL)
+        if m:
+            try:
+                return base64.b64decode(m.group(1).strip())
+            except Exception:
+                return None
+    return None
+
+
+def _is_safe_img_src(src: str) -> bool:
+    s = (src or "").strip()
+    return bool(
+        re.match(r"^data:image/(?:png|jpe?g|webp|gif);base64,", s, re.IGNORECASE)
+        or s.startswith(("https://", "http://"))
+    )
 
 
 def _apply_run_font(run: Any, font_name: str) -> None:
@@ -309,7 +366,10 @@ def _strip_markdown_inline(text: str) -> str:
 
 
 def extract_word_title_and_body(
-    markdown_text: str, default_title: str = "Tài liệu VTUS AI"
+    markdown_text: str,
+    default_title: str = "Tài liệu VTUS AI",
+    *,
+    preserve_math: bool = False,
 ) -> tuple[str, str]:
     """Tách tiêu đề chính và chuẩn hóa nội dung Markdown cho tài liệu Word."""
     raw = (markdown_text or "").strip()
@@ -319,7 +379,7 @@ def extract_word_title_and_body(
         raw = normalize_markdown_output(raw)
     except Exception:
         pass
-    raw = sanitize_text_for_docx(raw)
+    raw = sanitize_text_for_docx(raw, preserve_math=preserve_math)
     tag_match = re.search(r"<vtus_word(?:\s+title=\"([^\"]*)\")?\s*>([\s\S]*?)</vtus_word>", raw, re.IGNORECASE)
     tagged_title = ""
     if tag_match:
@@ -428,8 +488,24 @@ _INLINE_TOKEN_RE = re.compile(
 )
 
 
-def _add_formatted_runs(p: Any, text: str, font_name: str = "Times New Roman", base_size_pt: float = 13) -> None:
-    """Chuyển các định dạng inline (***bold italic***, **bold**, *italic*, `code`, [text](url)) sang run."""
+def _add_formatted_runs(
+    p: Any,
+    text: str,
+    font_name: str = "Times New Roman",
+    base_size_pt: float = 13,
+    *,
+    use_omml: bool = False,
+) -> None:
+    """Chuyển các định dạng inline (***bold italic***, **bold**, *italic*, <u>, `code`, link, math OMML) sang run."""
+    if use_omml:
+        segments = word_omml.split_text_and_math(text or "")
+        for kind, val in segments:
+            if kind == "math":
+                p._p.append(word_omml.build_omath_element(val))
+            elif val:
+                _add_formatted_runs(p, val, font_name, base_size_pt, use_omml=False)
+        return
+
     pos = 0
     for m in _INLINE_TOKEN_RE.finditer(text or ""):
         if m.start() > pos:
@@ -521,8 +597,14 @@ def markdown_to_docx_bytes(
     include_header_footer: bool = True,
     font_family: str | None = None,
     font_size_pt: float | None = None,
+    use_omml: bool = True,
+    image_store: dict[str, bytes] | None = None,
 ) -> bytes:
-    """Chuyển văn bản Markdown sang file Word (.docx) chuẩn A4, hỗ trợ font/cỡ chữ tùy chọn & kí hiệu toán Unicode."""
+    """
+    Chuyển văn bản Markdown sang file Word (.docx) chuẩn A4.
+    Hỗ trợ: font/cỡ chữ tùy chọn, bảng biểu, ảnh nhúng trực tiếp, căn lề từng đoạn,
+    gạch chân thật, và công thức toán OMML native sửa được trong Word Equation Editor.
+    """
     preset, font_name, _, size_pt = _resolve_typography(
         style_preset, font_family=font_family, font_size_pt=font_size_pt
     )
@@ -530,7 +612,9 @@ def markdown_to_docx_bytes(
     accent_rgb = _hex_to_rgb(preset["accent_hex"])
     heading_rgb = _hex_to_rgb(preset["heading_hex"])
 
-    title, clean_md = extract_word_title_and_body(markdown_text, default_title=default_title)
+    title, clean_md = extract_word_title_and_body(
+        markdown_text, default_title=default_title, preserve_math=use_omml
+    )
     doc = Document()
 
     # Cài khổ giấy A4 & lề tiêu chuẩn
@@ -599,6 +683,52 @@ def markdown_to_docx_bytes(
             i += 1
             continue
 
+        # Căn lề riêng cho đoạn nếu có wrapper <p align="...">...</p>
+        para_align_name, stripped = _parse_aligned_line(stripped)
+        if not stripped:
+            i += 1
+            continue
+
+        # Hình ảnh nhúng ![alt](data:image/...;base64,...) hoặc từ image_store
+        img_m = _MD_IMAGE_RE.match(stripped)
+        if img_m:
+            alt_txt, img_src = img_m.group(1).strip(), img_m.group(2).strip()
+            img_bytes = _decode_embedded_image(img_src, image_store=image_store)
+            if img_bytes:
+                p_img = doc.add_paragraph()
+                p_img.alignment = _ALIGN_TO_DOCX.get(para_align_name or "center", WD_ALIGN_PARAGRAPH.CENTER)
+                p_img.paragraph_format.space_before = Pt(6)
+                p_img.paragraph_format.space_after = Pt(2)
+                try:
+                    p_img.add_run().add_picture(io.BytesIO(img_bytes), width=Cm(14.5))
+                except Exception:
+                    p_img.add_run(f"[Hình ảnh: {alt_txt or 'ảnh'}]")
+                if alt_txt and alt_txt.lower() not in ("ảnh", "ảnh dán", "image"):
+                    p_cap = doc.add_paragraph()
+                    p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p_cap.paragraph_format.space_after = Pt(6)
+                    r_cap = p_cap.add_run(alt_txt)
+                    r_cap.italic = True
+                    _apply_run_font(r_cap, font_name)
+                    r_cap.font.size = Pt(max(9.5, size_pt - 2))
+                    r_cap.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+                i += 1
+                continue
+
+        # Công thức toán dạng khối ($$...$$ hoặc \[...\]) -> OMML <m:oMathPara> căn giữa
+        if use_omml and (
+            (stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 4)
+            or (stripped.startswith(r"\[") and stripped.endswith(r"\]") and len(stripped) > 4)
+        ):
+            expr = stripped[2:-2].strip()
+            p_eq = doc.add_paragraph()
+            p_eq.alignment = _ALIGN_TO_DOCX.get(para_align_name or "center", WD_ALIGN_PARAGRAPH.CENTER)
+            p_eq.paragraph_format.space_before = Pt(4)
+            p_eq.paragraph_format.space_after = Pt(6)
+            p_eq._p.append(word_omml.build_omath_para_element(expr))
+            i += 1
+            continue
+
         # Code block ```...```
         if stripped.startswith("```"):
             code_lines: list[str] = []
@@ -647,7 +777,7 @@ def markdown_to_docx_bytes(
                         p_cell.paragraph_format.space_after = Pt(2)
                         p_cell.paragraph_format.space_before = Pt(2)
                         txt = row_vals[c_idx] if c_idx < len(row_vals) else ""
-                        _add_formatted_runs(p_cell, txt, font_name, size_pt - 1)
+                        _add_formatted_runs(p_cell, txt, font_name, size_pt - 1, use_omml=use_omml)
                 spacer = doc.add_paragraph()
                 spacer.paragraph_format.space_after = Pt(2)
             continue
@@ -663,13 +793,21 @@ def markdown_to_docx_bytes(
 
         # Headings
         if stripped.startswith("#### "):
-            doc.add_heading(_strip_markdown_inline(stripped[5:]), level=4)
+            h_el = doc.add_heading(_strip_markdown_inline(stripped[5:]), level=4)
+            if para_align_name in _ALIGN_TO_DOCX:
+                h_el.alignment = _ALIGN_TO_DOCX[para_align_name]
         elif stripped.startswith("### "):
-            doc.add_heading(_strip_markdown_inline(stripped[4:]), level=3)
+            h_el = doc.add_heading(_strip_markdown_inline(stripped[4:]), level=3)
+            if para_align_name in _ALIGN_TO_DOCX:
+                h_el.alignment = _ALIGN_TO_DOCX[para_align_name]
         elif stripped.startswith("## "):
-            doc.add_heading(_strip_markdown_inline(stripped[3:]), level=2)
+            h_el = doc.add_heading(_strip_markdown_inline(stripped[3:]), level=2)
+            if para_align_name in _ALIGN_TO_DOCX:
+                h_el.alignment = _ALIGN_TO_DOCX[para_align_name]
         elif stripped.startswith("# "):
-            doc.add_heading(_strip_markdown_inline(stripped[2:]), level=1)
+            h_el = doc.add_heading(_strip_markdown_inline(stripped[2:]), level=1)
+            if para_align_name in _ALIGN_TO_DOCX:
+                h_el.alignment = _ALIGN_TO_DOCX[para_align_name]
         elif stripped.startswith("> "):
             quote_lines = [stripped[2:].strip()]
             while i + 1 < n and lines[i + 1].strip().startswith("> "):
@@ -680,24 +818,30 @@ def markdown_to_docx_bytes(
             p.paragraph_format.space_before = Pt(4)
             p.paragraph_format.space_after = Pt(6)
             _set_paragraph_left_border(p, color_hex=preset["accent_hex"], fill_hex="F8FAFC")
-            _add_formatted_runs(p, " ".join(quote_lines), font_name, size_pt)
+            _add_formatted_runs(p, " ".join(quote_lines), font_name, size_pt, use_omml=use_omml)
         elif re.match(r"^[-*•]\s+", stripped):
             indent_spaces = len(raw_line) - len(raw_line.lstrip(" "))
             item_text = re.sub(r"^[-*•]\s+", "", stripped)
             p = doc.add_paragraph(style="List Bullet")
             if indent_spaces >= 2:
                 p.paragraph_format.left_indent = Cm(1.2)
-            _add_formatted_runs(p, item_text, font_name, size_pt)
+            if para_align_name in _ALIGN_TO_DOCX:
+                p.alignment = _ALIGN_TO_DOCX[para_align_name]
+            _add_formatted_runs(p, item_text, font_name, size_pt, use_omml=use_omml)
         elif re.match(r"^\d+\.\s+", stripped):
             indent_spaces = len(raw_line) - len(raw_line.lstrip(" "))
             item_text = re.sub(r"^\d+\.\s+", "", stripped)
             p = doc.add_paragraph(style="List Number")
             if indent_spaces >= 2:
                 p.paragraph_format.left_indent = Cm(1.2)
-            _add_formatted_runs(p, item_text, font_name, size_pt)
+            if para_align_name in _ALIGN_TO_DOCX:
+                p.alignment = _ALIGN_TO_DOCX[para_align_name]
+            _add_formatted_runs(p, item_text, font_name, size_pt, use_omml=use_omml)
         else:
             p = doc.add_paragraph()
-            _add_formatted_runs(p, stripped, font_name, size_pt)
+            if para_align_name in _ALIGN_TO_DOCX:
+                p.alignment = _ALIGN_TO_DOCX[para_align_name]
+            _add_formatted_runs(p, stripped, font_name, size_pt, use_omml=use_omml)
 
         i += 1
 
@@ -776,6 +920,22 @@ def markdown_to_preview_html(
             i += 1
             continue
 
+        pv_align, stripped = _parse_aligned_line(stripped)
+        align_attr = f' style="text-align:{pv_align};"' if pv_align else ""
+
+        img_m = _MD_IMAGE_RE.match(stripped)
+        if img_m:
+            _close_lists()
+            alt_txt, img_src = img_m.group(1).strip(), img_m.group(2).strip()
+            if _is_safe_img_src(img_src):
+                safe_alt = html.escape(alt_txt or "Hình ảnh")
+                body_parts.append(
+                    f'<p{align_attr}><img src="{img_src}" alt="{safe_alt}" '
+                    f'style="max-width:100%;height:auto;display:block;margin:8px auto;" /></p>'
+                )
+            i += 1
+            continue
+
         if stripped.startswith("```"):
             _close_lists()
             code_lines: list[str] = []
@@ -814,23 +974,23 @@ def markdown_to_preview_html(
 
         if stripped.startswith("#### "):
             _close_lists()
-            body_parts.append(f"<h4>{_inline_md_to_html(stripped[5:])}</h4>")
+            body_parts.append(f"<h4{align_attr}>{_inline_md_to_html(stripped[5:])}</h4>")
         elif stripped.startswith("### "):
             _close_lists()
-            body_parts.append(f"<h3>{_inline_md_to_html(stripped[4:])}</h3>")
+            body_parts.append(f"<h3{align_attr}>{_inline_md_to_html(stripped[4:])}</h3>")
         elif stripped.startswith("## "):
             _close_lists()
-            body_parts.append(f"<h2>{_inline_md_to_html(stripped[3:])}</h2>")
+            body_parts.append(f"<h2{align_attr}>{_inline_md_to_html(stripped[3:])}</h2>")
         elif stripped.startswith("# "):
             _close_lists()
-            body_parts.append(f"<h1>{_inline_md_to_html(stripped[2:])}</h1>")
+            body_parts.append(f"<h1{align_attr}>{_inline_md_to_html(stripped[2:])}</h1>")
         elif stripped.startswith("> "):
             _close_lists()
             q_lines = [stripped[2:].strip()]
             while i + 1 < n and lines[i + 1].strip().startswith("> "):
                 i += 1
                 q_lines.append(lines[i].strip()[2:].strip())
-            body_parts.append(f"<blockquote>{_inline_md_to_html(' '.join(q_lines))}</blockquote>")
+            body_parts.append(f"<blockquote{align_attr}>{_inline_md_to_html(' '.join(q_lines))}</blockquote>")
         elif re.match(r"^[-*•]\s+", stripped):
             if in_ol:
                 body_parts.append("</ol>")
@@ -839,7 +999,7 @@ def markdown_to_preview_html(
                 body_parts.append("<ul>")
                 in_ul = True
             item_txt = re.sub(r"^[-*•]\s+", "", stripped)
-            body_parts.append(f"<li>{_inline_md_to_html(item_txt)}</li>")
+            body_parts.append(f"<li{align_attr}>{_inline_md_to_html(item_txt)}</li>")
         elif re.match(r"^\d+\.\s+", stripped):
             if in_ul:
                 body_parts.append("</ul>")
@@ -848,10 +1008,10 @@ def markdown_to_preview_html(
                 body_parts.append("<ol>")
                 in_ol = True
             item_txt = re.sub(r"^\d+\.\s+", "", stripped)
-            body_parts.append(f"<li>{_inline_md_to_html(item_txt)}</li>")
+            body_parts.append(f"<li{align_attr}>{_inline_md_to_html(item_txt)}</li>")
         else:
             _close_lists()
-            body_parts.append(f"<p>{_inline_md_to_html(stripped)}</p>")
+            body_parts.append(f"<p{align_attr}>{_inline_md_to_html(stripped)}</p>")
 
         i += 1
 
