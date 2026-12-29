@@ -211,7 +211,7 @@ AUTO_MODEL_ID = "auto:smart"
 MODEL_OPTIONS: Dict[str, str] = {
     "Auto (Thông minh)": AUTO_MODEL_ID,
     "Groq 20B (Nhanh)": f"groq:{GROQ_MODEL_2}",
-    "NV Nemotron 30B (Nhanh)": f"nvidia:{NVIDIA_MODEL_1}",
+    "NV Nemotron Bolt 8B": f"nvidia:{NVIDIA_MODEL_1}",
     "Gemini 2.5 Flash (Search & Ảnh)": f"gemini:{GEMINI_MODEL_1}",
     "Groq 120B (Suy luận mạnh)": f"groq:{GROQ_MODEL_1}",
     "NV Llama 3.3 70B": f"nvidia:{NVIDIA_MODEL_2}",
