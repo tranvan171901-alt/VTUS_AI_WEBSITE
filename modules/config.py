@@ -193,7 +193,7 @@ GROQ_MODEL_2 = _get_secret("GROQ_MODEL_2", "openai/gpt-oss-20b")
 GROQ_FAST_MODEL = GROQ_MODEL_2
 GROQ_PRO_MODEL = GROQ_MODEL_1
 
-NVIDIA_MODEL_1 = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3-nano-30b-a3b")
+NVIDIA_MODEL_1 = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3.5-bolt-e4b")
 NVIDIA_MODEL_2 = _get_secret("NVIDIA_MODEL_2", "meta/llama-3.3-70b-instruct")
 NVIDIA_MODEL_3 = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-r1-distill-qwen-32b")
 NVIDIA_FAST_MODEL = NVIDIA_MODEL_1
