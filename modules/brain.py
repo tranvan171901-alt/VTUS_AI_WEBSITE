@@ -356,11 +356,19 @@ def build_system_instruction(
 
 
 _WEB_RE = re.compile(
-    r"hôm nay|hiện (?:nay|tại|giờ)|mới nhất|gần đây|tin tức|tỷ giá|tỉ giá|giá bao nhiêu"
-    r"|giá vàng|giá xăng|giá bitcoin|giá cổ phiếu|thời tiết|tuần này|tháng này"
-    r"|cập nhật|thông tư|nghị định|phiên bản mới|ra mắt|bảng xếp hạng|lịch thi đấu"
+    r"hôm nay|hôm qua|tối qua|đêm qua|rạng sáng|sáng nay|chiều nay|tối nay"
+    r"|hiện (?:nay|tại|giờ)|mới nhất|gần đây|tin tức|tin nóng|thời sự|biến động|diễn biến"
+    r"|vừa xảy ra|mới xảy ra|chuyện gì|chiến sự|xung đột|bầu cử|chính sách|bão|lũ|động đất"
+    r"|tỷ giá|tỉ giá|giá bao nhiêu|giá vàng|sjc|pnj|doji|giá xăng|giá điện|giá dầu|lãi suất"
+    r"|giá bitcoin|bitcoin|\bbtc\b|\beth\b|crypto|giá cổ phiếu|chứng khoán|vn-?index|thời tiết"
+    r"|tuần này|tuần qua|tháng này|cập nhật|thông tư|nghị định|phiên bản mới|ra mắt"
+    r"|bảng xếp hạng|\bbxh\b|lịch thi đấu|kết quả(?:\s+bóng\s+đá|\s+trận|\s+xổ\s+số)?|tỷ số|tỉ số"
+    r"|bóng đá|vòng đấu|ghi bàn|chuyển nhượng|trực tiếp|highlight"
+    r"|ngoại hạng anh|premier league|champions league|\bc1\b|europa league|la liga|serie a|bundesliga|ligue 1"
+    r"|v-?league|aff cup|asean cup|sea games|world cup|euro\s*20\d{2}|đội tuyển việt nam|\bđt\s*việt\s*nam\b|\bu23\b"
+    r"|arsenal|liverpool|man\s*city|man\s*utd|manchester|\bchelsea\b|tottenham|real\s*madrid|barcelona|\bbarca\b|bayern|\bpsg\b|juventus|inter\s*milan|ac\s*milan"
     r"|\b(?:ai|llm|chatbot|mô hình|model)\b.{0,30}\b(?:mạnh nhất|tốt nhất|hàng đầu|đứng đầu|xếp hạng|top|leaderboard|benchmark)\b"
-    r"|latest|today|news|current price|release notes|https?://",
+    r"|latest|today|yesterday|breaking|news|current price|release notes|score|fixture|standings|https?://",
     re.IGNORECASE,
 )
 

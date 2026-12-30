@@ -194,6 +194,12 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
 
 
+_LEGACY_DEPRECATED_MODELS: set[str] = {
+    "nvidia:nvidia/nemotron-3-nano-30b-a3b",
+    "nvidia:meta/llama-3.3-70b-instruct",
+}
+
+
 def _load_registry_unlocked() -> List[ModelSpec]:
     defaults = {s.id: s for s in _default_model_specs()}
     raw = _read_json(REGISTRY_FILE, None)
@@ -204,15 +210,22 @@ def _load_registry_unlocked() -> List[ModelSpec]:
 
     specs: List[ModelSpec] = []
     seen: set[str] = set()
+    dirty = False
     for item in raw:
         if not isinstance(item, dict):
+            dirty = True
             continue
         prov = str(item.get("provider") or "").strip().lower()
         mod = str(item.get("model") or "").strip()
         if prov not in VALID_PROVIDERS or not mod:
+            dirty = True
             continue
         mid = str(item.get("id") or f"{prov}:{mod}").strip()
+        if mid in _LEGACY_DEPRECATED_MODELS and mid not in defaults:
+            dirty = True
+            continue
         if mid in seen:
+            dirty = True
             continue
         seen.add(mid)
         caps = item.get("capabilities")
@@ -239,6 +252,9 @@ def _load_registry_unlocked() -> List[ModelSpec]:
     for mid, spec in defaults.items():
         if mid not in seen:
             specs.append(spec)
+            dirty = True
+    if dirty:
+        _save_registry_unlocked(specs)
     return specs
 
 
@@ -532,9 +548,14 @@ _PRODUCT_RE = re.compile(
     re.IGNORECASE,
 )
 _WEB_RE = re.compile(
-    r"hôm nay|hiện (?:nay|tại|giờ)|mới nhất|gần đây|tin tức|tỷ giá|tỉ giá|giá vàng|giá xăng|bitcoin|cổ phiếu"
-    r"|thời tiết|cập nhật|thông tư|nghị định|luật|phiên bản mới|ra mắt|\b20\d{2}\b"
-    r"|latest|today|news|price|current|release|https?://|tra cứu|tìm kiếm",
+    r"hôm nay|hôm qua|tối qua|đêm qua|rạng sáng|hiện (?:nay|tại|giờ)|mới nhất|gần đây|tin tức|tin nóng"
+    r"|thời sự|biến động|diễn biến|vừa xảy ra|mới xảy ra|chuyện gì|chiến sự|xung đột|bầu cử"
+    r"|bão|lũ lụt|động đất|thiên tai|tỷ giá|tỉ giá|giá vàng|sjc|pnj|doji|giá xăng|lãi suất|ngân hàng"
+    r"|bitcoin|btc|eth|crypto|cổ phiếu|chứng khoán|vn-?index|thời tiết|cập nhật|thông tư|nghị định|luật"
+    r"|phiên bản mới|ra mắt|\b20\d{2}\b|bóng đá|lịch thi đấu|kết quả|tỷ số|tỉ số|bảng xếp hạng|\bbxh\b"
+    r"|chuyển nhượng|trực tiếp|ngoại hạng anh|premier league|champions league|\bc1\b|la liga|serie a"
+    r"|bundesliga|ligue 1|v-?league|aff cup|asean cup|sea games|đội tuyển việt nam|\bđt\s*việt\s*nam\b"
+    r"|latest|today|yesterday|breaking|news|price|current|release|score|fixture|standings|https?://|tra cứu|tìm kiếm",
     re.IGNORECASE,
 )
 _ACTION_RE = re.compile(

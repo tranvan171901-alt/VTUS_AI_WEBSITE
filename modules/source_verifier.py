@@ -79,10 +79,23 @@ _CREDIBLE_NEWS_DOMAINS = (
     "dantri.com.vn",
     "vietnamnet.vn",
     "laodong.vn",
+    "nhandan.vn",
+    "qdnd.vn",
     "vtv.vn",
     "vov.vn",
     "cafef.vn",
     "vneconomy.vn",
+    "vietstock.vn",
+    "tinnhanhchungkhoan.vn",
+    "baodautu.vn",
+    "bongdaplus.vn",
+    "thethao247.vn",
+    "espn.com",
+    "skysports.com",
+    "goal.com",
+    "cnbc.com",
+    "investing.com",
+    "coindesk.com",
 )
 
 # Bậc 4: Nghiên cứu khoa học & học thuật

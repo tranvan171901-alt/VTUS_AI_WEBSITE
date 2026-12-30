@@ -62,7 +62,10 @@ _URL_RE = re.compile(r"https?://[^\s<>\]\)\"']+", re.IGNORECASE)
 _VN_TRUSTED_DOMAINS: list[str] = [
     "vnexpress.net", "tuoitre.vn", "thanhnien.vn", "dantri.com.vn",
     "vietnamnet.vn", "laodong.vn", "nld.com.vn", "baochinhphu.vn",
-    "vtv.vn", "vov.vn", "cafef.vn", "vneconomy.vn",
+    "nhandan.vn", "qdnd.vn", "vtv.vn", "vov.vn", "24h.com.vn",
+    "cafef.vn", "vneconomy.vn", "vietstock.vn", "tinnhanhchungkhoan.vn",
+    "nguoiquansat.vn", "baodautu.vn",
+    "bongdaplus.vn", "thethao247.vn", "bongda24h.vn", "webthethao.vn", "vff.org.vn",
     "petrolimex.com.vn", "pvoil.com.vn", "sjc.com.vn",
     "thuvienphapluat.vn", "vi.wikipedia.org",
 ]
@@ -73,14 +76,34 @@ _EXCLUDED_SOCIAL_DOMAINS: list[str] = [
 ]
 
 _CREDIBLE_DOMAIN_HINTS = (
-    ".gov.vn", ".edu.vn", "baochinhphu.vn", "thuvienphapluat.vn",
-    "vnexpress.net", "tuoitre.vn", "thanhnien.vn", "vietnamnet.vn",
-    "cafef.vn", "vneconomy.vn", "wikipedia.org", "github.com",
+    ".gov.vn", ".edu.vn", "baochinhphu.vn", "thuvienphapluat.vn", "nhandan.vn", "qdnd.vn",
+    "vnexpress.net", "tuoitre.vn", "thanhnien.vn", "dantri.com.vn", "vietnamnet.vn", "vtv.vn", "vov.vn",
+    "cafef.vn", "vneconomy.vn", "vietstock.vn", "tinnhanhchungkhoan.vn", "baodautu.vn",
+    "bongdaplus.vn", "thethao247.vn", "bongda24h.vn", "webthethao.vn", "vff.org.vn",
+    "espn.com", "skysports.com", "goal.com", "flashscore.com", "sofascore.com", "livescore.com", "transfermarkt.com",
+    "bloomberg.com", "cnbc.com", "investing.com", "coindesk.com", "apnews.com",
+    "wikipedia.org", "github.com",
     "docs.python.org", "docs.streamlit.io", "arxiv.org",
     "reuters.com", "bbc.com",
     "lmarena.ai", "lmsys.org", "artificialanalysis.ai",
     "openai.com", "anthropic.com", "deepmind.google", "ai.google.dev",
     "x.ai", "groq.com", "huggingface.co", "deepseek.com", "developers.cloudflare.com",
+)
+
+_SPORTS_QUERY_RE = re.compile(
+    r"\b(?:bóng đá|lịch thi đấu|kết quả|tỷ số|tỉ số|bảng xếp hạng|bxh|ghi bàn|vòng đấu|trực tiếp|highlight"
+    r"|chuyển nhượng|ngoại hạng anh|premier league|champions league|c1|europa league|la liga|serie a"
+    r"|bundesliga|ligue 1|v-?league|aff cup|asean cup|sea games|world cup|euro|u23|đội tuyển việt nam"
+    r"|arsenal|liverpool|man city|man utd|manchester|chelsea|tottenham|real madrid|barcelona|barca|bayern|psg"
+    r"|inter milan|ac milan|juventus|messi|ronaldo|mbappe|haaland|football|soccer|score|fixture|standings)\b",
+    re.IGNORECASE,
+)
+
+_NEWS_VOLATILITY_RE = re.compile(
+    r"\b(?:thời sự|tin tức|tin nóng|biến động|diễn biến|vừa xảy ra|mới xảy ra|chuyện gì|chiến sự|xung đột"
+    r"|bầu cử|chính sách|bão|lũ|động đất|thiên tai|chứng khoán|cổ phiếu|vn-?index|crypto|bitcoin|btc|eth"
+    r"|giá vàng|sjc|pnj|doji|giá xăng|giá dầu|tỷ giá|tỉ giá|lãi suất|ngân hàng|lạm phát|fed)\b",
+    re.IGNORECASE,
 )
 
 _GLOBAL_TECH_QUERY_RE = re.compile(
@@ -96,13 +119,17 @@ _GLOBAL_TECH_QUERY_RE = re.compile(
 
 _TIME_INTENT_PATTERNS: dict[str, list[str]] = {
     "day": [
-        r"\bhôm nay\b", r"\bhôm qua\b", r"\bngày mai\b", r"\btối nay\b",
-        r"\bsáng nay\b", r"\bchiều nay\b", r"\btoday\b", r"\byesterday\b",
-        r"\btonight\b",
+        r"\bhôm nay\b", r"\bhôm qua\b", r"\btối qua\b", r"\bđêm qua\b", r"\brạng sáng\b",
+        r"\bsáng qua\b", r"\bngày mai\b", r"\btối nay\b", r"\bsáng nay\b", r"\bchiều nay\b",
+        r"\bđêm nay\b", r"\bvừa xong\b", r"\bvừa xảy ra\b", r"\bmới xảy ra\b", r"\btrực tiếp\b",
+        r"\btỷ số\b", r"\btỉ số\b", r"\bbây giờ\b",
+        r"\btoday\b", r"\byesterday\b", r"\btonight\b", r"\blive score\b", r"\bbreaking\b",
     ],
     "week": [
-        r"\btuần này\b", r"\btuần trước\b", r"\btuần qua\b",
-        r"\b7 ngày qua\b", r"\bthis week\b", r"\blast week\b",
+        r"\btuần này\b", r"\btuần trước\b", r"\btuần qua\b", r"\bvòng đấu\b",
+        r"\b7 ngày qua\b", r"\bbiến động\b", r"\bdiễn biến\b", r"\bthời sự\b",
+        r"\bchuyển nhượng\b", r"\bbảng xếp hạng\b", r"\bbxh\b",
+        r"\bthis week\b", r"\blast week\b",
     ],
     "month": [
         r"\btháng này\b", r"\btháng trước\b", r"\btháng qua\b",
@@ -436,16 +463,22 @@ def _refine_query(query: str) -> str:
     if re.search(r"\bsite\s*:\s*[\w.\-]+", q, re.IGNORECASE):
         return q
     lower = q.lower()
+    if _SPORTS_QUERY_RE.search(q) or re.search(r"\b(?:mu|m\.u|mc|barca|đt\s*vn|đtqg)\b", lower):
+        if re.search(r"\b(?:bóng đá|lịch thi đấu|kết quả|tỷ số|tỉ số|trận|bxh|vòng)\b", lower):
+            q = re.sub(r"\b(?:mu|m\.u\.?)\b", "Manchester United", q, flags=re.IGNORECASE)
+            q = re.sub(r"\bmc\b", "Manchester City", q, flags=re.IGNORECASE)
+            q = re.sub(r"\bbarca\b", "Barcelona", q, flags=re.IGNORECASE)
+            q = re.sub(r"\b(?:đt\s*vn|đtqg)\b", "đội tuyển Việt Nam", q, flags=re.IGNORECASE)
     if ("tỷ lệ sinh" in lower or "ti le sinh" in lower or "mức sinh" in lower) and "dân số" not in lower:
         q = f"{q} dân số Việt Nam"
     has_vn_hint = any(
         k in lower for k in (
             "việt nam", "viet nam", "vietnam", "tp.hcm", "hà nội",
-            "sjc", "pvoil", "petrolimex",
+            "sjc", "pvoil", "petrolimex", "vn-index", "v-league",
         )
     )
     if is_vietnamese_query(q) and not has_vn_hint and len(q) <= 100:
-        if any(k in lower for k in ("giá ", "tỷ giá", "thông tư", "nghị định", "luật", "thời tiết", "tin tức")):
+        if any(k in lower for k in ("giá vàng", "giá xăng", "giá điện", "tỷ giá", "thông tư", "nghị định", "luật", "thời tiết", "tin tức", "thời sự")):
             q = f"{q} Việt Nam"
     return q
 
@@ -491,7 +524,7 @@ def _tavily_search(
         resp.raise_for_status()
         return resp.json() or {}
 
-    is_news_intent = bool(time_range) or any(
+    is_news_intent = bool(time_range) or bool(_NEWS_VOLATILITY_RE.search(query)) or bool(_SPORTS_QUERY_RE.search(query)) or any(
         k in query.lower() for k in ("tin tức", "news", "trận đấu", "kết quả", "lịch thi đấu")
     )
 
@@ -694,7 +727,7 @@ def _ddgs_search(
     if time_range:
         tl = {"day": "d", "week": "w", "month": "m", "year": "y"}.get(time_range)
 
-    is_news_intent = bool(time_range) or any(
+    is_news_intent = bool(time_range) or bool(_NEWS_VOLATILITY_RE.search(query)) or bool(_SPORTS_QUERY_RE.search(query)) or any(
         k in query.lower()
         for k in ("tin tức", "news", "trận đấu", "kết quả", "lịch thi đấu", "thời sự")
     )
@@ -757,7 +790,9 @@ def _score_result(
         except Exception:
             age = None
         if age is not None:
-            if age <= timedelta(days=1):
+            if age <= timedelta(hours=6):
+                score += 4.6
+            elif age <= timedelta(days=1):
                 score += 3.5
             elif age <= timedelta(days=7):
                 score += 2.5
@@ -845,15 +880,18 @@ def _search_single_query(
             )
             collected.extend(langsearch_items)
 
-    # 2) Nếu chưa đủ hoặc đang ở chế độ nghiên cứu sâu / có ý định thời gian -> gọi song song nguồn miễn phí bổ sung
-    if deep_mode or len(collected) < 2 or time_range:
+    # 2) Nếu chưa đủ hoặc đang ở chế độ nghiên cứu sâu / có ý định thời gian / thời sự / bóng đá / biến động
+    #    -> gọi song song Google News RSS + DDGS news để không bỏ lỡ tỷ số, tin nóng hay biến động mới nhất.
+    is_live_topic = bool(time_range) or bool(_SPORTS_QUERY_RE.search(refined)) or bool(_NEWS_VOLATILITY_RE.search(refined))
+    if deep_mode or len(collected) < 3 or is_live_topic:
         wiki_lang = "vi" if is_vietnamese_query(refined) else "en"
         with ThreadPoolExecutor(max_workers=3) as pool:
             futs = [
                 pool.submit(_ddgs_search, refined, max_results, time_range),
-                pool.submit(_google_news_rss, refined, min(max_results, 3), time_range),
-                pool.submit(_wikipedia_search, refined, 2, wiki_lang),
+                pool.submit(_google_news_rss, refined, min(max_results + 1, 5), time_range),
             ]
+            if not _SPORTS_QUERY_RE.search(refined) and not is_live_topic:
+                futs.append(pool.submit(_wikipedia_search, refined, 2, wiki_lang))
             for fut in as_completed(futs):
                 try:
                     collected.extend(fut.result() or [])

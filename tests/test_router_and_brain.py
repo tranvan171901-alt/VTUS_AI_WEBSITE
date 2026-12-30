@@ -180,6 +180,44 @@ class TestRouterAndBrainEngine(unittest.TestCase):
             )
         self.assertEqual(rec_calls, ["groq:openai/gpt-oss-120b"])
 
+    def test_legacy_nvidia_models_purged_and_live_search_upgraded(self) -> None:
+        import json
+        from modules import web_search
+
+        # Ghi sẵn registry cũ có chứa 2 model NVIDIA đã thay thế -> load phải tự động xóa sạch
+        stale = [
+            {"id": "nvidia:nvidia/nemotron-3-nano-30b-a3b", "provider": "nvidia", "model": "nvidia/nemotron-3-nano-30b-a3b", "label": "Old 1"},
+            {"id": "nvidia:meta/llama-3.3-70b-instruct", "provider": "nvidia", "model": "meta/llama-3.3-70b-instruct", "label": "Old 2"},
+        ]
+        model_router.REGISTRY_FILE.write_text(json.dumps(stale), encoding="utf-8")
+        loaded_ids = [m["id"] for m in model_router.list_models()]
+        self.assertNotIn("nvidia:nvidia/nemotron-3-nano-30b-a3b", loaded_ids)
+        self.assertNotIn("nvidia:meta/llama-3.3-70b-instruct", loaded_ids)
+        self.assertIn("nvidia:nvidia/nemotron-3.5-bolt-e4b", loaded_ids)
+        self.assertIn("nvidia:nvidia/llama-3.1-nemotron-70b-instruct", loaded_ids)
+
+        # Kiểm tra kích hoạt tìm kiếm thời sự, biến động, bóng đá
+        for q in (
+            "tỷ số MU tối qua",
+            "lịch thi đấu bóng đá hôm nay",
+            "bảng xếp hạng Ngoại hạng Anh",
+            "biến động giá vàng SJC hôm nay",
+            "tin nóng thời sự vừa xảy ra",
+            "diễn biến chiến sự mới nhất",
+        ):
+            will, _ = reasoning.decide_search(q, search_mode="auto")
+            self.assertTrue(will, f"Should trigger web search: {q}")
+
+        # Không tìm kiếm khi chỉ chào hỏi
+        will_hi, _ = reasoning.decide_search("Xin chào bạn nhé", search_mode="auto")
+        self.assertFalse(will_hi)
+
+        # Kiểm tra time range & mở rộng tên CLB bóng đá
+        self.assertEqual(web_search.detect_time_range("tỷ số bóng đá tối qua"), "day")
+        self.assertEqual(web_search.detect_time_range("biến động VN-Index tuần qua"), "week")
+        self.assertIn("Manchester United", web_search._refine_query("lịch thi đấu MU hôm nay"))
+        self.assertIn("đội tuyển Việt Nam", web_search._refine_query("kết quả trận ĐT VN"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -47,8 +47,11 @@ SEARCH_MODES: Dict[str, str] = {
 }
 
 _EXTENDED_WEB_RE = re.compile(
-    r"chứng khoán|cổ phiếu|vn-?index|crypto|bitcoin|eth\b|giá vàng|bảng giá|tỷ giá"
-    r"|thời tiết|tin tức|release|changelog|benchmark|leaderboard"
+    r"chứng khoán|cổ phiếu|vn-?index|crypto|bitcoin|\bbtc\b|\beth\b|giá vàng|sjc|pnj|doji|bảng giá|tỷ giá|tỉ giá|lãi suất"
+    r"|thời tiết|tin tức|tin nóng|thời sự|biến động|diễn biến|vừa xảy ra|mới xảy ra|chiến sự|xung đột|bão|lũ|động đất"
+    r"|bóng đá|lịch thi đấu|kết quả|tỷ số|tỉ số|bảng xếp hạng|\bbxh\b|chuyển nhượng|trực tiếp|vòng đấu|ghi bàn"
+    r"|ngoại hạng anh|premier league|champions league|\bc1\b|la liga|serie a|bundesliga|ligue 1|v-?league|aff cup|asean cup|sea games|world cup|đội tuyển việt nam|\bu23\b"
+    r"|release|changelog|benchmark|leaderboard|score|fixture|standings"
     r"|tra cứu|tìm kiếm trên mạng|search web|trên internet"
     r"|\b(?:ai|llm|chatbot|mô hình|model)\b.{0,30}\b(?:mạnh nhất|tốt nhất|mới nhất|hàng đầu|đứng đầu|xếp hạng|top|leaderboard|benchmark)\b"
     r"|phiên bản\s+mới\s+nhất",
@@ -85,7 +88,9 @@ _REPORT_REQUEST_RE = re.compile(
 )
 
 _FRESH_DATA_CUE_RE = re.compile(
-    r"\b(?:mới nhất|hiện nay|hôm nay|tuần này|tháng này|năm\s+202[4-9]|tin tức|cập nhật|thị trường|số liệu\s+mới|tìm\s+web|tra\s+cứu)\b",
+    r"\b(?:mới nhất|hiện nay|hôm nay|hôm qua|tối qua|đêm qua|rạng sáng|tuần này|tháng này|năm\s+202[4-9]"
+    r"|tin tức|tin nóng|thời sự|biến động|diễn biến|cập nhật|thị trường|số liệu\s+mới|tìm\s+web|tra\s+cứu"
+    r"|lịch thi đấu|kết quả|tỷ số|tỉ số|bảng xếp hạng|bxh|chuyển nhượng)\b",
     re.IGNORECASE,
 )
 
@@ -178,8 +183,17 @@ def rewrite_search_queries(
     if urls and not re.sub(r"https?://\S+", "", q).strip():
         return [q]
 
-    cur_year = datetime.now().year
+    cur_clk = system_clock.get_system_time_snapshot()
+    cur_year = int(cur_clk.get("year") or datetime.now().year)
+    today_dmy = str(cur_clk.get("date_vi") or datetime.now().strftime("%d/%m/%Y"))
     is_global_tech = bool(_GLOBAL_TECH_QUERY_RE.search(q))
+    is_live_event = bool(
+        re.search(
+            r"\b(?:bóng đá|lịch thi đấu|kết quả|tỷ số|tỉ số|bxh|bảng xếp hạng|chuyển nhượng|thời sự|tin nóng|biến động|diễn biến|hôm nay|tối qua|đêm qua|rạng sáng)\b",
+            q,
+            re.IGNORECASE,
+        )
+    )
     is_fresh_ai_ranking = is_global_tech and bool(
         _FRESH_DATA_CUE_RE.search(q)
         or re.search(r"\b(?:mạnh nhất|tốt nhất|hàng đầu|đứng đầu|xếp hạng|top|leaderboard|benchmark)\b", q, re.IGNORECASE)
@@ -194,6 +208,8 @@ def rewrite_search_queries(
         or " vs " in q.lower()
     )
     if not need_llm_rewrite:
+        if is_live_event and not re.search(r"\b20\d{2}\b|\b\d{1,2}/\d{1,2}\b", q):
+            return [f"{q} {today_dmy}" if re.search(r"\b(?:hôm nay|tối nay|sáng nay|chiều nay|đêm nay)\b", q, re.IGNORECASE) else f"{q} {cur_year}"]
         return [q]
 
     hist_snippets: List[str] = []
