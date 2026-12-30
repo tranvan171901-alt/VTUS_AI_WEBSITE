@@ -184,17 +184,25 @@ class TestRouterAndBrainEngine(unittest.TestCase):
         import json
         from modules import web_search
 
-        # Ghi sẵn registry cũ có chứa 2 model NVIDIA đã thay thế -> load phải tự động xóa sạch
+        # Ghi sẵn registry cũ có chứa 2 model NVIDIA đã thay thế + model cũ không custom + nhãn cũ -> phải tự động xóa & đồng bộ nhãn
         stale = [
-            {"id": "nvidia:nvidia/nemotron-3-nano-30b-a3b", "provider": "nvidia", "model": "nvidia/nemotron-3-nano-30b-a3b", "label": "Old 1"},
-            {"id": "nvidia:meta/llama-3.3-70b-instruct", "provider": "nvidia", "model": "meta/llama-3.3-70b-instruct", "label": "Old 2"},
+            {"id": "nvidia:nvidia/nemotron-3-nano-30b-a3b", "provider": "nvidia", "model": "nvidia/nemotron-3-nano-30b-a3b", "label": "Old 1", "is_custom": False},
+            {"id": "nvidia:meta/llama-3.3-70b-instruct", "provider": "nvidia", "model": "meta/llama-3.3-70b-instruct", "label": "Old 2", "is_custom": False},
+            {"id": "nvidia:nvidia/nemotron-3.5-lightning-30b-a3b", "provider": "nvidia", "model": "nvidia/nemotron-3.5-lightning-30b-a3b", "label": "Old 3", "is_custom": True},
+            {"id": "nvidia:nvidia/some-other-old-builtin", "provider": "nvidia", "model": "nvidia/some-other-old-builtin", "label": "Old 4", "is_custom": False},
+            {"id": "nvidia:nvidia/nemotron-3.5-bolt-e4b", "provider": "nvidia", "model": "nvidia/nemotron-3.5-bolt-e4b", "label": "NV Nemotron Bolt 8B", "is_custom": False},
         ]
         model_router.REGISTRY_FILE.write_text(json.dumps(stale), encoding="utf-8")
-        loaded_ids = [m["id"] for m in model_router.list_models()]
+        loaded = model_router.list_models()
+        loaded_ids = [m["id"] for m in loaded]
         self.assertNotIn("nvidia:nvidia/nemotron-3-nano-30b-a3b", loaded_ids)
         self.assertNotIn("nvidia:meta/llama-3.3-70b-instruct", loaded_ids)
+        self.assertNotIn("nvidia:nvidia/nemotron-3.5-lightning-30b-a3b", loaded_ids)
+        self.assertNotIn("nvidia:nvidia/some-other-old-builtin", loaded_ids)
         self.assertIn("nvidia:nvidia/nemotron-3.5-bolt-e4b", loaded_ids)
         self.assertIn("nvidia:nvidia/llama-3.1-nemotron-70b-instruct", loaded_ids)
+        bolt_entry = next(m for m in loaded if m["id"] == "nvidia:nvidia/nemotron-3.5-bolt-e4b")
+        self.assertEqual(bolt_entry["label"], "NV Nemotron 3.5 Bolt E4B (Nhanh)")
 
         # Kiểm tra kích hoạt tìm kiếm thời sự, biến động, bóng đá
         for q in (

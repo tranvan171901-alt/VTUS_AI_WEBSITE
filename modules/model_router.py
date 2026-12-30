@@ -70,6 +70,9 @@ class TaskClassification:
 
 
 def _default_model_specs() -> List[ModelSpec]:
+    nv1 = config._get_secret("NVIDIA_MODEL_1", config.NVIDIA_MODEL_1)
+    nv2 = config._get_secret("NVIDIA_MODEL_2", config.NVIDIA_MODEL_2)
+    nv3 = config._get_secret("NVIDIA_MODEL_3", config.NVIDIA_MODEL_3)
     return [
         ModelSpec(
             id=f"groq:{config.GROQ_MODEL_2}",
@@ -85,9 +88,9 @@ def _default_model_specs() -> List[ModelSpec]:
             notes="Siêu nhanh cho hội thoại và tác vụ nhẹ.",
         ),
         ModelSpec(
-            id=f"nvidia:{config.NVIDIA_MODEL_1}",
+            id=f"nvidia:{nv1}",
             provider="nvidia",
-            model=config.NVIDIA_MODEL_1,
+            model=nv1,
             label="NV Nemotron 3.5 Bolt E4B (Nhanh)",
             tier="fast",
             capabilities=["chat", "coding", "reasoning"],
@@ -124,9 +127,9 @@ def _default_model_specs() -> List[ModelSpec]:
             notes="Tốc độ cao và lập luận sâu cho lập trình/tài liệu phức tạp.",
         ),
         ModelSpec(
-            id=f"nvidia:{config.NVIDIA_MODEL_2}",
+            id=f"nvidia:{nv2}",
             provider="nvidia",
-            model=config.NVIDIA_MODEL_2,
+            model=nv2,
             label="NV Llama 3.1 Nemotron 70B",
             tier="balanced",
             capabilities=["chat", "reasoning", "coding"],
@@ -137,9 +140,9 @@ def _default_model_specs() -> List[ModelSpec]:
             notes="Cân bằng tốt cho tổng hợp, viết báo cáo và lập trình.",
         ),
         ModelSpec(
-            id=f"nvidia:{config.NVIDIA_MODEL_3}",
+            id=f"nvidia:{nv3}",
             provider="nvidia",
-            model=config.NVIDIA_MODEL_3,
+            model=nv3,
             label="NV DeepSeek Distill 32B",
             tier="reasoning",
             capabilities=["chat", "reasoning", "coding"],
@@ -196,7 +199,10 @@ def _read_json(path: Path, default: Any) -> Any:
 
 _LEGACY_DEPRECATED_MODELS: set[str] = {
     "nvidia:nvidia/nemotron-3-nano-30b-a3b",
+    "nvidia:nvidia/nemotron-3.5-lightning-30b-a3b",
     "nvidia:meta/llama-3.3-70b-instruct",
+    "nvidia:google/gemma-4-31b-it",
+    "nvidia:deepseek-ai/deepseek-v4.1-flash",
 }
 
 
@@ -221,7 +227,9 @@ def _load_registry_unlocked() -> List[ModelSpec]:
             dirty = True
             continue
         mid = str(item.get("id") or f"{prov}:{mod}").strip()
-        if mid in _LEGACY_DEPRECATED_MODELS and mid not in defaults:
+        is_custom = bool(item.get("is_custom", False))
+        # Xóa sạch MỌI model mặc định cũ không còn trong cấu hình hiện tại (không chỉ 1-2 ID cứng)
+        if (mid in _LEGACY_DEPRECATED_MODELS or not is_custom) and mid not in defaults:
             dirty = True
             continue
         if mid in seen:
@@ -231,12 +239,17 @@ def _load_registry_unlocked() -> List[ModelSpec]:
         caps = item.get("capabilities")
         if not isinstance(caps, list) or not caps:
             caps = ["chat"]
+        label = str(item.get("label") or f"{prov.capitalize()} {mod}").strip()
+        # Đồng bộ lại nhãn hiển thị cho model mặc định (vd: bỏ nhãn cũ "NV Nemotron Bolt 8B" / "NV Nemotron 30B")
+        if not is_custom and mid in defaults and label != defaults[mid].label:
+            label = defaults[mid].label
+            dirty = True
         specs.append(
             ModelSpec(
                 id=mid,
                 provider=prov,
                 model=mod,
-                label=str(item.get("label") or f"{prov.capitalize()} {mod}").strip(),
+                label=label,
                 enabled=bool(item.get("enabled", True)),
                 tier=str(item.get("tier") or "balanced").strip().lower(),
                 capabilities=[str(c).strip() for c in caps if str(c).strip()],
@@ -244,7 +257,7 @@ def _load_registry_unlocked() -> List[ModelSpec]:
                 quality_score=max(1, min(10, int(item.get("quality_score", 7)))),
                 cost_tier=str(item.get("cost_tier") or "free").strip().lower(),
                 context_window=max(2048, int(item.get("context_window", 32768))),
-                is_custom=bool(item.get("is_custom", False)),
+                is_custom=is_custom,
                 notes=str(item.get("notes") or "").strip(),
             )
         )
