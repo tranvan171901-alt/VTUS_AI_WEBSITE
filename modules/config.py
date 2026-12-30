@@ -194,7 +194,7 @@ GROQ_FAST_MODEL = GROQ_MODEL_2
 GROQ_PRO_MODEL = GROQ_MODEL_1
 
 NVIDIA_MODEL_1 = _get_secret("NVIDIA_MODEL_1", "nvidia/nemotron-3.5-bolt-e4b")
-NVIDIA_MODEL_2 = _get_secret("NVIDIA_MODEL_2", "meta/llama-3.3-70b-instruct")
+NVIDIA_MODEL_2 = _get_secret("NVIDIA_MODEL_2", "nvidia/llama-3.1-nemotron-70b-instruct")
 NVIDIA_MODEL_3 = _get_secret("NVIDIA_MODEL_3", "deepseek-ai/deepseek-r1-distill-qwen-32b")
 NVIDIA_FAST_MODEL = NVIDIA_MODEL_1
 NVIDIA_LLAMA_MODEL = NVIDIA_MODEL_2
@@ -211,10 +211,10 @@ AUTO_MODEL_ID = "auto:smart"
 MODEL_OPTIONS: Dict[str, str] = {
     "Auto (Thông minh)": AUTO_MODEL_ID,
     "Groq 20B (Nhanh)": f"groq:{GROQ_MODEL_2}",
-    "NV Nemotron Bolt 8B": f"nvidia:{NVIDIA_MODEL_1}",
+    "NV Nemotron 3.5 Bolt E4B (Nhanh)": f"nvidia:{NVIDIA_MODEL_1}",
     "Gemini 2.5 Flash (Search & Ảnh)": f"gemini:{GEMINI_MODEL_1}",
     "Groq 120B (Suy luận mạnh)": f"groq:{GROQ_MODEL_1}",
-    "NV Llama 3.3 70B": f"nvidia:{NVIDIA_MODEL_2}",
+    "NV Llama 3.1 Nemotron 70B": f"nvidia:{NVIDIA_MODEL_2}",
     "NV DeepSeek Distill 32B": f"nvidia:{NVIDIA_MODEL_3}",
     "OR Auto Free": f"openrouter:{OPENROUTER_FREE_AUTO}",
     "OR Gemma 27B Free": f"openrouter:{OPENROUTER_GEMMA_FREE}",
