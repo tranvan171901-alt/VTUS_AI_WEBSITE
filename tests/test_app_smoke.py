@@ -124,6 +124,30 @@ class TestAppSmoke(unittest.TestCase):
         self.assertIn("ddgs", req_src)
         self.assertNotIn("duckduckgo-search", req_src)
 
+    def test_txt_title_cleanup_and_export_bytes(self) -> None:
+        from modules import doc_generator, shared_store
+
+        self.assertEqual(shared_store.clean_session_title(".txt"), "Cuộc trò chuyện mới")
+        self.assertEqual(shared_store.clean_session_title(".txt Báo cáo tuần"), "Báo cáo tuần")
+        self.assertEqual(shared_store.clean_session_title(".txt: Ghi chú học tập"), "Ghi chú học tập")
+        self.assertEqual(shared_store.clean_session_title("ke_hoach.txt"), "ke_hoach")
+        self.assertEqual(shared_store.clean_session_title("Viết file .txt kế hoạch"), "Viết file kế hoạch")
+
+        raw_md = "# Kế hoạch tuần\n\n**Mục tiêu:** Hoàn thành bài.\n\n- Đọc [tài liệu](https://example.com)\n- `chay_test.py`"
+        txt_bytes = doc_generator.create_txt_bytes(raw_md, title="")
+        txt = txt_bytes.decode("utf-8")
+        self.assertIn("Kế hoạch tuần", txt)
+        self.assertIn("Mục tiêu: Hoàn thành bài.", txt)
+        self.assertIn("tài liệu (https://example.com)", txt)
+        self.assertNotIn("**", txt)
+        self.assertNotIn("# ", txt)
+        self.assertNotIn("`", txt)
+
+        app_src = (Path(__file__).resolve().parent.parent / "app.py").read_text(encoding="utf-8")
+        self.assertIn("shared_store.clean_session_title", app_src)
+        self.assertIn("wants_txt_export", app_src)
+        self.assertIn('label="Tải .txt"', app_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -434,6 +434,29 @@ def render_dynamic_wallpaper_html(
     [data-testid="stSidebarUserContent"] {{
         overflow: visible !important;
         padding-bottom: 3rem !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+    }}
+    [data-testid="stSidebarUserContent"] > *,
+    [data-testid="stSidebarUserContent"] .stButton,
+    [data-testid="stSidebarUserContent"] .stButton > button,
+    [data-testid="stSidebarUserContent"] .stSelectbox,
+    [data-testid="stSidebarUserContent"] .stExpander {{
+        max-width: 100% !important;
+        min-width: 0 !important;
+        box-sizing: border-box !important;
+    }}
+    [data-testid="stSidebarUserContent"] [data-baseweb="button-group"],
+    [data-testid="stSidebarUserContent"] [role="radiogroup"] {{
+        flex-wrap: wrap !important;
+        max-width: 100% !important;
+    }}
+    [data-testid="stSidebarUserContent"] .stButton > button {{
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }}
+    [data-testid="stMain"] .stColumn {{
+        min-width: 0 !important;
     }}
     [data-testid="stBottom"] {{
         position: relative;

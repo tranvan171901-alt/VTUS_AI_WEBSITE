@@ -226,6 +226,73 @@ class TestRouterAndBrainEngine(unittest.TestCase):
         self.assertIn("Manchester United", web_search._refine_query("lịch thi đấu MU hôm nay"))
         self.assertIn("đội tuyển Việt Nam", web_search._refine_query("kết quả trận ĐT VN"))
 
+    def test_multi_key_extra_model_discovery_and_422_retry(self) -> None:
+        import os
+        from modules import config
+
+        env_patch = {
+            "GROQ_API_KEY": "gsk_primary_test",
+            "GROQ_API_KEY_2": "gsk_secondary_test",
+            "GROQ_API_KEYS": "gsk_secondary_test, gsk_third_test",
+            "GROQ_MODEL_3": "llama-3.3-70b-versatile",
+            "OPENROUTER_MODEL_EXTRA": "qwen/qwen3-235b-a22b:free",
+            "NVIDIA_MODEL_4": "nvapi-should-ignore-secret",
+            "NVIDIA_MODEL_5": "nvidia/nemotron-3-nano-30b-a3b",
+        }
+        with patch.dict(os.environ, env_patch, clear=False):
+            gkeys = config.get_provider_keys("groq")
+            self.assertEqual(gkeys, ["gsk_primary_test", "gsk_secondary_test", "gsk_third_test"])
+            secrets = config.all_configured_secrets()
+            self.assertIn("gsk_third_test", secrets)
+
+            extras = config.discover_extra_models_from_secrets()
+            extra_pairs = {(e["provider"], e["model"]) for e in extras}
+            self.assertIn(("groq", "llama-3.3-70b-versatile"), extra_pairs)
+            self.assertIn(("openrouter", "qwen/qwen3-235b-a22b:free"), extra_pairs)
+            self.assertNotIn(("nvidia", "nvapi-should-ignore-secret"), extra_pairs)
+            self.assertNotIn(("nvidia", "nvidia/nemotron-3-nano-30b-a3b"), extra_pairs)
+
+            specs = model_router._default_model_specs()
+            ids = {s.id for s in specs}
+            self.assertIn("groq:openai/gpt-oss-120b", ids)
+            self.assertIn("gemini:gemini-2.5-flash", ids)
+            self.assertIn("groq:llama-3.3-70b-versatile", ids)
+            self.assertIn("openrouter:qwen/qwen3-235b-a22b:free", ids)
+
+        # Kiểm tra HTTP 422 tự retry bỏ stream_options
+        seen_payloads: list[dict] = []
+
+        class FakeResp:
+            def __init__(self, status_code: int, lines: list[str]) -> None:
+                self.status_code = status_code
+                self._lines = lines
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b""
+
+            def iter_lines(self):
+                return iter(self._lines)
+
+        def fake_post(url, headers=None, payload=None, stream=True):
+            seen_payloads.append(dict(payload or {}))
+            if payload and "stream_options" in payload:
+                return FakeResp(422, [])
+            return FakeResp(200, ['data: {"choices":[{"delta":{"content":"OK"}}]}', "data: [DONE]"])
+
+        cli = brain.NvidiaClient(model="nvidia/nemotron-3.5-bolt-e4b", api_key="nvapi-test")
+        with patch.object(brain, "_post_json", side_effect=fake_post):
+            events = list(cli.stream_events([{"role": "user", "content": "hi"}]))
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertIn("stream_options", seen_payloads[0])
+        self.assertNotIn("stream_options", seen_payloads[1])
+        self.assertIn(("text", "OK"), events)
+
 
 if __name__ == "__main__":
     unittest.main()

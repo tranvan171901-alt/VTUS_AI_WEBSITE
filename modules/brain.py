@@ -646,7 +646,7 @@ class _OpenAICompatClient(BaseModelClient):
             )
             splitter = _ThinkTagSplitter()
             with _post_json(self.ENDPOINT, headers=self._headers(), payload=payload, stream=True) as resp:
-                if resp.status_code == 400 and idx + 1 < len(attempts):
+                if resp.status_code in (400, 422) and idx + 1 < len(attempts):
                     if hasattr(resp, "read"):
                         resp.read()
                     continue
@@ -678,7 +678,8 @@ class GroqClient(_OpenAICompatClient):
     ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 
     def _api_key(self) -> str:
-        return _get_secret("GROQ_API_KEY", GROQ_API_KEY)
+        keys = config.get_provider_keys("groq")
+        return keys[0] if keys else _get_secret("GROQ_API_KEY", GROQ_API_KEY)
 
     def _extra_payload(self, include_reasoning: bool = True) -> Dict[str, Any]:
         if not include_reasoning:
@@ -696,7 +697,8 @@ class NvidiaClient(_OpenAICompatClient):
     ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
 
     def _api_key(self) -> str:
-        return _get_secret("NVIDIA_API_KEY", NVIDIA_API_KEY)
+        keys = config.get_provider_keys("nvidia")
+        return keys[0] if keys else _get_secret("NVIDIA_API_KEY", NVIDIA_API_KEY)
 
 
 class OpenRouterClient(_OpenAICompatClient):
@@ -704,7 +706,8 @@ class OpenRouterClient(_OpenAICompatClient):
     ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 
     def _api_key(self) -> str:
-        return _get_secret("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
+        keys = config.get_provider_keys("openrouter")
+        return keys[0] if keys else _get_secret("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
 
     def _headers(self) -> Dict[str, str]:
         headers = super()._headers()
@@ -907,10 +910,10 @@ _PROVIDERS: Dict[str, Tuple[type, str]] = {
 }
 
 _KEYS = {
-    "gemini": lambda: bool(_get_gemini_keys() or GEMINI_API_KEYS),
-    "groq": lambda: bool(_get_secret("GROQ_API_KEY", GROQ_API_KEY)),
-    "nvidia": lambda: bool(_get_secret("NVIDIA_API_KEY", NVIDIA_API_KEY)),
-    "openrouter": lambda: bool(_get_secret("OPENROUTER_API_KEY", OPENROUTER_API_KEY)),
+    "gemini": lambda: bool(config.get_provider_keys("gemini")),
+    "groq": lambda: bool(config.get_provider_keys("groq")),
+    "nvidia": lambda: bool(config.get_provider_keys("nvidia")),
+    "openrouter": lambda: bool(config.get_provider_keys("openrouter")),
 }
 
 
@@ -1067,17 +1070,31 @@ def get_provider_status() -> List[Dict[str, Any]]:
         cd_snapshot = dict(_COOLDOWN)
     now = time.monotonic()
     items: List[Dict[str, Any]] = []
-    gemini_keys = _get_gemini_keys() or ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
-    gemini_desc = (
-        f"{GEMINI_MODEL_1} ({len(gemini_keys)} key — chỉ tăng quota nếu khác project)"
-        if len(gemini_keys) > 1
-        else GEMINI_MODEL_1
-    )
+    active_models = model_router.list_models(enabled_only=True)
+    by_provider: Dict[str, List[str]] = {"groq": [], "nvidia": [], "gemini": [], "openrouter": []}
+    for m in active_models:
+        p = str(m.get("provider") or "").lower()
+        if p in by_provider:
+            by_provider[p].append(str(m.get("model") or ""))
+
+    def _prov_desc(prov: str, fallback: str) -> str:
+        mods = by_provider.get(prov) or [fallback]
+        key_count = len(config.get_provider_keys(prov))
+        joined = " / ".join(mods)
+        if key_count > 1:
+            suffix = (
+                f" ({key_count} key — chỉ tăng quota nếu khác project)"
+                if prov == "gemini"
+                else f" ({key_count} key)"
+            )
+            return joined + suffix
+        return joined
+
     specs = [
-        ("Groq", f"groq:{GROQ_MODEL_2}", "groq", f"{GROQ_MODEL_2} / {GROQ_MODEL_1}"),
-        ("NVIDIA NIM", f"nvidia:{NVIDIA_MODEL_1}", "nvidia", f"{NVIDIA_MODEL_1} / {NVIDIA_MODEL_2}"),
-        ("Gemini", f"gemini:{GEMINI_MODEL_1}", "gemini", gemini_desc),
-        ("OpenRouter", f"openrouter:{OPENROUTER_FREE_AUTO}", "openrouter", OPENROUTER_FREE_AUTO),
+        ("Groq", f"groq:{GROQ_MODEL_2}", "groq", _prov_desc("groq", f"{GROQ_MODEL_2} / {GROQ_MODEL_1}")),
+        ("NVIDIA NIM", f"nvidia:{NVIDIA_MODEL_1}", "nvidia", _prov_desc("nvidia", f"{NVIDIA_MODEL_1} / {NVIDIA_MODEL_2}")),
+        ("Gemini", f"gemini:{GEMINI_MODEL_1}", "gemini", _prov_desc("gemini", GEMINI_MODEL_1)),
+        ("OpenRouter", f"openrouter:{OPENROUTER_FREE_AUTO}", "openrouter", _prov_desc("openrouter", OPENROUTER_FREE_AUTO)),
     ]
     for label, target, prov, models_desc in specs:
         has_k = bool(_KEYS[prov]())
@@ -1290,9 +1307,8 @@ def stream_reply_events(
         )
 
         cls, default_m = _PROVIDERS[provider]
-        raw_keys: List[str | None] = (
-            list(_get_gemini_keys() or [GEMINI_API_KEY]) if provider == "gemini" else [None]
-        )
+        prov_keys = config.get_provider_keys(provider)
+        raw_keys: List[str | None] = list(prov_keys) if prov_keys else [None]
         now_ts = time.monotonic()
         with _STATE_LOCK:
             keys = (

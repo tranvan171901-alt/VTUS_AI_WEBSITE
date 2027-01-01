@@ -17,7 +17,13 @@ from typing import Any
 import streamlit as st
 
 _EDITOR_CSS = """
+.vw-wrap, .vw-wrap * {
+  box-sizing: border-box;
+}
 .vw-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid #cbd5e1;
   border-radius: 8px;
   overflow: hidden;
@@ -25,21 +31,28 @@ _EDITOR_CSS = """
   font-family: 'Inter', 'Segoe UI', sans-serif;
 }
 .vw-toolbar {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  padding: 6px 10px;
+  padding: 7px 10px;
   background: #f8fafc;
   border-bottom: 1px solid #cbd5e1;
+  overflow-x: hidden;
 }
 .vw-sep {
   width: 1px;
   height: 18px;
   background: #cbd5e1;
-  margin: 0 3px;
+  margin: 0 2px;
+  flex: 0 0 auto;
 }
 .vw-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
   border: 1px solid #cbd5e1;
   background: #ffffff;
   color: #0f172a;
@@ -64,19 +77,25 @@ _EDITOR_CSS = """
   background: #1d4ed8;
 }
 .vw-sym-row {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 3px;
-  padding: 4px 10px;
+  gap: 4px;
+  padding: 5px 10px;
   background: #f1f5f9;
   border-bottom: 1px solid #e2e8f0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 .vw-sym {
+  flex: 0 0 auto;
   border: 1px solid #dbe2ea;
   background: #fff;
   color: #1e293b;
   border-radius: 4px;
-  padding: 1px 6px;
+  padding: 2px 6px;
   font-size: 13px;
   cursor: pointer;
   font-family: 'Cambria Math', 'DejaVu Sans', 'Segoe UI Symbol', serif;
@@ -88,49 +107,61 @@ _EDITOR_CSS = """
   font-size: 11px;
   color: #475569;
   padding: 0 4px;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .vw-desk {
-  padding: 16px 12px 24px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 22px 18px 34px;
   display: flex;
   justify-content: center;
-  max-height: 580px;
+  max-height: 620px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 .vw-page {
   width: 100%;
   max-width: 794px;
-  min-height: 620px;
+  min-width: 0;
+  min-height: 760px;
   background: #ffffff;
   color: #111827;
   border: 1px solid #d1d5db;
   box-shadow: 0 6px 24px rgba(15, 23, 42, 0.08);
   border-radius: 4px;
-  padding: 34px 44px 40px;
+  padding: 48px 58px 54px;
   display: flex;
   flex-direction: column;
 }
 .vw-hdr, .vw-ftr {
   display: flex;
   justify-content: space-between;
+  gap: 10px;
   font-size: 11px;
   color: #64748b;
   font-family: 'Inter', 'Segoe UI', sans-serif;
 }
 .vw-hdr {
   border-bottom: 1px solid #e5e7eb;
-  padding-bottom: 6px;
-  margin-bottom: 16px;
+  padding-bottom: 8px;
+  margin-bottom: 20px;
 }
 .vw-ftr {
   border-top: 1px solid #e5e7eb;
-  padding-top: 6px;
-  margin-top: 22px;
+  padding-top: 8px;
+  margin-top: 26px;
 }
 .vw-body {
   flex: 1;
+  min-width: 0;
   outline: none;
   color: #111827;
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .vw-body:focus {
   outline: 1px dashed rgba(37, 99, 235, 0.35);
@@ -140,29 +171,76 @@ _EDITOR_CSS = """
   max-width: 100%;
   height: auto;
   display: block;
-  margin: 10px auto;
+  margin: 12px auto;
   border-radius: 4px;
   border: 1px solid #e2e8f0;
 }
 .vw-body h1 {
   font-size: 1.55em;
-  margin: 0 0 12px;
-  padding-bottom: 5px;
+  margin: 0 0 14px;
+  padding-bottom: 6px;
   border-bottom: 2px solid rgba(30, 58, 95, 0.16);
 }
-.vw-body h2 { font-size: 1.26em; margin: 18px 0 8px; }
+.vw-body h2 { font-size: 1.26em; margin: 20px 0 8px; }
 .vw-body h3 { font-size: 1.1em; margin: 14px 0 6px; }
 .vw-body p { margin: 0 0 10px; }
-.vw-body ul, .vw-body ol { margin: 4px 0 12px; padding-left: 24px; }
+.vw-body ul, .vw-body ol { margin: 6px 0 14px; padding-left: 26px; }
+.vw-body li { margin-bottom: 4px; }
 .vw-body blockquote {
-  margin: 8px 0 12px;
-  padding: 8px 12px;
+  margin: 10px 0 14px;
+  padding: 8px 14px;
   border-left: 4px solid #2563eb;
   background: #f8fafc;
 }
-.vw-body table { width: 100%; border-collapse: collapse; margin: 10px 0 14px; font-size: 0.92em; }
+.vw-body table {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 12px 0 16px;
+  font-size: 0.92em;
+}
 .vw-body th, .vw-body td { border: 1px solid #cbd5e1; padding: 6px 9px; text-align: left; }
 .vw-body th { background: #eef2ff; font-weight: 700; }
+@media (max-width: 900px) {
+  .vw-page {
+    padding: 36px 38px 40px;
+  }
+  .vw-btn-save {
+    margin-left: 0;
+  }
+  .vw-status {
+    flex-basis: 100%;
+    order: 99;
+    padding-top: 2px;
+  }
+}
+@media (max-width: 640px) {
+  .vw-toolbar {
+    padding: 6px 6px;
+    gap: 3px;
+  }
+  .vw-btn {
+    padding: 3px 6px;
+    font-size: 11px;
+  }
+  .vw-sep {
+    display: none;
+  }
+  .vw-sym-row {
+    flex-wrap: nowrap;
+    padding: 4px 6px;
+  }
+  .vw-desk {
+    padding: 12px 8px 20px;
+    max-height: 480px;
+  }
+  .vw-page {
+    padding: 24px 20px 28px;
+    min-height: 440px;
+  }
+}
 """
 
 _EDITOR_JS = """

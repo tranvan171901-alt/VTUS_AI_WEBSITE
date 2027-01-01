@@ -90,10 +90,43 @@ def _split_keys(raw: str) -> List[str]:
 
 def _get_gemini_keys() -> List[str]:
     keys: List[str] = []
-    for name in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEYS"):
+    for name in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3", "GEMINI_API_KEYS"):
         for k in _split_keys(_get_secret(name)):
             if k not in keys:
                 keys.append(k)
+    return keys
+
+
+def get_provider_keys(provider: str) -> List[str]:
+    """Trả về tất cả API key khả dụng cho từng nhà cung cấp (hỗ trợ multi-key _2/_3/_KEYS)."""
+    prov = (provider or "").strip().lower()
+    if prov == "gemini":
+        keys = _get_gemini_keys()
+        if not keys and GEMINI_API_KEY:
+            return [GEMINI_API_KEY]
+        return keys
+
+    prefix_map = {
+        "groq": ("GROQ", GROQ_API_KEY),
+        "nvidia": ("NVIDIA", NVIDIA_API_KEY),
+        "openrouter": ("OPENROUTER", OPENROUTER_API_KEY),
+    }
+    entry = prefix_map.get(prov)
+    if not entry:
+        return []
+    prefix, fallback = entry
+    keys: List[str] = []
+    for name in (
+        f"{prefix}_API_KEY",
+        f"{prefix}_API_KEY_2",
+        f"{prefix}_API_KEY_3",
+        f"{prefix}_API_KEYS",
+    ):
+        for k in _split_keys(_get_secret(name)):
+            if k not in keys:
+                keys.append(k)
+    if fallback and fallback not in keys:
+        keys.append(fallback)
     return keys
 
 
@@ -222,6 +255,72 @@ MODEL_OPTIONS: Dict[str, str] = {
 
 DEFAULT_MODEL = AUTO_MODEL_ID
 
+_EXTRA_MODEL_KEY_RE = re.compile(r"^(GEMINI|GROQ|NVIDIA|OPENROUTER)_MODEL_([A-Z0-9_]+)$")
+
+
+def _all_env_entries() -> Dict[str, str]:
+    merged: Dict[str, str] = {}
+    for k, v in _LOCAL_ENV.items():
+        if isinstance(v, str) and v.strip():
+            merged[str(k)] = v.strip()
+    try:
+        import streamlit as st  # type: ignore
+
+        if hasattr(st, "secrets"):
+            for k in st.secrets.keys():
+                v = st.secrets[k]
+                if isinstance(v, str) and v.strip():
+                    merged[str(k)] = v.strip()
+    except Exception:
+        pass
+    for k, v in os.environ.items():
+        if isinstance(v, str) and v.strip():
+            merged[str(k)] = v.strip()
+    return merged
+
+
+def discover_extra_models_from_secrets() -> List[Dict[str, str]]:
+    """Tự động phát hiện thêm model phụ từ env/st.secrets mà KHÔNG động tới model mặc định đang chạy tốt."""
+    builtin_ids = {
+        ("gemini", _get_secret("GEMINI_MODEL_1", GEMINI_MODEL_1)),
+        ("groq", _get_secret("GROQ_MODEL_1", GROQ_MODEL_1)),
+        ("groq", _get_secret("GROQ_MODEL_2", GROQ_MODEL_2)),
+        ("nvidia", _get_secret("NVIDIA_MODEL_1", NVIDIA_MODEL_1)),
+        ("nvidia", _get_secret("NVIDIA_MODEL_2", NVIDIA_MODEL_2)),
+        ("nvidia", _get_secret("NVIDIA_MODEL_3", NVIDIA_MODEL_3)),
+        ("openrouter", _get_secret("OPENROUTER_FREE_AUTO", OPENROUTER_FREE_AUTO)),
+        ("openrouter", _get_secret("OPENROUTER_GEMMA_FREE", OPENROUTER_GEMMA_FREE)),
+    }
+    legacy_nvidia = {
+        "nvidia/nemotron-3-nano-30b-a3b",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "meta/llama-3.3-70b-instruct",
+        "google/gemma-4-31b-it",
+        "deepseek-ai/deepseek-v4.1-flash",
+    }
+    seen = set(builtin_ids)
+    extras: List[Dict[str, str]] = []
+    entries = _all_env_entries()
+    for key in sorted(entries.keys()):
+        m = _EXTRA_MODEL_KEY_RE.match(key)
+        if not m:
+            continue
+        prov = m.group(1).lower()
+        model_val = entries[key].strip()
+        if not model_val or model_val.lower() in ("none", "null", "false", "0"):
+            continue
+        # Chỉ nhận giá trị hợp lý cho tên model (không nhầm key bí mật)
+        if any(model_val.startswith(p) for p in ("gsk_", "nvapi-", "sk-or-", "AIza")):
+            continue
+        if prov == "nvidia" and model_val in legacy_nvidia:
+            continue
+        pair = (prov, model_val)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        extras.append({"provider": prov, "model": model_val, "env_key": key})
+    return extras
+
 # --- Giới hạn ngữ cảnh, tài liệu & thời gian chờ ---
 MAX_HISTORY_TURNS = _num("MAX_HISTORY_TURNS", 16)
 MAX_MESSAGE_CHARS = _num("MAX_MESSAGE_CHARS", 12000)
@@ -268,6 +367,10 @@ def all_configured_secrets() -> List[str]:
         YOUTUBE_API_KEY,
         yt_key,
         *GEMINI_API_KEYS,
+        *get_provider_keys("gemini"),
+        *get_provider_keys("groq"),
+        *get_provider_keys("nvidia"),
+        *get_provider_keys("openrouter"),
     ):
         if candidate and candidate not in vals:
             vals.append(candidate)

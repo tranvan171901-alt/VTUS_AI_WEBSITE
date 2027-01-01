@@ -219,9 +219,7 @@ def _delete_session_record(session_id: str) -> None:
 
 
 def _make_session_title(first_user_msg: str) -> str:
-    cleaned = " ".join((first_user_msg or "").strip().split())
-    if not cleaned:
-        return "Cuộc trò chuyện mới"
+    cleaned = shared_store.clean_session_title(first_user_msg)
     return cleaned[:38] + ("..." if len(cleaned) > 38 else "")
 
 
@@ -441,6 +439,22 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
                     type="secondary",
                     on_click="ignore",
                 )
+            if msg.get("export_txt"):
+                txt_title = msg.get("txt_title") or msg.get("word_title") or "tai_lieu_vtus_ai"
+                txt_bytes = doc_generator.create_txt_bytes(content, title="")
+                txt_fname = suggest_word_filename(txt_title).replace(".docx", ".txt")
+                if not txt_fname.lower().endswith(".txt"):
+                    txt_fname += ".txt"
+                st.download_button(
+                    label="Tải .txt",
+                    data=txt_bytes,
+                    file_name=txt_fname,
+                    mime="text/plain; charset=utf-8",
+                    icon=":material/description:",
+                    key=f"dl_txt_{uid}",
+                    type="secondary",
+                    on_click="ignore",
+                )
             fb_key = f"fb_{uid}"
             if fb_key not in st.session_state and msg.get("feedback") in (1, -1):
                 st.session_state[fb_key] = 1 if msg.get("feedback") == 1 else 0
@@ -516,6 +530,14 @@ def _run_assistant_turn(
     is_word_edit = wants_word_edit(raw_user_query, has_active_doc=bool(active_word_md))
     is_word_request = wants_word_file(raw_user_query) or is_word_edit
     wants_pdf_export = bool(re.search(r"\b(?:xuất|tạo|làm)\s+(?:file\s+)?pdf\b", raw_user_query, re.IGNORECASE))
+    wants_txt_export = bool(
+        re.search(
+            r"(?:\b(?:xuất|tạo|làm|tải|ghi|chuyển|đưa|lưu|soạn)\b.{0,30}"
+            r"(?:\.txt\b|\bfile\s*txt\b|\btệp\s*txt\b|\bvăn\s*bản\s*txt\b|\bplain\s*text\b)|^\s*\.txt\b)",
+            raw_user_query,
+            re.IGNORECASE,
+        )
+    )
     session_id = str(session.get("id") or "")
     session_title = str(session.get("title") or "")
     active_word_title = str(st.session_state.get("word_doc_title") or "")
@@ -526,6 +548,14 @@ def _run_assistant_turn(
         "CẤM sinh LaTeX lỗi: không để thiếu dấu `$` đóng/mở, không double-escape `\\\\frac`/`\\\\alpha`, "
         "không viết lệnh LaTeX rời ngoài `$...$`/`$$...$$`, và không nhét tiếng Việt có dấu vào `\\text{...}`.]"
     )
+    if wants_txt_export and not is_word_request:
+        prompt_for_model += (
+            "\n\n[Hệ thống: Người dùng yêu cầu xuất định dạng .txt (plain text). "
+            "Hãy trả thẳng nội dung văn bản thuần UTF-8 sạch, sẵn sàng lưu thành file .txt: "
+            "KHÔNG dùng cú pháp Markdown (#, **, *, `, bảng |...|), KHÔNG chèn thẻ HTML hay LaTeX thô. "
+            "Dùng xuống dòng rõ ràng, đánh số 1. 2. 3. hoặc dấu gạch đầu dòng '-' nếu cần liệt kê. "
+            "Ứng dụng sẽ tự tạo nút tải file .txt trực tiếp từ câu trả lời của bạn.]"
+        )
     if is_word_request:
         prompt_for_model += (
             "\n\n[Hệ thống: Ứng dụng có khung xem trước A4 và xuất trực tiếp file Word (.docx) ở bên phải. "
@@ -810,6 +840,13 @@ def _run_assistant_turn(
             doc_title, _ = extract_word_title_and_body(reply)
             record["export_pdf"] = True
             record["word_title"] = doc_title
+        if wants_txt_export:
+            doc_title = shared_store.clean_session_title(
+                extract_word_title_and_body(reply)[0],
+                default="tai_lieu_vtus_ai",
+            )
+            record["export_txt"] = True
+            record["txt_title"] = doc_title
 
         session["messages"].append(record)
         session["updated_at"] = datetime.now().isoformat(timespec="seconds")

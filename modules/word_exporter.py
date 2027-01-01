@@ -590,6 +590,92 @@ def _add_page_number_field(run: Any) -> None:
     run._r.append(fld_char_end)
 
 
+def _create_decimal_list_num_id(doc: Any, *, start_at: int = 1) -> int | None:
+    """
+    Tạo định nghĩa danh sách đánh số thập phân (1., 2., 3., ...) riêng biệt trong XML numbering.xml
+    để Microsoft Word / LibreOffice / Google Docs luôn tự tăng 1, 2, 3 và không bị lặp '1. 1. 1.'.
+    """
+    try:
+        numbering_elm = doc.part.numbering_part.numbering_definitions._numbering
+        existing_abs = [
+            int(el.get(qn("w:abstractNumId")))
+            for el in numbering_elm.findall(qn("w:abstractNum"))
+            if (el.get(qn("w:abstractNumId")) or "").isdigit()
+        ]
+        existing_num = [
+            int(el.get(qn("w:numId")))
+            for el in numbering_elm.findall(qn("w:num"))
+            if (el.get(qn("w:numId")) or "").isdigit()
+        ]
+        abs_id = (max(existing_abs) + 1) if existing_abs else 100
+        num_id = (max(existing_num) + 1) if existing_num else 100
+
+        abs_xml = parse_xml(
+            f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{abs_id}">'
+            f'  <w:multiLevelType w:val="singleLevel"/>'
+            f'  <w:lvl w:ilvl="0">'
+            f'    <w:start w:val="{max(1, int(start_at))}"/>'
+            f'    <w:numFmt w:val="decimal"/>'
+            f'    <w:lvlText w:val="%1."/>'
+            f'    <w:lvlJc w:val="left"/>'
+            f'    <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>'
+            f'  </w:lvl>'
+            f'</w:abstractNum>'
+        )
+        num_xml = parse_xml(
+            f'<w:num {nsdecls("w")} w:numId="{num_id}">'
+            f'  <w:abstractNumId w:val="{abs_id}"/>'
+            f'</w:num>'
+        )
+        # Đặt abstractNum trước các thẻ w:num (chuẩn OOXML)
+        first_num = numbering_elm.find(qn("w:num"))
+        if first_num is not None:
+            first_num.addprevious(abs_xml)
+        else:
+            numbering_elm.append(abs_xml)
+        numbering_elm.append(num_xml)
+        return num_id
+    except Exception:
+        return None
+
+
+def _attach_list_num_pr(p: Any, num_id: int | None, ilvl: int = 0) -> None:
+    if num_id is None:
+        return
+    try:
+        p_pr = p._p.get_or_add_pPr()
+        old = p_pr.find(qn("w:numPr"))
+        if old is not None:
+            p_pr.remove(old)
+        num_pr = parse_xml(
+            f'<w:numPr {nsdecls("w")}>'
+            f'  <w:ilvl w:val="{ilvl}"/>'
+            f'  <w:numId w:val="{num_id}"/>'
+            f'</w:numPr>'
+        )
+        p_pr.append(num_pr)
+    except Exception:
+        pass
+
+
+def _next_non_empty_line(lines: list[str], start_idx: int) -> str:
+    j = start_idx
+    while j < len(lines):
+        s = lines[j].strip()
+        if s:
+            return s
+        j += 1
+    return ""
+
+
+def _is_numbered_line(line: str) -> bool:
+    return bool(re.match(r"^\d+\.\s+", (line or "").strip()))
+
+
+def _is_bullet_line(line: str) -> bool:
+    return bool(re.match(r"^[-*•]\s+", (line or "").strip()))
+
+
 def markdown_to_docx_bytes(
     markdown_text: str,
     default_title: str = "Tài liệu VTUS AI",
@@ -617,13 +703,13 @@ def markdown_to_docx_bytes(
     )
     doc = Document()
 
-    # Cài khổ giấy A4 & lề tiêu chuẩn
+    # Cài khổ giấy A4 & lề thoáng chuẩn văn bản hành chính Việt Nam (Nghị định 30/2020/NĐ-CP)
     section = doc.sections[0]
     section.page_width = Cm(21.0)
     section.page_height = Cm(29.7)
-    section.top_margin = Cm(2.0)
-    section.bottom_margin = Cm(2.0)
-    section.left_margin = Cm(2.5)
+    section.top_margin = Cm(2.5)
+    section.bottom_margin = Cm(2.5)
+    section.left_margin = Cm(3.0)
     section.right_margin = Cm(2.0)
 
     if include_header_footer:
@@ -675,11 +761,17 @@ def markdown_to_docx_bytes(
 
     i = 0
     n = len(lines)
+    active_ol_num_id: int | None = None
     while i < n:
         raw_line = lines[i]
         stripped = raw_line.strip()
 
         if not stripped:
+            # Giữ nguyên numId nếu dòng tiếp theo có chữ vẫn là danh sách đánh số
+            nxt = _next_non_empty_line(lines, i + 1)
+            _, nxt_body = _parse_aligned_line(nxt)
+            if not _is_numbered_line(nxt_body):
+                active_ol_num_id = None
             i += 1
             continue
 
@@ -688,6 +780,9 @@ def markdown_to_docx_bytes(
         if not stripped:
             i += 1
             continue
+
+        if not _is_numbered_line(stripped):
+            active_ol_num_id = None
 
         # Hình ảnh nhúng ![alt](data:image/...;base64,...) hoặc từ image_store
         img_m = _MD_IMAGE_RE.match(stripped)
@@ -828,12 +923,20 @@ def markdown_to_docx_bytes(
             if para_align_name in _ALIGN_TO_DOCX:
                 p.alignment = _ALIGN_TO_DOCX[para_align_name]
             _add_formatted_runs(p, item_text, font_name, size_pt, use_omml=use_omml)
-        elif re.match(r"^\d+\.\s+", stripped):
+        elif _is_numbered_line(stripped):
             indent_spaces = len(raw_line) - len(raw_line.lstrip(" "))
-            item_text = re.sub(r"^\d+\.\s+", "", stripped)
+            item_match = re.match(r"^(\d+)\.\s+(.*)$", stripped)
+            start_num = int(item_match.group(1)) if item_match else 1
+            item_text = item_match.group(2) if item_match else re.sub(r"^\d+\.\s+", "", stripped)
+            if active_ol_num_id is None:
+                # Chỉ dùng số bắt đầu > 1 nếu danh sách mới chủ ý nối tiếp (vd: "4. ...")
+                active_ol_num_id = _create_decimal_list_num_id(doc, start_at=start_num if start_num > 1 else 1)
             p = doc.add_paragraph(style="List Number")
+            _attach_list_num_pr(p, active_ol_num_id, ilvl=0)
+            p.paragraph_format.space_before = Pt(1.5)
+            p.paragraph_format.space_after = Pt(4)
             if indent_spaces >= 2:
-                p.paragraph_format.left_indent = Cm(1.2)
+                p.paragraph_format.left_indent = Cm(1.35)
             if para_align_name in _ALIGN_TO_DOCX:
                 p.alignment = _ALIGN_TO_DOCX[para_align_name]
             _add_formatted_runs(p, item_text, font_name, size_pt, use_omml=use_omml)
@@ -916,6 +1019,14 @@ def markdown_to_preview_html(
         stripped = raw_line.strip()
 
         if not stripped:
+            nxt = _next_non_empty_line(lines, i + 1)
+            _, nxt_body = _parse_aligned_line(nxt)
+            if in_ol and _is_numbered_line(nxt_body):
+                i += 1
+                continue
+            if in_ul and _is_bullet_line(nxt_body):
+                i += 1
+                continue
             _close_lists()
             i += 1
             continue
@@ -1000,12 +1111,14 @@ def markdown_to_preview_html(
                 in_ul = True
             item_txt = re.sub(r"^[-*•]\s+", "", stripped)
             body_parts.append(f"<li{align_attr}>{_inline_md_to_html(item_txt)}</li>")
-        elif re.match(r"^\d+\.\s+", stripped):
+        elif _is_numbered_line(stripped):
             if in_ul:
                 body_parts.append("</ul>")
                 in_ul = False
             if not in_ol:
-                body_parts.append("<ol>")
+                m_start = re.match(r"^(\d+)\.\s+", stripped)
+                s_val = int(m_start.group(1)) if m_start else 1
+                body_parts.append(f'<ol start="{s_val}">' if s_val > 1 else "<ol>")
                 in_ol = True
             item_txt = re.sub(r"^\d+\.\s+", "", stripped)
             body_parts.append(f"<li{align_attr}>{_inline_md_to_html(item_txt)}</li>")
@@ -1047,19 +1160,19 @@ def markdown_to_preview_html(
     font-family: {font_css};
   }}
   .desk {{
-    padding: 18px 14px 28px;
+    padding: 24px 18px 36px;
     display: flex;
     justify-content: center;
   }}
   .a4-page {{
     width: 100%;
     max-width: 794px;
-    min-height: 920px;
+    min-height: 980px;
     background: #ffffff;
     border: 1px solid #d1d5db;
     box-shadow: 0 8px 28px rgba(15, 23, 42, 0.09);
     border-radius: 4px;
-    padding: 38px 48px 44px;
+    padding: 52px 60px 56px;
     display: flex;
     flex-direction: column;
   }}
@@ -1181,7 +1294,8 @@ def markdown_to_preview_html(
     text-decoration: underline;
   }}
   @media (max-width: 640px) {{
-    .a4-page {{ padding: 22px 18px; }}
+    .desk {{ padding: 12px 8px 20px; }}
+    .a4-page {{ padding: 28px 22px 32px; }}
   }}
 </style>
 </head>
@@ -1218,6 +1332,7 @@ def docx_bytes_to_markdown(raw_bytes: bytes) -> str:
     """Đọc file .docx được tải lên và chuyển về Markdown sạch để xem & chỉnh sửa."""
     doc = Document(io.BytesIO(raw_bytes))
     lines: list[str] = []
+    ol_counter = 0
     for block in doc.element.body:
         tag = block.tag.rsplit("}", 1)[-1]
         if tag == "p":
@@ -1227,21 +1342,25 @@ def docx_bytes_to_markdown(raw_bytes: bytes) -> str:
                     if not txt:
                         break
                     style_name = (p.style.name if p.style else "") or ""
-                    if style_name.startswith("Heading 1"):
-                        lines.append(f"# {txt}")
-                    elif style_name.startswith("Heading 2"):
-                        lines.append(f"## {txt}")
-                    elif style_name.startswith("Heading 3"):
-                        lines.append(f"### {txt}")
-                    elif "Bullet" in style_name:
-                        lines.append(f"- {txt}")
-                    elif "Number" in style_name:
-                        lines.append(f"1. {txt}")
+                    if "Number" in style_name:
+                        ol_counter += 1
+                        lines.append(f"{ol_counter}. {txt}")
                     else:
-                        lines.append(txt)
+                        ol_counter = 0
+                        if style_name.startswith("Heading 1"):
+                            lines.append(f"# {txt}")
+                        elif style_name.startswith("Heading 2"):
+                            lines.append(f"## {txt}")
+                        elif style_name.startswith("Heading 3"):
+                            lines.append(f"### {txt}")
+                        elif "Bullet" in style_name:
+                            lines.append(f"- {txt}")
+                        else:
+                            lines.append(txt)
                     lines.append("")
                     break
         elif tag == "tbl":
+            ol_counter = 0
             for tbl in doc.tables:
                 if tbl._tbl is block and tbl.rows:
                     hdr = [(c.text or "").strip().replace("\n", " ") for c in tbl.rows[0].cells]

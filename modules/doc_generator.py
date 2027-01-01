@@ -183,6 +183,43 @@ def create_word_bytes(markdown_text: str, *, title: str = "Tài liệu VTUS AI")
     return word_exporter.markdown_to_docx_bytes(markdown_text, default_title=title)
 
 
+def create_txt_bytes(text: str, *, title: str = "") -> bytes:
+    """Chuyển nội dung sang plain text UTF-8 sạch (bỏ Markdown/HTML/LaTeX lỗi, giữ xuống dòng tự nhiên)."""
+    import re as _re
+
+    raw = word_exporter.sanitize_text_for_docx(str(text or "").strip())
+    # Bỏ wrapper code fence nếu người dùng muốn plain text trực tiếp từ câu trả lời
+    lines_out: List[str] = []
+    if title and title.strip() and title.strip().lower() not in ("tài liệu vtus ai", "vtus ai"):
+        t_clean = _re.sub(r"\.txt$", "", title.strip(), flags=_re.IGNORECASE).strip()
+        if t_clean and not raw.lstrip().startswith(t_clean):
+            lines_out.append(t_clean)
+            lines_out.append("=" * min(len(t_clean), 60))
+            lines_out.append("")
+
+    for ln in raw.splitlines():
+        s = ln.rstrip()
+        if s.strip().startswith("```"):
+            continue
+        # Bỏ ký hiệu heading Markdown đầu dòng
+        s = _re.sub(r"^\s{0,3}#{1,6}\s+", "", s)
+        # Bỏ wrapper căn lề HTML nếu còn
+        s = _re.sub(r'(?i)</?p(?:\s+align="(?:left|center|right|justify)")?>', "", s)
+        s = _re.sub(r"(?i)</?u>", "", s)
+        # Chuyển link Markdown [nhãn](url) -> nhãn (url)
+        s = _re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1 (\2)", s)
+        # Bỏ dấu đậm/nghiêng/inline code
+        s = s.replace("***", "").replace("**", "").replace("`", "")
+        s = _re.sub(r"(?<!\*)\*(?!\*)([^*]+)\*(?!\*)", r"\1", s)
+        # Dọn blockquote
+        s = _re.sub(r"^\s*>\s?", "", s)
+        lines_out.append(s)
+
+    final_txt = "\n".join(lines_out)
+    final_txt = _re.sub(r"\n{3,}", "\n\n", final_txt).strip()
+    return final_txt.encode("utf-8")
+
+
 def analyze_tabular_file(uploaded_file: Any, max_preview_rows: int = 8) -> Dict[str, Any]:
     """Phân tích nhanh file CSV hoặc XLSX bằng pandas (cột, kiểu dữ liệu, thống kê mô tả)."""
     name, raw = doc_reader._read_uploaded_bytes(uploaded_file)

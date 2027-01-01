@@ -69,11 +69,65 @@ class TaskClassification:
         return asdict(self)
 
 
+def _infer_extra_model_spec(provider: str, model: str, env_key: str = "") -> ModelSpec:
+    prov = provider.strip().lower()
+    mod = model.strip()
+    low = mod.lower()
+    short_name = mod.split("/", 1)[-1]
+    prov_label = {"gemini": "Gemini", "groq": "Groq", "nvidia": "NV", "openrouter": "OR"}.get(
+        prov, prov.capitalize()
+    )
+    caps = ["chat", "coding"]
+    tier = "balanced"
+    speed = 7
+    quality = 8
+    ctx = 65536
+
+    if any(k in low for k in ("r1", "deepseek", "reason", "think", "120b", "235b", "70b", "pro")):
+        tier = "reasoning"
+        caps.append("reasoning")
+        quality = 9
+        speed = 6 if prov != "groq" else 8
+        ctx = 131072
+    elif any(k in low for k in ("flash", "bolt", "mini", "nano", "lite", "instant", "8b", "20b", "e4b")):
+        tier = "fast"
+        speed = 9 if prov != "groq" else 10
+        quality = 7
+    if any(k in low for k in ("vision", "vl", "gemma-3", "gemini", "pixtral", "llama-4")):
+        caps.append("vision")
+    if prov == "gemini":
+        if "pdf" not in caps:
+            caps.append("pdf")
+        if "web_grounding" not in caps:
+            caps.append("web_grounding")
+        if "structured" not in caps:
+            caps.append("structured")
+        ctx = 1048576
+    if prov == "groq" and "structured" not in caps:
+        caps.append("structured")
+        ctx = 131072
+
+    cost_tier = "free" if (prov in ("gemini", "groq", "nvidia") or ":free" in low or low == "openrouter/free") else "paid_or_mixed"
+    return ModelSpec(
+        id=f"{prov}:{mod}",
+        provider=prov,
+        model=mod,
+        label=f"{prov_label} {short_name}",
+        tier=tier,
+        capabilities=list(dict.fromkeys(caps)),
+        speed_score=speed,
+        quality_score=quality,
+        cost_tier=cost_tier,
+        context_window=ctx,
+        notes=f"Tự động nạp từ biến cấu hình {env_key}." if env_key else "Tự động nạp từ cấu hình provider.",
+    )
+
+
 def _default_model_specs() -> List[ModelSpec]:
     nv1 = config._get_secret("NVIDIA_MODEL_1", config.NVIDIA_MODEL_1)
     nv2 = config._get_secret("NVIDIA_MODEL_2", config.NVIDIA_MODEL_2)
     nv3 = config._get_secret("NVIDIA_MODEL_3", config.NVIDIA_MODEL_3)
-    return [
+    specs = [
         ModelSpec(
             id=f"groq:{config.GROQ_MODEL_2}",
             provider="groq",
@@ -179,6 +233,17 @@ def _default_model_specs() -> List[ModelSpec]:
             notes="Hỗ trợ đọc ảnh miễn phí qua OpenRouter.",
         ),
     ]
+    seen_ids = {s.id for s in specs}
+    for extra in config.discover_extra_models_from_secrets():
+        spec = _infer_extra_model_spec(
+            extra["provider"],
+            extra["model"],
+            extra.get("env_key", ""),
+        )
+        if spec.id not in seen_ids:
+            seen_ids.add(spec.id)
+            specs.append(spec)
+    return specs
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:

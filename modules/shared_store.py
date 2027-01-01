@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -239,6 +240,23 @@ def migrate_json_sessions(
     return imported
 
 
+def clean_session_title(raw_title: str, default: str = "Cuộc trò chuyện mới") -> str:
+    """Loại bỏ tiền tố/đuôi '.txt' khỏi tên phiên & tiêu đề chat mặc định."""
+    t = " ".join(str(raw_title or "").strip().split())
+    if not t:
+        return default
+    # Loại bỏ tiền tố ".txt" lặp lại nếu có (vd: ".txt", ".txt - Nội dung", ".txt báo cáo")
+    for _ in range(2):
+        t_new = re.sub(r"^\s*\.txt(?:\s*[:\-–—_]\s*|\s+|$)", "", t, flags=re.IGNORECASE).strip()
+        if t_new == t:
+            break
+        t = t_new
+    # Nếu tiêu đề bắt đầu bằng "ten_file.txt" thì bỏ đuôi ".txt" ở tên hiển thị
+    t = re.sub(r"\.txt(?=\s|$|[:\-–—.,;!?])", "", t, flags=re.IGNORECASE).strip(" :-–—_")
+    t = " ".join(t.split())
+    return t or default
+
+
 def create_session(
     title: str = "Cuộc trò chuyện mới",
     *,
@@ -250,7 +268,8 @@ def create_session(
     u_key = storage._sanitize_user_key(user_key)
     sid = (session_id or uuid.uuid4().hex[:8]).strip()
     now = _now_iso()
-    record = {"id": sid, "title": title, "updated_at": now, "messages": []}
+    clean_t = clean_session_title(title)
+    record = {"id": sid, "title": clean_t, "updated_at": now, "messages": []}
     with _DB_LOCK:
         with _connect(db_path) as conn:
             conn.execute(
@@ -258,7 +277,7 @@ def create_session(
                 INSERT OR REPLACE INTO chat_sessions (session_id, user_key, title, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (sid, u_key, title, now, now),
+                (sid, u_key, clean_t, now, now),
             )
             conn.commit()
     _mirror_session_json(record, u_key, sessions_dir=sessions_dir)
@@ -286,8 +305,13 @@ def list_sessions(
                 (u_key,),
             ).fetchall()
             out: List[Dict[str, Any]] = []
+            dirty_titles: List[tuple[str, str]] = []
             for sr in sess_rows:
                 sid = str(sr["session_id"])
+                raw_t = str(sr["title"] or "Cuộc trò chuyện mới")
+                clean_t = clean_session_title(raw_t)
+                if clean_t != raw_t:
+                    dirty_titles.append((clean_t, sid))
                 msg_rows = conn.execute(
                     """
                     SELECT id, role, content, model_used, provider_used, meta_json
@@ -300,11 +324,18 @@ def list_sessions(
                 out.append(
                     {
                         "id": sid,
-                        "title": str(sr["title"] or "Cuộc trò chuyện mới"),
+                        "title": clean_t,
                         "updated_at": str(sr["updated_at"] or ""),
                         "messages": [_serialize_message_row(mr) for mr in msg_rows],
                     }
                 )
+            if dirty_titles:
+                for new_t, sid in dirty_titles:
+                    conn.execute(
+                        "UPDATE chat_sessions SET title = ? WHERE user_key = ? AND session_id = ?",
+                        (new_t, u_key, sid),
+                    )
+                conn.commit()
     if not out:
         out.append(create_session(user_key=u_key, db_path=db_path, sessions_dir=sessions_dir))
     return out
@@ -320,7 +351,7 @@ def save_session(
     """Lưu toàn bộ phiên vào SQLite nguyên tử, tự loại trùng tin nhắn liên tiếp giống hệt nhau."""
     u_key = storage._sanitize_user_key(user_key)
     sid = str(record.get("id") or uuid.uuid4().hex[:8])
-    title = str(record.get("title") or "Cuộc trò chuyện mới")
+    title = clean_session_title(str(record.get("title") or "Cuộc trò chuyện mới"))
     updated_at = str(record.get("updated_at") or _now_iso())
     raw_msgs = record.get("messages") if isinstance(record.get("messages"), list) else []
 
