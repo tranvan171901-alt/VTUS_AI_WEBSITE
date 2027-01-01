@@ -330,6 +330,14 @@ def build_system_instruction(
                 "Lượt hỏi này chưa cần chạy truy vấn tìm kiếm hoặc chưa thu được kết quả xác thực; "
                 "vì vậy KHÔNG được tự bịa đặt giá API, tên model mới hay số liệu thời gian thực chưa xác minh—hãy nêu rõ giới hạn dữ liệu và đề xuất bật 'Luôn tìm' nếu người dùng muốn tra cứu web ngay."
             )
+    if reasoning_mode == "fast" and not search_context and not doc_context:
+        parts.append(
+            "Chế độ Nhanh: Trả lời ngắn gọn, tự nhiên, đi thẳng vào trọng tâm. "
+            "Không dùng thẻ HTML `<br>`, `<sub>`, `<sup>`; không bịa URL hay số liệu thời sự."
+        )
+        parts.append(system_clock.format_clock_context())
+        return "\n\n".join(parts)
+
     if reasoning_mode == "deep":
         parts.append(
             "Chế độ Suy luận sâu: Phân tích bản chất vấn đề, tách các khía cạnh/ràng buộc, "

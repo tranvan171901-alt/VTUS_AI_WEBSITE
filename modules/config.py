@@ -371,6 +371,10 @@ def all_configured_secrets() -> List[str]:
         *get_provider_keys("groq"),
         *get_provider_keys("nvidia"),
         *get_provider_keys("openrouter"),
+        _get_secret("VTUS_ACCESS_PASSWORD"),
+        _get_secret("VTUS_ACCESS_PIN"),
+        _get_secret("VTUS_BACKUP_GITHUB_TOKEN"),
+        _get_secret("GITHUB_BACKUP_TOKEN"),
     ):
         if candidate and candidate not in vals:
             vals.append(candidate)

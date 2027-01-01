@@ -15,7 +15,11 @@ import pandas as pd
 import streamlit as st
 
 from modules import (
+    artifact_viewer,
+    assistants,
+    auth_gate,
     brain,
+    cloud_sync,
     config,
     doc_generator,
     image_generator,
@@ -31,6 +35,7 @@ from modules import (
     storage,
     ui_theme,
     unified_context,
+    voice_input,
 )
 from modules.security import redact_secrets
 from modules.split_pane import render_splitter_controller
@@ -61,6 +66,8 @@ st.set_page_config(
     page_icon=":material/bolt:",
     layout="wide",
 )
+
+auth_gate.render_auth_gate_if_needed()
 
 def _get_active_theme_type() -> str:
     try:
@@ -272,8 +279,16 @@ def _load_doc_into_word(markdown_body: str, default_title: str = "Tài liệu VT
     st.session_state.word_doc_title = title
     st.session_state.word_doc_markdown = body
     st.session_state.word_editor_text = body
+    st.session_state.word_a4_rev = int(st.session_state.get("word_a4_rev", 0)) + 1
     if open_pane:
         st.session_state.word_pane_open = True
+        st.session_state.right_pane_mode = "word"
+
+
+def _open_artifact_in_pane(artifact: dict[str, Any]) -> None:
+    st.session_state.active_artifact = dict(artifact)
+    st.session_state.right_pane_mode = "artifact"
+    st.session_state.word_pane_open = True
 
 
 def _toggle_word_pane() -> None:
@@ -358,7 +373,7 @@ def _handle_message_feedback(fb_key: str, msg: dict, user_key: str, session_id: 
     )
 
 
-def _render_message_content(msg: dict, msg_key: str = "") -> None:
+def _render_message_content(msg: dict, msg_key: str = "", msg_index: int = -1) -> None:
     if msg.get("role") == "assistant":
         _render_thinking_replay(msg)
 
@@ -368,6 +383,21 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
     content = msg.get("content") or ""
     if content:
         st.markdown(_fix_latex_format(content))
+
+    uid_any = msg.get("id") or msg_key or str(abs(hash(content)))
+    if msg.get("role") == "user" and content.strip() and msg_index >= 0:
+        with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
+            with st.popover("", icon=":material/content_copy:", help="Sao chép câu hỏi"):
+                st.code(content, language="markdown", wrap_lines=True)
+            if st.button(
+                "",
+                icon=":material/edit:",
+                key=f"edit_msg_btn_{uid_any}_{msg_index}",
+                type="tertiary",
+                help="Sửa câu hỏi & chạy lại",
+            ):
+                st.session_state.editing_msg_id = str(msg.get("id") or "")
+                st.rerun()
 
     gen_imgs = msg.get("generated_images") or []
     if isinstance(gen_imgs, list) and gen_imgs:
@@ -399,7 +429,29 @@ def _render_message_content(msg: dict, msg_key: str = "") -> None:
 
     if msg.get("role") == "assistant" and content.strip() and not _is_error_message(content):
         uid = msg.get("id") or msg_key or str(abs(hash(content)))
+        msg_artifacts = artifact_viewer.extract_artifacts_from_markdown(content)
         with st.container(horizontal=True, vertical_alignment="center"):
+            with st.popover("", icon=":material/content_copy:", help="Sao chép câu trả lời"):
+                st.code(content, language="markdown", wrap_lines=True)
+            if msg_index >= 0 and st.button(
+                "",
+                icon=":material/refresh:",
+                key=f"regen_msg_{uid}_{msg_index}",
+                type="tertiary",
+                help="Tạo lại bằng model đang chọn",
+            ):
+                st.session_state.pending_regenerate_index = msg_index
+                st.rerun()
+            if msg_artifacts:
+                st.button(
+                    "Xem Artifact",
+                    icon=":material/preview:",
+                    key=f"art_btn_{uid}",
+                    type="secondary",
+                    on_click=_open_artifact_in_pane,
+                    args=(msg_artifacts[0],),
+                    help="Xem trước HTML / SVG / CSV / Code ở khung bên phải",
+                )
             st.button(
                 "Xem bản Word" if msg.get("is_word") else "Mở trong Word",
                 icon=":material/article:",
@@ -525,6 +577,14 @@ def _run_assistant_turn(
     user_key = _current_user_key()
     profile = st.session_state.get("user_profile") or personalization.load_profile(user_key=user_key)
     persona_inst = personalization.build_persona_instruction(profile)
+    active_ast = assistants.get_assistant(
+        str(st.session_state.get("active_assistant_id") or "default"),
+        user_key=user_key,
+    )
+    if active_ast.get("system_prompt"):
+        persona_inst = (
+            f"{persona_inst}\n\n[Trợ lý chuyên biệt: {active_ast['name']}]\n{active_ast['system_prompt']}".strip()
+        )
 
     active_word_md = (st.session_state.get("word_doc_markdown") or "").strip()
     is_word_edit = wants_word_edit(raw_user_query, has_active_doc=bool(active_word_md))
@@ -542,12 +602,14 @@ def _run_assistant_turn(
     session_title = str(session.get("title") or "")
     active_word_title = str(st.session_state.get("word_doc_title") or "")
 
-    prompt_for_model = effective_prompt + (
-        "\n\n[Hệ thống: Dùng Markdown thuần để xuống dòng. TUYỆT ĐỐI KHÔNG tự chèn thẻ HTML <br>, <br/>, <br />, "
-        "<sub> hoặc <sup> (trong bảng Markdown hãy dùng dấu `; ` hoặc ` / `). "
-        "CẤM sinh LaTeX lỗi: không để thiếu dấu `$` đóng/mở, không double-escape `\\\\frac`/`\\\\alpha`, "
-        "không viết lệnh LaTeX rời ngoài `$...$`/`$$...$$`, và không nhét tiếng Việt có dấu vào `\\text{...}`.]"
-    )
+    prompt_for_model = effective_prompt
+    if reasoning_mode != "fast" or is_word_request or wants_txt_export:
+        prompt_for_model += (
+            "\n\n[Hệ thống: Dùng Markdown thuần để xuống dòng. TUYỆT ĐỐI KHÔNG tự chèn thẻ HTML <br>, <br/>, <br />, "
+            "<sub> hoặc <sup> (trong bảng Markdown hãy dùng dấu `; ` hoặc ` / `). "
+            "CẤM sinh LaTeX lỗi: không để thiếu dấu `$` đóng/mở, không double-escape `\\\\frac`/`\\\\alpha`, "
+            "không viết lệnh LaTeX rời ngoài `$...$`/`$$...$$`, và không nhét tiếng Việt có dấu vào `\\text{...}`.]"
+        )
     if wants_txt_export and not is_word_request:
         prompt_for_model += (
             "\n\n[Hệ thống: Người dùng yêu cầu xuất định dạng .txt (plain text). "
@@ -874,6 +936,21 @@ def _init_session_state() -> None:
     st.session_state.setdefault("active_user_key", "default")
     u_key = _current_user_key()
 
+    # Tự khôi phục 1 lần từ GitHub Private Gist nếu bật đồng bộ Cloud và DB local còn trống
+    if (
+        cloud_sync.is_cloud_sync_enabled()
+        and not st.session_state.get("_cloud_restore_checked", False)
+    ):
+        st.session_state._cloud_restore_checked = True
+        local_db = config.SHARED_DB
+        db_empty = (not local_db.is_file()) or local_db.stat().st_size < 4096
+        if db_empty:
+            r_cloud = cloud_sync.pull_backup_from_gist(config.DATA_DIR)
+            if r_cloud.get("ok"):
+                st.session_state.flash_notes = list(st.session_state.get("flash_notes") or []) + [
+                    ":material/cloud_download: Đã tự động khôi phục dữ liệu từ bản sao lưu Cloud."
+                ]
+
     if (
         not isinstance(st.session_state.get("sessions"), list)
         or "active_session_id" not in st.session_state
@@ -931,6 +1008,14 @@ def _init_session_state() -> None:
     st.session_state.setdefault("word_view_mode", "Xem trước A4")
     st.session_state.setdefault("word_a4_rev", 0)
     st.session_state.setdefault("_last_deleted_word_doc", None)
+    st.session_state.setdefault("active_assistant_id", "default")
+    st.session_state.setdefault("editing_msg_id", None)
+    st.session_state.setdefault("pending_regenerate_index", None)
+    st.session_state.setdefault("pending_delete_sess_id", None)
+    st.session_state.setdefault("pending_rename_sess_id", None)
+    st.session_state.setdefault("right_pane_mode", "word")
+    st.session_state.setdefault("active_artifact", None)
+    st.session_state.setdefault("last_audio_sig", "")
 
 
 def _persist_ui_settings() -> None:
@@ -990,8 +1075,16 @@ def _open_model_manager_dialog() -> None:
     with brain._STATE_LOCK:
         cd_snapshot = dict(brain._COOLDOWN)
 
-    tab_models, tab_providers, tab_add, tab_agents, tab_logs, tab_learn = st.tabs(
-        ["Model hoạt động", "Nhà cung cấp", "Thêm Model", "Agent & Tác vụ", "Nhật ký", "Học tập & Sao lưu"]
+    tab_models, tab_providers, tab_assistants, tab_add, tab_agents, tab_logs, tab_learn = st.tabs(
+        [
+            "Model hoạt động",
+            "Nhà cung cấp",
+            "Trợ lý cá nhân",
+            "Thêm Model",
+            "Agent & Tác vụ",
+            "Nhật ký",
+            "Sao lưu & Học tập",
+        ]
     )
 
     with tab_models:
@@ -1080,6 +1173,49 @@ def _open_model_manager_dialog() -> None:
             "Lưu ý: Các gói miễn phí của Gemini, Groq, NVIDIA NIM và OpenRouter đều có giới hạn RPM/RPD/TPM từ nhà cung cấp. "
             "Khi một model gặp lỗi 429 hoặc timeout, Model Router sẽ tự động chuyển sang model khả dụng khác."
         )
+
+    with tab_assistants:
+        u_key_ast = _current_user_key()
+        all_asts = assistants.list_assistants(user_key=u_key_ast)
+        st.caption("Tạo các trợ lý con (Projects / Gems) của riêng bạn với chỉ dẫn, chế độ suy luận và tìm kiếm riêng.")
+        for a in all_asts:
+            with st.container(border=True):
+                ac1, ac2 = st.columns([0.8, 0.2], vertical_alignment="center")
+                with ac1:
+                    st.markdown(f"{a['icon']} **{a['name']}**" + (" *(cá nhân)*" if a.get("is_custom") else " *(mặc định)*"))
+                    if a.get("description"):
+                        st.caption(a["description"])
+                with ac2:
+                    if a.get("is_custom") and st.button("Xóa", key=f"del_ast_{a['id']}", icon=":material/delete:", type="tertiary"):
+                        assistants.delete_assistant(a["id"], user_key=u_key_ast)
+                        if st.session_state.get("active_assistant_id") == a["id"]:
+                            st.session_state.active_assistant_id = "default"
+                        st.rerun(scope="fragment")
+        with st.form("add_custom_assistant_form", border=True):
+            st.markdown("**Tạo trợ lý cá nhân mới**")
+            ast_name = st.text_input("Tên trợ lý", placeholder="Ví dụ: Ôn thi IELTS, Kế toán gia đình...", key="ast_new_name")
+            ast_desc = st.text_input("Mô tả ngắn", placeholder="Mục đích sử dụng chính", key="ast_new_desc")
+            ast_prompt = st.text_area("Chỉ dẫn riêng (System Prompt)", placeholder="Ví dụ: Luôn giải thích ngắn gọn bằng tiếng Việt kèm ví dụ thực tế...", height=90, key="ast_new_prompt")
+            ac_r, ac_s = st.columns(2, gap="small")
+            with ac_r:
+                ast_rm = st.selectbox("Suy luận mặc định", options=["", "fast", "balanced", "council"], format_func=lambda k: "Giữ hiện tại" if not k else reasoning.REASONING_MODES[k]["label"], key="ast_new_rm")
+            with ac_s:
+                ast_sm = st.selectbox("Tìm kiếm mặc định", options=["", "auto", "off", "deep_research"], format_func=lambda k: "Giữ hiện tại" if not k else reasoning.SEARCH_MODES[k], key="ast_new_sm")
+            if st.form_submit_button("Lưu trợ lý mới", type="primary", icon=":material/add:"):
+                if not ast_name.strip() or not ast_prompt.strip():
+                    st.error("Vui lòng nhập tên và chỉ dẫn riêng cho trợ lý.")
+                else:
+                    created = assistants.upsert_assistant(
+                        name=ast_name.strip(),
+                        description=ast_desc.strip(),
+                        system_prompt=ast_prompt.strip(),
+                        reasoning_mode=ast_rm,
+                        search_mode=ast_sm,
+                        user_key=u_key_ast,
+                    )
+                    st.session_state.active_assistant_id = created["id"]
+                    st.success(f"Đã tạo trợ lý '{created['name']}'.")
+                    st.rerun(scope="fragment")
 
     with tab_add:
         with st.form("add_custom_model_form", border=False):
@@ -1203,71 +1339,31 @@ def _open_model_manager_dialog() -> None:
 
     with tab_learn:
         u_key = _current_user_key()
-        fb_stats = learning_engine.get_feedback_stats(user_key=u_key)
-        c1, c2, c3, c4 = st.columns(4, gap="small")
-        c1.metric("Tổng phản hồi", fb_stats.get("total", 0))
-        c2.metric("Hài lòng", fb_stats.get("positive", 0))
-        c3.metric("Chưa đạt", fb_stats.get("negative", 0))
-        c4.metric("Điểm tự đánh giá TB", f"{fb_stats.get('avg_self_eval', 100)}/100")
-
-        with st.container(horizontal=True, vertical_alignment="center"):
-            if st.button("Phân tích phản hồi & Tạo đề xuất", type="primary", icon=":material/auto_fix_high:", key="learn_analyze_btn"):
-                learning_engine.analyze_and_propose_improvements(user_key=u_key)
-                st.rerun(scope="fragment")
-
-        with st.form("add_lesson_form", border=True):
-            st.markdown("**Thêm kinh nghiệm phản hồi mới (cần duyệt trước khi áp dụng)**")
-            lc1, lc2 = st.columns([0.7, 0.3], gap="small")
-            with lc1:
-                les_title = st.text_input("Tiêu đề ngắn", placeholder="Ví dụ: Luôn giải thích ngắn gọn trước khi đưa code", key="les_title_in")
-                les_txt = st.text_input("Quy tắc/kinh nghiệm", placeholder="Ví dụ: Không mở đầu dài dòng, trả lời thẳng trọng tâm.", key="les_text_in")
-            with lc2:
-                les_cat = st.selectbox("Nhóm", options=["prompt", "routing", "workflow"], key="les_cat_in")
-            if st.form_submit_button("Thêm vào hàng chờ duyệt", icon=":material/add:", key="les_add_btn"):
-                if not les_title.strip() or not les_txt.strip():
-                    st.error("Vui lòng nhập đầy đủ tiêu đề và nội dung kinh nghiệm.")
-                else:
-                    learning_engine.add_lesson(
-                        title=les_title.strip(),
-                        lesson_text=les_txt.strip(),
-                        category=les_cat,
-                        user_key=u_key,
-                        status="pending",
-                    )
-                    st.rerun(scope="fragment")
-
-        lessons = learning_engine.list_lessons(user_key=u_key)
-        if lessons:
-            st.markdown("**Kinh nghiệm phản hồi (chỉ mục 'approved' mới được nạp vào hệ thống)**")
-            for idx, les in enumerate(lessons[:10]):
-                with st.container(border=True):
-                    st.markdown(f"**[{les['status']}] {les['title']}** (`{les['category']}`)")
-                    st.caption(les["lesson_text"])
-                    with st.container(horizontal=True):
-                        if les["status"] != "approved" and st.button("Duyệt", key=f"app_les_{les['id']}_{idx}", type="primary"):
-                            learning_engine.set_lesson_status(les["id"], "approved", user_key=u_key)
-                            st.rerun(scope="fragment")
-                        if les["status"] != "rejected" and st.button("Từ chối", key=f"rej_les_{les['id']}_{idx}"):
-                            learning_engine.set_lesson_status(les["id"], "rejected", user_key=u_key)
-                            st.rerun(scope="fragment")
-                        if st.button("Xóa", key=f"del_les_{les['id']}_{idx}"):
-                            learning_engine.delete_lesson(les["id"], user_key=u_key)
-                            st.rerun(scope="fragment")
-
-        proposals = learning_engine.list_proposals(user_key=u_key)
-        if proposals:
-            st.markdown("**Đề xuất cải tiến chờ kiểm duyệt**")
-            for idx, prop in enumerate(proposals[:6]):
-                with st.container(border=True):
-                    st.markdown(f"**[{prop['status']}] {prop['summary']}** (`{prop['target']}`)")
-                    st.caption(prop["rationale"])
-                    with st.container(horizontal=True):
-                        if prop["status"] != "approved" and st.button("Chấp thuận", key=f"app_prop_{prop['id']}_{idx}", type="primary"):
-                            learning_engine.set_proposal_status(prop["id"], "approved", user_key=u_key)
-                            st.rerun(scope="fragment")
-                        if prop["status"] != "rejected" and st.button("Bỏ qua", key=f"rej_prop_{prop['id']}_{idx}"):
-                            learning_engine.set_proposal_status(prop["id"], "rejected", user_key=u_key)
-                            st.rerun(scope="fragment")
+        cs = cloud_sync.get_cloud_sync_status()
+        st.markdown("**Đồng bộ sao lưu đám mây (GitHub Private Gist)**")
+        if cs["enabled"]:
+            st.success(f"Đã kết nối {cs['provider']} · tệp `{cs['filename']}`", icon=":material/cloud_done:")
+            sc1, sc2 = st.columns(2, gap="small")
+            with sc1:
+                if st.button("Đẩy bản sao lưu lên Cloud", icon=":material/cloud_upload:", key="cloud_push_btn", type="primary", width="stretch"):
+                    res_p = cloud_sync.push_backup_to_gist(DATA_DIR)
+                    if res_p.get("ok"):
+                        st.success(f"Đã sao lưu {res_p['bytes']:,} bytes lúc {res_p['timestamp']}.")
+                    else:
+                        st.error(res_p.get("error") or "Không thể đẩy bản sao lưu.")
+            with sc2:
+                if st.button("Khôi phục từ Cloud", icon=":material/cloud_download:", key="cloud_pull_btn", width="stretch"):
+                    res_g = cloud_sync.pull_backup_from_gist(DATA_DIR)
+                    if res_g.get("ok"):
+                        st.success(f"Đã khôi phục {len(res_g.get('restored') or [])} tệp từ Cloud.")
+                        st.rerun()
+                    else:
+                        st.error(res_g.get("error") or "Không thể khôi phục từ Cloud.")
+        else:
+            st.caption(
+                "Để không bao giờ mất lịch sử khi Streamlit Cloud khởi động lại/redeploy, hãy thêm "
+                "`VTUS_BACKUP_GITHUB_TOKEN` và `VTUS_BACKUP_GIST_ID` (một Private Gist miễn phí) vào Secrets."
+            )
 
         st.divider()
         st.markdown("**Sao lưu & Phục hồi dữ liệu SQLite + Lịch sử (.zip)**")
@@ -1291,6 +1387,74 @@ def _open_model_manager_dialog() -> None:
                     st.rerun()
                 else:
                     st.error(r_res.get("error") or "Không thể khôi phục file sao lưu.")
+
+        st.divider()
+        with st.expander("Học từ phản hồi (tùy chọn nâng cao)", icon=":material/auto_fix_high:", expanded=False):
+            fb_stats = learning_engine.get_feedback_stats(user_key=u_key)
+            c1, c2, c3, c4 = st.columns(4, gap="small")
+            c1.metric("Tổng phản hồi", fb_stats.get("total", 0))
+            c2.metric("Hài lòng", fb_stats.get("positive", 0))
+            c3.metric("Chưa đạt", fb_stats.get("negative", 0))
+            c4.metric("Điểm tự đánh giá TB", f"{fb_stats.get('avg_self_eval', 100)}/100")
+
+            with st.container(horizontal=True, vertical_alignment="center"):
+                if st.button("Phân tích phản hồi & Tạo đề xuất", type="primary", icon=":material/auto_fix_high:", key="learn_analyze_btn"):
+                    learning_engine.analyze_and_propose_improvements(user_key=u_key)
+                    st.rerun(scope="fragment")
+
+            with st.form("add_lesson_form", border=True):
+                st.markdown("**Thêm kinh nghiệm phản hồi mới (cần duyệt trước khi áp dụng)**")
+                lc1, lc2 = st.columns([0.7, 0.3], gap="small")
+                with lc1:
+                    les_title = st.text_input("Tiêu đề ngắn", placeholder="Ví dụ: Luôn giải thích ngắn gọn trước khi đưa code", key="les_title_in")
+                    les_txt = st.text_input("Quy tắc/kinh nghiệm", placeholder="Ví dụ: Không mở đầu dài dòng, trả lời thẳng trọng tâm.", key="les_text_in")
+                with lc2:
+                    les_cat = st.selectbox("Nhóm", options=["prompt", "routing", "workflow"], key="les_cat_in")
+                if st.form_submit_button("Thêm vào hàng chờ duyệt", icon=":material/add:", key="les_add_btn"):
+                    if not les_title.strip() or not les_txt.strip():
+                        st.error("Vui lòng nhập đầy đủ tiêu đề và nội dung kinh nghiệm.")
+                    else:
+                        learning_engine.add_lesson(
+                            title=les_title.strip(),
+                            lesson_text=les_txt.strip(),
+                            category=les_cat,
+                            user_key=u_key,
+                            status="pending",
+                        )
+                        st.rerun(scope="fragment")
+
+            lessons = learning_engine.list_lessons(user_key=u_key)
+            if lessons:
+                st.markdown("**Kinh nghiệm phản hồi (chỉ mục 'approved' mới được nạp vào hệ thống)**")
+                for idx, les in enumerate(lessons[:10]):
+                    with st.container(border=True):
+                        st.markdown(f"**[{les['status']}] {les['title']}** (`{les['category']}`)")
+                        st.caption(les["lesson_text"])
+                        with st.container(horizontal=True):
+                            if les["status"] != "approved" and st.button("Duyệt", key=f"app_les_{les['id']}_{idx}", type="primary"):
+                                learning_engine.set_lesson_status(les["id"], "approved", user_key=u_key)
+                                st.rerun(scope="fragment")
+                            if les["status"] != "rejected" and st.button("Từ chối", key=f"rej_les_{les['id']}_{idx}"):
+                                learning_engine.set_lesson_status(les["id"], "rejected", user_key=u_key)
+                                st.rerun(scope="fragment")
+                            if st.button("Xóa", key=f"del_les_{les['id']}_{idx}"):
+                                learning_engine.delete_lesson(les["id"], user_key=u_key)
+                                st.rerun(scope="fragment")
+
+            proposals = learning_engine.list_proposals(user_key=u_key)
+            if proposals:
+                st.markdown("**Đề xuất cải tiến chờ kiểm duyệt**")
+                for idx, prop in enumerate(proposals[:6]):
+                    with st.container(border=True):
+                        st.markdown(f"**[{prop['status']}] {prop['summary']}** (`{prop['target']}`)")
+                        st.caption(prop["rationale"])
+                        with st.container(horizontal=True):
+                            if prop["status"] != "approved" and st.button("Chấp thuận", key=f"app_prop_{prop['id']}_{idx}", type="primary"):
+                                learning_engine.set_proposal_status(prop["id"], "approved", user_key=u_key)
+                                st.rerun(scope="fragment")
+                            if prop["status"] != "rejected" and st.button("Bỏ qua", key=f"rej_prop_{prop['id']}_{idx}"):
+                                learning_engine.set_proposal_status(prop["id"], "rejected", user_key=u_key)
+                                st.rerun(scope="fragment")
 
 
 _init_session_state()
@@ -1326,6 +1490,35 @@ with st.sidebar:
                         st.caption(f":green-badge[Sẵn sàng] **{item['name']}** · {item['models']}")
                 else:
                     st.caption(f":gray-badge[Chưa cấu hình] **{item['name']}**")
+            if auth_gate.is_auth_enabled():
+                st.divider()
+                if st.button("Khóa VTUS AI", icon=":material/lock:", key="sidebar_lock_app_btn", width="stretch"):
+                    auth_gate.lock_session()
+                    st.rerun()
+
+    ast_list = assistants.list_assistants(user_key=_current_user_key())
+    ast_ids = [a["id"] for a in ast_list]
+    ast_map = {a["id"]: a for a in ast_list}
+    if st.session_state.get("active_assistant_id") not in ast_ids:
+        st.session_state.active_assistant_id = "default"
+    prev_ast_id = st.session_state.get("active_assistant_id", "default")
+    picked_ast_id = st.selectbox(
+        "Trợ lý cá nhân",
+        options=ast_ids,
+        index=ast_ids.index(prev_ast_id),
+        format_func=lambda aid: ast_map[aid]["name"],
+        key="active_assistant_picker",
+        help="Chọn trợ lý chuyên biệt (quản lý thêm trong nút Model & Agent → Trợ lý cá nhân).",
+    )
+    if picked_ast_id != prev_ast_id:
+        st.session_state.active_assistant_id = picked_ast_id
+        chosen = ast_map[picked_ast_id]
+        if chosen.get("reasoning_mode") in reasoning.REASONING_MODES:
+            st.session_state.reasoning_mode = chosen["reasoning_mode"]
+        if chosen.get("search_mode") in reasoning.SEARCH_MODES:
+            st.session_state.search_mode = chosen["search_mode"]
+        _persist_ui_settings()
+        st.rerun()
 
     model_options = _get_clean_model_options()
     if "model_label" not in st.session_state or st.session_state.model_label not in model_options:
@@ -1560,45 +1753,95 @@ with st.sidebar:
         key="sidebar_session_filter",
     ).strip().lower()
     with st.container(gap=None):
-        for sess in list(st.session_state.sessions):
-            if sess_filter and sess_filter not in sess["title"].lower():
-                continue
-            sess_id = sess["id"]
-            is_active = sess_id == current_session["id"]
-            btn_label = f"{sess['title']} ({len(sess['messages'])})"
+        filtered_sessions = [
+            s
+            for s in list(st.session_state.sessions)
+            if not sess_filter or sess_filter in s["title"].lower()
+        ]
+        grouped = shared_store.group_sessions_by_time(filtered_sessions)
+        for group_label, group_items in grouped:
+            st.caption(group_label)
+            for sess in group_items:
+                sess_id = sess["id"]
+                is_active = sess_id == current_session["id"]
+                is_pinned = bool(sess.get("pinned"))
+                pin_prefix = "📌 " if is_pinned else ""
+                btn_label = f"{pin_prefix}{sess['title']} ({len(sess['messages'])})"
 
-            col_open, col_del = st.columns([0.84, 0.16], gap="xxsmall")
-            with col_open:
-                if st.button(
-                    f"**{btn_label}**" if is_active else btn_label,
-                    key=f"open_sess_{sess_id}",
-                    type="primary" if is_active else "tertiary",
-                    width="stretch",
-                    wrap=False,
-                ):
-                    if not is_active:
-                        st.session_state.active_session_id = sess_id
-                        st.session_state.last_failed_prompt = None
-                        st.session_state.last_error = None
-                        st.rerun()
-            with col_del:
-                if st.button(
-                    "",
-                    icon=":material/delete:",
-                    key=f"del_sess_{sess_id}",
-                    type="tertiary",
-                    help="Xóa phiên này",
-                ):
-                    _delete_session_record(sess_id)
-                    remaining = [s for s in st.session_state.sessions if s["id"] != sess_id]
-                    if not remaining:
-                        remaining = [_create_new_session_record()]
-                    st.session_state.sessions = remaining
-                    if st.session_state.active_session_id == sess_id:
-                        st.session_state.active_session_id = st.session_state.sessions[0]["id"]
-                        st.session_state.last_error = None
-                        st.session_state.last_failed_prompt = None
-                    st.rerun()
+                col_open, col_menu = st.columns([0.84, 0.16], gap="xxsmall")
+                with col_open:
+                    if st.button(
+                        f"**{btn_label}**" if is_active else btn_label,
+                        key=f"open_sess_{sess_id}",
+                        type="primary" if is_active else "tertiary",
+                        width="stretch",
+                        wrap=False,
+                    ):
+                        if not is_active:
+                            st.session_state.active_session_id = sess_id
+                            st.session_state.last_failed_prompt = None
+                            st.session_state.last_error = None
+                            st.session_state.editing_msg_id = None
+                            st.rerun()
+                with col_menu:
+                    with st.popover("", icon=":material/more_horiz:", help="Ghim, đổi tên hoặc xóa"):
+                        if st.button(
+                            "Bỏ ghim" if is_pinned else "Ghim lên đầu",
+                            icon=":material/keep_off:" if is_pinned else ":material/push_pin:",
+                            key=f"pin_sess_{sess_id}",
+                            width="stretch",
+                        ):
+                            shared_store.set_session_pinned(
+                                sess_id, not is_pinned, user_key=_current_user_key()
+                            )
+                            sess["pinned"] = not is_pinned
+                            st.rerun()
+                        new_name_val = st.text_input(
+                            "Đổi tên phiên",
+                            value=sess["title"],
+                            key=f"rename_in_{sess_id}",
+                        )
+                        if st.button(
+                            "Lưu tên mới",
+                            icon=":material/check:",
+                            key=f"rename_save_{sess_id}",
+                            width="stretch",
+                        ):
+                            updated_t = shared_store.rename_session(
+                                sess_id, new_name_val, user_key=_current_user_key()
+                            )
+                            sess["title"] = updated_t
+                            st.rerun()
+                        st.divider()
+                        if st.session_state.get("pending_delete_sess_id") == sess_id:
+                            st.caption("Chắc chắn xóa phiên này?")
+                            dc1, dc2 = st.columns(2, gap="xsmall")
+                            with dc1:
+                                if st.button("Xóa", key=f"confirm_del_{sess_id}", type="primary", width="stretch"):
+                                    st.session_state.pending_delete_sess_id = None
+                                    _delete_session_record(sess_id)
+                                    remaining = [s for s in st.session_state.sessions if s["id"] != sess_id]
+                                    if not remaining:
+                                        remaining = [_create_new_session_record()]
+                                    st.session_state.sessions = remaining
+                                    if st.session_state.active_session_id == sess_id:
+                                        st.session_state.active_session_id = st.session_state.sessions[0]["id"]
+                                        st.session_state.last_error = None
+                                        st.session_state.last_failed_prompt = None
+                                    st.rerun()
+                            with dc2:
+                                if st.button("Hủy", key=f"cancel_del_{sess_id}", width="stretch"):
+                                    st.session_state.pending_delete_sess_id = None
+                                    st.rerun()
+                        else:
+                            if st.button(
+                                "Xóa phiên",
+                                icon=":material/delete:",
+                                key=f"del_sess_{sess_id}",
+                                width="stretch",
+                            ):
+                                st.session_state.pending_delete_sess_id = sess_id
+                                st.rerun()
 
 
 # ----------------------------------------------------------------------
@@ -1606,13 +1849,14 @@ with st.sidebar:
 # ----------------------------------------------------------------------
 def _render_chat_input_widget() -> Any:
     placeholder = (
-        "Hỏi VTUS AI, đính kèm tài liệu/ảnh, hoặc yêu cầu tạo/sửa file Word..."
+        "Hỏi VTUS AI, đính kèm tài liệu/ảnh, ghi âm giọng nói, hoặc yêu cầu tạo/sửa file Word..."
     )
     try:
         return st.chat_input(
             placeholder,
             accept_file="multiple",
             file_type=ALLOWED_UPLOAD_TYPES,
+            accept_audio=True,
             submit_mode="stop",
             key="vtus_chat_input",
         )
@@ -1622,6 +1866,7 @@ def _render_chat_input_widget() -> Any:
                 placeholder,
                 accept_file="multiple",
                 file_type=ALLOWED_UPLOAD_TYPES,
+                submit_mode="stop",
                 key="vtus_chat_input",
             )
         except TypeError:
@@ -1631,12 +1876,40 @@ def _render_chat_input_widget() -> Any:
 def _process_chat_submission(raw_chat_input: Any) -> None:
     typed_prompt = ""
     attached_docs: list = []
+    audio_file = None
     if raw_chat_input is not None:
         if hasattr(raw_chat_input, "text"):
             typed_prompt = (raw_chat_input.text or "").strip()
             attached_docs = list(getattr(raw_chat_input, "files", None) or [])
+            audio_file = getattr(raw_chat_input, "audio", None)
         else:
             typed_prompt = str(raw_chat_input).strip()
+
+    if audio_file is not None:
+        try:
+            a_bytes = bytes(audio_file.getvalue() or b"")
+            a_name = str(getattr(audio_file, "name", "voice.wav") or "voice.wav")
+            a_type = str(getattr(audio_file, "type", "audio/wav") or "audio/wav")
+            a_sig = f"{len(a_bytes)}:{hash(a_bytes[:256])}"
+            if a_bytes and a_sig != st.session_state.get("last_audio_sig", ""):
+                st.session_state.last_audio_sig = a_sig
+                with st.spinner("Đang chuyển giọng nói thành văn bản..."):
+                    stt = voice_input.transcribe_audio_bytes(
+                        a_bytes, filename=a_name, mime_type=a_type, language="vi"
+                    )
+                if stt.get("ok") and stt.get("text"):
+                    typed_prompt = (
+                        f"{typed_prompt}\n{stt['text']}".strip()
+                        if typed_prompt
+                        else str(stt["text"]).strip()
+                    )
+                    st.session_state.flash_notes.append(
+                        f":material/mic: Đã nhận diện giọng nói qua {stt.get('provider', 'STT')}"
+                    )
+                else:
+                    st.warning(stt.get("error") or "Không thể chuyển giọng nói thành văn bản.")
+        except Exception as exc:  # noqa: BLE001
+            st.warning(f"Lỗi xử lý ghi âm: {redact_secrets(str(exc), config.all_configured_secrets())}")
 
     popped_suggestion = st.session_state.pop("pending_prompt", None) or ""
     user_prompt = typed_prompt or popped_suggestion
@@ -1756,7 +2029,70 @@ def _render_chat_body() -> None:
         msg_role = msg["role"]
         msg_avatar = _get_vtus_chat_avatar() if msg_role == "assistant" else ":material/person:"
         with st.chat_message(msg_role, avatar=msg_avatar):
-            _render_message_content(msg, msg_key=f"{current_session['id']}_{idx_msg}")
+            if (
+                msg_role == "user"
+                and st.session_state.get("editing_msg_id")
+                and str(msg.get("id") or "") == str(st.session_state.get("editing_msg_id"))
+            ):
+                edited_q = st.text_area(
+                    "Sửa câu hỏi",
+                    value=str(msg.get("content") or ""),
+                    key=f"edit_ta_{msg.get('id')}_{idx_msg}",
+                    height=100,
+                )
+                ec1, ec2 = st.columns([0.5, 0.5], gap="xsmall")
+                with ec1:
+                    if st.button("Lưu & Gửi lại", key=f"edit_save_{idx_msg}", type="primary", width="stretch"):
+                        new_q = edited_q.strip()
+                        if new_q:
+                            current_session["messages"] = current_session["messages"][:idx_msg]
+                            st.session_state.editing_msg_id = None
+                            st.session_state.pending_prompt = new_q
+                            _save_session_record(current_session)
+                            st.rerun()
+                with ec2:
+                    if st.button("Hủy", key=f"edit_cancel_{idx_msg}", width="stretch"):
+                        st.session_state.editing_msg_id = None
+                        st.rerun()
+            else:
+                _render_message_content(msg, msg_key=f"{current_session['id']}_{idx_msg}", msg_index=idx_msg)
+
+    # Xử lý Tạo lại (Regenerate) một câu trả lời đã chọn
+    regen_idx = st.session_state.pop("pending_regenerate_index", None)
+    if isinstance(regen_idx, int) and 0 <= regen_idx < len(current_session["messages"]):
+        prev_user_q = ""
+        user_cut = regen_idx
+        for back in range(regen_idx - 1, -1, -1):
+            if current_session["messages"][back].get("role") == "user":
+                prev_user_q = str(current_session["messages"][back].get("content") or "").strip()
+                user_cut = back + 1
+                break
+        if prev_user_q:
+            current_session["messages"] = current_session["messages"][:user_cut]
+            _save_session_record(current_session)
+            u_key = _current_user_key()
+            unified_pkt = unified_context.assemble_unified_context(
+                query=prev_user_q,
+                session_id=current_session["id"],
+                user_key=u_key,
+                fallback_history=_history_before_last_user(current_session["messages"]),
+                legacy_memory_text=st.session_state.long_term_memory,
+                profile=st.session_state.user_profile,
+                doc_context="",
+                include_rag=False,
+                active_word_title=str(st.session_state.get("word_doc_title") or ""),
+                session_title=str(current_session.get("title") or ""),
+            )
+            _run_assistant_turn(
+                session=current_session,
+                effective_prompt=prev_user_q,
+                raw_user_query=prev_user_q,
+                selected_model=selected_model,
+                long_term_memory=unified_pkt.memory_context,
+                history_slice=unified_pkt.history_messages,
+                doc_context=unified_pkt.doc_context,
+            )
+            st.rerun()
 
     if st.session_state.flash_notes:
         for note in st.session_state.flash_notes:
@@ -1810,17 +2146,77 @@ def _render_chat_body() -> None:
         )
 
 
+def _render_artifact_panel(*, fullscreen: bool = False) -> None:
+    art = st.session_state.get("active_artifact")
+    if not isinstance(art, dict) or not art.get("content"):
+        st.info("Chưa có Artifact nào được chọn. Bấm nút **Xem Artifact** dưới câu trả lời có HTML, SVG, CSV, JSON hoặc Python.")
+        return
+    st.caption(f"Đang xem trước: **{art.get('label', 'Artifact')}**")
+    lang = str(art.get("lang") or "html").lower()
+    body = str(art.get("content") or "")
+    h = 680 if fullscreen else 520
+
+    if lang in ("html", "svg"):
+        wrapped = artifact_viewer.build_sandboxed_html(art)
+        uri = artifact_viewer.html_to_data_uri(wrapped)
+        try:
+            st.iframe(uri, width="stretch", height=h, alt=f"Xem trước {art.get('label', 'Artifact')}")
+        except Exception:
+            st.code(body, language=lang, wrap_lines=True)
+    elif lang in ("csv", "tsv"):
+        delim = "\t" if lang == "tsv" else ","
+        rows = artifact_viewer.parse_csv_rows(body, delimiter=delim)
+        if rows:
+            df_art = pd.DataFrame(rows[1:], columns=rows[0])
+            st.dataframe(df_art, hide_index=True, height=h, alt=f"Bảng dữ liệu {art.get('label', 'CSV')}")
+        else:
+            st.code(body, language="text", wrap_lines=True)
+    else:
+        st.code(body, language=lang if lang in ("json", "python") else "text", wrap_lines=True)
+
+    st.download_button(
+        label=f"Tải {art.get('ext', '.txt')}",
+        data=body.encode("utf-8"),
+        file_name=artifact_viewer.suggest_artifact_filename(art),
+        mime=str(art.get("mime") or "text/plain"),
+        icon=":material/download:",
+        key=f"dl_art_{art.get('id', '1')}",
+        type="secondary",
+        on_click="ignore",
+    )
+
+
 def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
     is_fs = bool(fullscreen)
     doc_md = (st.session_state.get("word_doc_markdown") or "").strip()
     doc_title = (st.session_state.get("word_doc_title") or "").strip() or "Tài liệu VTUS AI"
+    pane_mode = str(st.session_state.get("right_pane_mode") or "word")
+    has_artifact = isinstance(st.session_state.get("active_artifact"), dict) and bool(
+        (st.session_state.get("active_artifact") or {}).get("content")
+    )
 
     with st.container(border=True):
-        # Header của khung Word
+        # Header của khung phải (Word Studio / Artifact Canvas)
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-            st.subheader("Xem trước tài liệu Word", icon=":material/description:", anchor=False)
+            st.subheader(
+                "Artifact / Canvas" if pane_mode == "artifact" else "Xem trước tài liệu Word",
+                icon=":material/preview:" if pane_mode == "artifact" else ":material/description:",
+                anchor=False,
+            )
             with st.container(horizontal=True, vertical_alignment="center", gap="xsmall"):
-                if doc_md:
+                if has_artifact:
+                    sw = st.segmented_control(
+                        "Chế độ khung phải",
+                        options=["word", "artifact"],
+                        format_func=lambda k: "Word" if k == "word" else "Artifact",
+                        default=pane_mode if pane_mode in ("word", "artifact") else "word",
+                        label_visibility="collapsed",
+                        key="right_pane_mode_ctrl",
+                    )
+                    if sw and sw != pane_mode:
+                        st.session_state.right_pane_mode = sw
+                        st.rerun()
+                if pane_mode == "word" and doc_md:
                     if st.button(
                         "Xóa Word",
                         icon=":material/delete_outline:",
@@ -1844,7 +2240,7 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                     key="word_btn_fullscreen",
                     type="secondary",
                     on_click=_toggle_word_fullscreen,
-                    help="Chuyển chế độ toàn màn hình cho khung Word",
+                    help="Chuyển chế độ toàn màn hình cho khung phải",
                 )
                 st.button(
                     "",
@@ -1852,8 +2248,12 @@ def _render_word_preview_panel(*, fullscreen: bool = False) -> None:
                     key="word_btn_close",
                     type="tertiary",
                     on_click=_close_word_pane,
-                    help="Đóng khung Word",
+                    help="Đóng khung xem trước",
                 )
+
+        if pane_mode == "artifact":
+            _render_artifact_panel(fullscreen=is_fs)
+            return
 
         if not doc_md:
             st.info(

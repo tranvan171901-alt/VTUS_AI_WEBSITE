@@ -47,12 +47,17 @@ def _connect(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
                 session_id TEXT NOT NULL,
                 user_key TEXT NOT NULL,
                 title TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (user_key, session_id)
             )
             """
         )
+        # Migration an toàn cho database cũ chưa có cột pinned
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
+        if "pinned" not in cols:
+            conn.execute("ALTER TABLE chat_sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS chat_messages (
@@ -262,6 +267,7 @@ def create_session(
     *,
     user_key: str = "default",
     session_id: str | None = None,
+    pinned: bool = False,
     db_path: Path | None = None,
     sessions_dir: Path | None = None,
 ) -> Dict[str, Any]:
@@ -269,15 +275,15 @@ def create_session(
     sid = (session_id or uuid.uuid4().hex[:8]).strip()
     now = _now_iso()
     clean_t = clean_session_title(title)
-    record = {"id": sid, "title": clean_t, "updated_at": now, "messages": []}
+    record = {"id": sid, "title": clean_t, "pinned": bool(pinned), "updated_at": now, "messages": []}
     with _DB_LOCK:
         with _connect(db_path) as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO chat_sessions (session_id, user_key, title, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO chat_sessions (session_id, user_key, title, pinned, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (sid, u_key, clean_t, now, now),
+                (sid, u_key, clean_t, 1 if pinned else 0, now, now),
             )
             conn.commit()
     _mirror_session_json(record, u_key, sessions_dir=sessions_dir)
@@ -297,10 +303,10 @@ def list_sessions(
         with _connect(db_path) as conn:
             sess_rows = conn.execute(
                 """
-                SELECT session_id, title, updated_at
+                SELECT session_id, title, COALESCE(pinned, 0) AS pinned, updated_at
                 FROM chat_sessions
                 WHERE user_key = ?
-                ORDER BY updated_at DESC
+                ORDER BY COALESCE(pinned, 0) DESC, updated_at DESC
                 """,
                 (u_key,),
             ).fetchall()
@@ -325,6 +331,7 @@ def list_sessions(
                     {
                         "id": sid,
                         "title": clean_t,
+                        "pinned": bool(sr["pinned"]),
                         "updated_at": str(sr["updated_at"] or ""),
                         "messages": [_serialize_message_row(mr) for mr in msg_rows],
                     }
@@ -339,6 +346,81 @@ def list_sessions(
     if not out:
         out.append(create_session(user_key=u_key, db_path=db_path, sessions_dir=sessions_dir))
     return out
+
+
+def set_session_pinned(
+    session_id: str,
+    pinned: bool,
+    *,
+    user_key: str = "default",
+    db_path: Path | None = None,
+) -> None:
+    u_key = storage._sanitize_user_key(user_key)
+    with _DB_LOCK:
+        with _connect(db_path) as conn:
+            conn.execute(
+                "UPDATE chat_sessions SET pinned = ? WHERE user_key = ? AND session_id = ?",
+                (1 if pinned else 0, u_key, session_id),
+            )
+            conn.commit()
+
+
+def rename_session(
+    session_id: str,
+    new_title: str,
+    *,
+    user_key: str = "default",
+    db_path: Path | None = None,
+) -> str:
+    u_key = storage._sanitize_user_key(user_key)
+    clean_t = clean_session_title(new_title)
+    with _DB_LOCK:
+        with _connect(db_path) as conn:
+            conn.execute(
+                "UPDATE chat_sessions SET title = ? WHERE user_key = ? AND session_id = ?",
+                (clean_t, u_key, session_id),
+            )
+            conn.commit()
+    return clean_t
+
+
+def group_sessions_by_time(sessions: List[Dict[str, Any]]) -> List[tuple[str, List[Dict[str, Any]]]]:
+    """Gom nhóm hội thoại theo: Đã ghim / Hôm nay / 7 ngày qua / Cũ hơn."""
+    today = datetime.now().date()
+    pinned_list: List[Dict[str, Any]] = []
+    today_list: List[Dict[str, Any]] = []
+    week_list: List[Dict[str, Any]] = []
+    older_list: List[Dict[str, Any]] = []
+
+    for s in sessions:
+        if s.get("pinned"):
+            pinned_list.append(s)
+            continue
+        raw_ts = str(s.get("updated_at") or "").strip()
+        days_ago: Optional[int] = None
+        if raw_ts:
+            try:
+                dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                days_ago = (today - dt.date()).days
+            except Exception:
+                days_ago = None
+        if days_ago is not None and days_ago <= 0:
+            today_list.append(s)
+        elif days_ago is not None and days_ago <= 7:
+            week_list.append(s)
+        else:
+            older_list.append(s)
+
+    groups: List[tuple[str, List[Dict[str, Any]]]] = []
+    if pinned_list:
+        groups.append(("Đã ghim", pinned_list))
+    if today_list:
+        groups.append(("Hôm nay", today_list))
+    if week_list:
+        groups.append(("7 ngày qua", week_list))
+    if older_list:
+        groups.append(("Cũ hơn", older_list))
+    return groups
 
 
 def save_session(
@@ -379,16 +461,21 @@ def save_session(
     with _DB_LOCK:
         with _connect(db_path) as conn:
             existing_row = conn.execute(
-                "SELECT created_at FROM chat_sessions WHERE user_key = ? AND session_id = ?",
+                "SELECT created_at, COALESCE(pinned, 0) AS pinned FROM chat_sessions WHERE user_key = ? AND session_id = ?",
                 (u_key, sid),
             ).fetchone()
             created_at = str(existing_row["created_at"]) if existing_row else updated_at
+            is_pinned = (
+                bool(record["pinned"])
+                if "pinned" in record
+                else (bool(existing_row["pinned"]) if existing_row else False)
+            )
             conn.execute(
                 """
-                INSERT OR REPLACE INTO chat_sessions (session_id, user_key, title, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO chat_sessions (session_id, user_key, title, pinned, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (sid, u_key, title, created_at, updated_at),
+                (sid, u_key, title, 1 if is_pinned else 0, created_at, updated_at),
             )
             conn.execute(
                 "DELETE FROM chat_messages WHERE user_key = ? AND session_id = ?",
@@ -426,7 +513,13 @@ def save_session(
                 )
             conn.commit()
 
-    clean_record = {"id": sid, "title": title, "updated_at": updated_at, "messages": deduped_msgs}
+    clean_record = {
+        "id": sid,
+        "title": title,
+        "pinned": is_pinned,
+        "updated_at": updated_at,
+        "messages": deduped_msgs,
+    }
     _mirror_session_json(clean_record, u_key, sessions_dir=sessions_dir)
     return clean_record
 
@@ -665,6 +758,13 @@ def export_backup_zip(data_dir: Path | None = None) -> bytes:
                 if fpath.is_file():
                     zf.write(fpath, arcname=name)
                     manifest["files"].append(name)
+            # Đính kèm thư mục assistants/ (trợ lý cá nhân) nếu có
+            ast_dir = base / "assistants"
+            if ast_dir.is_dir():
+                for af in sorted(ast_dir.glob("*.json")):
+                    arc = f"assistants/{af.name}"
+                    zf.write(af, arcname=arc)
+                    manifest["files"].append(arc)
             zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     return buf.getvalue()
 
@@ -682,6 +782,19 @@ def restore_backup_zip(raw_zip: bytes, data_dir: Path | None = None) -> Dict[str
         with _DB_LOCK:
             with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
                 for member in zf.infolist():
+                    raw_name = member.filename.replace("\\", "/")
+                    if raw_name.startswith("assistants/") and raw_name.endswith(".json") and raw_name.count("/") == 1:
+                        af_name = Path(raw_name).name
+                        if not af_name or ".." in af_name:
+                            continue
+                        target_dir = (base / "assistants").resolve()
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        target = (target_dir / af_name).resolve()
+                        if target.parent != target_dir:
+                            continue
+                        target.write_bytes(zf.read(member.filename))
+                        restored.append(raw_name)
+                        continue
                     clean_name = Path(member.filename).name
                     if member.filename != clean_name or clean_name not in allowed:
                         continue
